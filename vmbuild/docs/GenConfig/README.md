@@ -281,7 +281,9 @@ Initial role side effects:
 - **CAS and Primary** adds a DC, CAS, child Primary, and a default DP/MP for
   the Primary; clients are added when enabled.
 - Enabling either proxy default seeds `useProxy` on eligible created VMs, which
-  causes a single Proxy VM to be auto-added.
+  causes a single Proxy VM to be auto-added after the requested clients exist.
+  The completed configuration is then validated once; remaining errors appear
+  in the VM Deployment Menu for correction without creating the initial VMs again.
 
 ### Global VM options
 

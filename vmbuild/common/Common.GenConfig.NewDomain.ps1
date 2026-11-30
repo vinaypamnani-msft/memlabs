@@ -798,9 +798,6 @@ function Get-NewDomainConfigHelp {
 function Select-NewDomainConfig {
 
 
-    $valid = $false
-
-
     $templateDomain = "TEMPLATE2222.com"
     $newconfig = New-UserConfig -Domain $templateDomain -Subnet "10.234.241.0"
     $subnetlist = Get-ValidSubnets
@@ -885,104 +882,70 @@ function Select-NewDomainConfig {
     
  
 
-    $valid = $false
-    while ($valid -eq $false) {
-        
-        $test = $false
-        write-log -verbose "Deploying type: $($newconfig.domainDefaults.DeploymentType)"
-        switch ($newconfig.domainDefaults.DeploymentType) {
-            "CAS and Primary" {
-                Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
-                Add-NewVMForRole -Role "CAS" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -SiteCode "CS1" -Quiet:$true -test:$test
-                if ($newconfig.domainDefaults.CMVersion -eq "tech-preview") {
-                    $newconfig.domainDefaults.CMVersion = $Latestversion
-                }
-            }
-
-            "Primary Site only" {
-                Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
-                Add-NewVMForRole -Role "Primary" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -SiteCode "PS1" -Quiet:$true -test:$test
-                if ($newconfig.domainDefaults.CMVersion -eq "tech-preview") {
-                    $newconfig.domainDefaults.CMVersion = $Latestversion
-                }                
-
-            }
-            "Tech Preview (NO CAS)" {
-                if ($newconfig.domainDefaults.CMVersion -ne "tech-preview") {
-                    $newconfig.domainDefaults.CMVersion = $Latestversion
-                }
-
-                $usedPrefixes = Get-List -Type UniquePrefix
-                if ("CTP-" -notin $usedPrefixes) {
-                    $prefix = "CTP-"
-                    $newconfig.domainDefaults.DomainName = "techpreview.com"
-                }
-                Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
-                Add-NewVMForRole -Role "Primary" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -SiteCode "CTP" -Quiet:$true -test:$test
-                                              
-            }
-            "No ConfigMgr" {
-                Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
-            }
-        }
-        # If domainDefaults opted into proxy (UseProxyForClients / UseProxyForCM),
-        # auto-add a Linux Proxy VM up front so the new config is internally
-        # consistent before the user ever sees the Deployment Menu. The
-        # Select-MainMenu loop also calls this every iteration, so a later
-        # toggle still adds/removes the Proxy VM as needed.
-        if (-not $newConfig.vmOptions.domainName) {
-            $newConfig.vmOptions.domainName = $newconfig.domainDefaults.DomainName
-        }
-        try { Add-ProxyVMIfMissing -ConfigToModify $newconfig } catch { Write-Log "Add-ProxyVMIfMissing (NewDomain) failed: $_" -LogOnly }
-        $valid = $true
-        if ($test) {
-            $valid = Get-TestResult -Config $newConfig -SuccessOnWarning
-        }
-
-        if ($valid) {
-            $valid = $false
-            while ($valid -eq $false) {
-                if (-not $newconfig.domainDefaults.DomainName) {
-                    $result = select-NewDomainName -ConfigToCheck $newConfig
-                    if (-not [string]::IsNullOrEmpty($result) -and $result -ne "ESCAPE") {                        
-                        $newconfig.domainDefaults.DomainName = $result
-                    }
-                    else {
-                        continue
-                    }
-                }
-                if (-not $prefix) {
-                    $prefix = get-PrefixForDomain -Domain $newconfig.domainDefaults.DomainName
-                }
-                Write-Verbose "Prefix = $prefix"
-                $newConfig.vmOptions.domainName = $newconfig.domainDefaults.DomainName
-                $newConfig.vmOptions.prefix = $prefix
-                $netbiosName = $newconfig.domainDefaults.DomainName.Split(".")[0]
-                $newConfig.vmOptions.DomainNetBiosName = $netbiosName
-                if ($domain -in ((Get-ValidDomainNames).Keys)) {
-                    $valid = $true
-                }
-                else {
-                    $valid = Get-TestResult -Config $newConfig -SuccessOnWarning
-                }
-                if (-not $valid) {
-                    $domain = $null
-                }
+    $test = $false
+    write-log -verbose "Deploying type: $($newconfig.domainDefaults.DeploymentType)"
+    switch ($newconfig.domainDefaults.DeploymentType) {
+        "CAS and Primary" {
+            Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
+            Add-NewVMForRole -Role "CAS" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -SiteCode "CS1" -Quiet:$true -test:$test
+            if ($newconfig.domainDefaults.CMVersion -eq "tech-preview") {
+                $newconfig.domainDefaults.CMVersion = $Latestversion
             }
         }
 
-        if ($newconfig.domainDefaults.IncludeClients) {
-            Add-NewVMForRole -Role "DomainMember" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultClientOS -Quiet:$true -test:$test
-            Add-NewVMForRole -Role "DomainMember" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultClientOS -Quiet:$true -test:$test
-        }
+        "Primary Site only" {
+            Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
+            Add-NewVMForRole -Role "Primary" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -SiteCode "PS1" -Quiet:$true -test:$test
+            if ($newconfig.domainDefaults.CMVersion -eq "tech-preview") {
+                $newconfig.domainDefaults.CMVersion = $Latestversion
+            }
 
-
-        if ($valid) {
-           
-            $newConfig.vmOptions.network = $newconfig.domainDefaults.network
-            $valid = Get-TestResult -Config $newConfig -SuccessOnWarning
         }
-        
+        "Tech Preview (NO CAS)" {
+            if ($newconfig.domainDefaults.CMVersion -ne "tech-preview") {
+                $newconfig.domainDefaults.CMVersion = $Latestversion
+            }
+
+            $usedPrefixes = Get-List -Type UniquePrefix
+            if ("CTP-" -notin $usedPrefixes) {
+                $prefix = "CTP-"
+                $newconfig.domainDefaults.DomainName = "techpreview.com"
+            }
+            Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
+            Add-NewVMForRole -Role "Primary" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -SiteCode "CTP" -Quiet:$true -test:$test
+
+        }
+        "No ConfigMgr" {
+            Add-NewVMForRole -Role "DC" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultServerOS -Quiet:$true -test:$test
+        }
     }
+
+    if (-not $newconfig.domainDefaults.DomainName) {
+        $result = select-NewDomainName -ConfigToCheck $newConfig
+        if ([string]::IsNullOrEmpty($result) -or $result -eq "ESCAPE") {
+            return "ESCAPE"
+        }
+        $newconfig.domainDefaults.DomainName = $result
+    }
+    if (-not $prefix) {
+        $prefix = get-PrefixForDomain -Domain $newconfig.domainDefaults.DomainName
+    }
+    Write-Verbose "Prefix = $prefix"
+    $newConfig.vmOptions.domainName = $newconfig.domainDefaults.DomainName
+    $newConfig.vmOptions.prefix = $prefix
+    $netbiosName = $newconfig.domainDefaults.DomainName.Split(".")[0]
+    $newConfig.vmOptions.DomainNetBiosName = $netbiosName
+
+    if ($newconfig.domainDefaults.IncludeClients) {
+        Add-NewVMForRole -Role "DomainMember" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultClientOS -Quiet:$true -test:$test
+        Add-NewVMForRole -Role "DomainMember" -Domain $newconfig.domainDefaults.DomainName -ConfigToModify $newconfig -OperatingSystem $newconfig.domainDefaults.DefaultClientOS -Quiet:$true -test:$test
+    }
+
+    $newConfig.vmOptions.network = $newconfig.domainDefaults.network
+    Add-ProxyVMIfMissing -ConfigToModify $newconfig
+
+    # Report validation errors for correction in the deployment menu, without
+    # replaying topology creation and appending duplicate VMs.
+    $null = Get-TestResult -Config $newConfig -SuccessOnWarning
     return $newConfig
 }
