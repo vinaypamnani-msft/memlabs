@@ -686,13 +686,13 @@ function New-LinuxSeedIso {
 
     $sshKey = Get-LinuxAdminSshKeyPair
     $instanceId = "memlabs-$VmName-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
-    $fqdn = "$VmName.$Domain".ToLower()
+    $fqdn = "$VmName.$Domain".ToLowerInvariant()
 
     # Normalize the optional workgroup local-admin account name. Ignore it if it
     # collides with the deployment account (vmbuildadmin) so we never emit a
     # duplicate users: entry.
     $localAdminUser = $null
-    if ($LocalAdminUser -and $LocalAdminUser.Trim() -and $LocalAdminUser.Trim().ToLower() -ne 'vmbuildadmin') {
+    if ($LocalAdminUser -and $LocalAdminUser.Trim() -and $LocalAdminUser.Trim().ToLowerInvariant() -ne 'vmbuildadmin') {
         $localAdminUser = $LocalAdminUser.Trim()
     }
 
@@ -934,7 +934,7 @@ chpasswd:
     # meta-data: NoCloud requires instance-id; local-hostname is a fallback.
     $metaData = @"
 instance-id: $instanceId
-local-hostname: $($VmName.ToLower())
+local-hostname: $($VmName.ToLowerInvariant())
 "@
 
     # network-config: NoCloud picks this up and writes /etc/netplan/50-cloud-init.yaml.
@@ -989,7 +989,7 @@ ethernets:
     # user-data: '#cloud-config' header is mandatory.
     $userData = @"
 #cloud-config
-hostname: $($VmName.ToLower())
+hostname: $($VmName.ToLowerInvariant())
 fqdn: $fqdn
 manage_etc_hosts: true
 preserve_hostname: false
@@ -1372,7 +1372,7 @@ function Get-LinuxDomainJoinSeedArgs {
 
     # Bash single-quote escape: ' -> '\''
     $pwBashSingle = $adminPwd -replace "'", "'\''"
-    $domainLower = $Domain.ToLower()
+    $domainLower = $Domain.ToLowerInvariant()
 
     $extraPackages = @(
         'realmd',
@@ -2343,7 +2343,7 @@ function Wait-LinuxCloudInitComplete {
             -BashCommand 'cloud-init status 2>/dev/null || echo "status: unknown"'
         $state = ""
         if ($r -and -not $r.ScriptBlockFailed -and $r.ScriptBlockOutput -match 'status:\s*(\S+)') {
-            $state = $Matches[1].Trim().ToLower()
+            $state = $Matches[1].Trim().ToLowerInvariant()
         }
         if ($state -in @('done', 'error', 'degraded', 'disabled')) {
             $elapsed = [int]$sw.Elapsed.TotalSeconds
@@ -4414,7 +4414,7 @@ function Get-LinuxRealmJoinBashScript {
     )
 
     $pwBashSingle = $AdminPassword -replace "'", "'\''"
-    $domainLower = $Domain.ToLower()
+    $domainLower = $Domain.ToLowerInvariant()
 
     $vars = @{
         DOMAIN    = $domainLower
@@ -4919,7 +4919,11 @@ function Set-WindowsClientProxy {
                 $connPath = Join-Path $ieRegPath 'Connections'
                 if (-not (Test-Path $connPath)) { New-Item -Path $connPath -Force | Out-Null }
                 $old = (Get-ItemProperty -Path $connPath -Name 'DefaultConnectionSettings' -EA SilentlyContinue).DefaultConnectionSettings
-                $ctr = $(if ($old -and $old.Length -ge 4) { [BitConverter]::ToUInt32($old, 0) + 1 } else { 46 })
+                $ctr = 1
+                if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old, 0) -eq 0x46) {
+                    $previous = [BitConverter]::ToUInt32($old, 4)
+                    if ($previous -lt [uint32]::MaxValue) { $ctr = $previous + 1 }
+                }
                 if ($enable) {
                     $pB = [Text.Encoding]::ASCII.GetBytes($proxy)
                     $bB = [Text.Encoding]::ASCII.GetBytes($bypass)
@@ -4928,8 +4932,9 @@ function Set-WindowsClientProxy {
                     $pB = [byte[]]@(); $bB = [byte[]]@()
                     $fl = [uint32]0x09  # present + auto-detect (Windows default)
                 }
-                $blob = New-Object byte[] (4+4+4+$pB.Length+4+$bB.Length+4+32)
+                $blob = New-Object byte[] (4+4+4+4+$pB.Length+4+$bB.Length+4+32)
                 $o = 0
+                [Array]::Copy([BitConverter]::GetBytes([uint32]0x46), 0, $blob, $o, 4); $o += 4
                 [Array]::Copy([BitConverter]::GetBytes([uint32]$ctr), 0, $blob, $o, 4); $o += 4
                 [Array]::Copy([BitConverter]::GetBytes($fl), 0, $blob, $o, 4); $o += 4
                 [Array]::Copy([BitConverter]::GetBytes([uint32]$pB.Length), 0, $blob, $o, 4); $o += 4
@@ -5202,7 +5207,11 @@ function Remove-WindowsClientProxy {
                 $connPath = Join-Path $ieRegPath 'Connections'
                 if (-not (Test-Path $connPath)) { return }
                 $old = (Get-ItemProperty -Path $connPath -Name 'DefaultConnectionSettings' -EA SilentlyContinue).DefaultConnectionSettings
-                $ctr = $(if ($old -and $old.Length -ge 4) { [BitConverter]::ToUInt32($old, 0) + 1 } else { 46 })
+                $ctr = 1
+                if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old, 0) -eq 0x46) {
+                    $previous = [BitConverter]::ToUInt32($old, 4)
+                    if ($previous -lt [uint32]::MaxValue) { $ctr = $previous + 1 }
+                }
                 if ($enable) {
                     $pB = [Text.Encoding]::ASCII.GetBytes($proxy)
                     $bB = [Text.Encoding]::ASCII.GetBytes($bypass)
@@ -5211,8 +5220,9 @@ function Remove-WindowsClientProxy {
                     $pB = [byte[]]@(); $bB = [byte[]]@()
                     $fl = [uint32]0x09
                 }
-                $blob = New-Object byte[] (4+4+4+$pB.Length+4+$bB.Length+4+32)
+                $blob = New-Object byte[] (4+4+4+4+$pB.Length+4+$bB.Length+4+32)
                 $o = 0
+                [Array]::Copy([BitConverter]::GetBytes([uint32]0x46), 0, $blob, $o, 4); $o += 4
                 [Array]::Copy([BitConverter]::GetBytes([uint32]$ctr), 0, $blob, $o, 4); $o += 4
                 [Array]::Copy([BitConverter]::GetBytes($fl), 0, $blob, $o, 4); $o += 4
                 [Array]::Copy([BitConverter]::GetBytes([uint32]$pB.Length), 0, $blob, $o, 4); $o += 4

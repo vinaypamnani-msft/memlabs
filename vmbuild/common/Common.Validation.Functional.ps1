@@ -5202,7 +5202,7 @@ function Test-MPReplicaFunctionality {
         $replicaPorts = @{}
         foreach ($pair in @("$replicaPortCsv" -split ',' | Where-Object { $_ })) {
             $kv = $pair -split '='
-            if ($kv.Count -eq 2) { $replicaPorts[$kv[0].Trim().ToUpper()] = $kv[1].Trim() }
+            if ($kv.Count -eq 2) { $replicaPorts[$kv[0].Trim().ToUpperInvariant()] = $kv[1].Trim() }
         }
 
         # Site DB from this server's registry (same detection ConfigMgr uses).
@@ -5264,7 +5264,7 @@ function Test-MPReplicaFunctionality {
                     -Query "SELECT ServerName, DBID FROM v_BgbMP")
             $routes = @(& $invokeSql -Instance $inst -Database $db `
                     -Query "SELECT remote_service_name FROM sys.routes WHERE remote_service_name LIKE 'ConfigMgrBGB%'")
-            $routeSvcs = @($routes | ForEach-Object { "$($_.remote_service_name)".ToLower() })
+            $routeSvcs = @($routes | ForEach-Object { "$($_.remote_service_name)".ToLowerInvariant() })
         }
         catch {
             $results.Passed = $false
@@ -5327,16 +5327,16 @@ GROUP BY dbo.fnGetSiteSystemName(sys_res.NALPath)
         }
 
         foreach ($mp in $mpList) {
-            $row = @($bgb | Where-Object { "$($_.ServerName)".ToLower() -eq $mp.ToLower() }) | Select-Object -First 1
+            $row = @($bgb | Where-Object { "$($_.ServerName)".ToLowerInvariant() -eq $mp.ToLowerInvariant() }) | Select-Object -First 1
             if (-not $row) {
                 $results.Passed = $false
                 $results.Details.Add("FAIL: MP '$mp' not found in v_BgbMP")
                 continue
             }
             $dbid = "$($row.DBID)"
-            if ($dbid.ToLower().StartsWith('0x')) {
+            if ($dbid.ToLowerInvariant().StartsWith('0x')) {
                 $results.Details.Add("OK: MP '$mp' DBID is a replica hash ($dbid)")
-                $wantSvc = "configmgrbgb_site$($dbid.ToLower())"
+                $wantSvc = "configmgrbgb_site$($dbid.ToLowerInvariant())"
                 if ($routeSvcs -contains $wantSvc) {
                     $results.Details.Add("OK: site route to replica service present for '$mp'")
                 }
@@ -5346,7 +5346,7 @@ GROUP BY dbo.fnGetSiteSystemName(sys_res.NALPath)
                 }
 
                 # Stored SQL server + DB for this MP (what the MP connects to).
-                $prop = @($mpProps | Where-Object { "$($_.ServerName)".ToLower() -eq $mp.ToLower() }) | Select-Object -First 1
+                $prop = @($mpProps | Where-Object { "$($_.ServerName)".ToLowerInvariant() -eq $mp.ToLowerInvariant() }) | Select-Object -First 1
                 $storedSql = if ($prop) { "$($prop.SQLServerName)".Trim() } else { '' }
                 $storedDb = if ($prop) { "$($prop.DatabaseName)".Trim() } else { '' }
 
@@ -5374,7 +5374,7 @@ GROUP BY dbo.fnGetSiteSystemName(sys_res.NALPath)
                 # DB (parse instance from the stored DatabaseName) and confirm it.
                 if ($storedSql -and $storedDb) {
                     if ($storedDb -match '\\') { $rInst = "$storedSql\$($storedDb.Split('\')[0])"; $rDb = $storedDb.Split('\')[1] } else { $rInst = $storedSql; $rDb = $storedDb }
-                    $rPort = $replicaPorts[(($storedSql -split '\.')[0]).ToUpper()]
+                    $rPort = $replicaPorts[(($storedSql -split '\.')[0]).ToUpperInvariant()]
                     if ($rPort) { $rInst = "$rInst,$rPort" }
                     try {
                         $qRow = @(& $invokeSql -Instance $rInst -Database $rDb `
@@ -5399,7 +5399,7 @@ GROUP BY dbo.fnGetSiteSystemName(sys_res.NALPath)
                 # falls back to the site code when EITHER is the empty string, so those two
                 # values -- not the DBID -- say which half of the repoint is missing.
                 $results.Passed = $false
-                $prop = @($mpProps | Where-Object { "$($_.ServerName)".ToLower() -eq $mp.ToLower() }) | Select-Object -First 1
+                $prop = @($mpProps | Where-Object { "$($_.ServerName)".ToLowerInvariant() -eq $mp.ToLowerInvariant() }) | Select-Object -First 1
                 $storedSql = if ($prop) { "$($prop.SQLServerName)".Trim() } else { '<no SC_SysResUse row>' }
                 $storedDb = if ($prop) { "$($prop.DatabaseName)".Trim() } else { '<no SC_SysResUse row>' }
                 $results.Details.Add("FAIL: MP '$mp' DBID='$dbid' is the site code, not a replica hash -- the MP is still reading the site DB. Stored SQLServerName='$storedSql', DatabaseName='$storedDb'; v_BgbMP falls back to the site code when either is empty, so the empty one names what did not get written.")
@@ -8679,7 +8679,9 @@ function Test-ForestTrustFunctionality {
         # DCs and member servers and lists foreign-forest principals too.
         $results.Details.Add("CMD: enumerate Administrators members via ADSI WinNT (looking for '$remoteNetbios\\*')")
         try {
-            $adminGroup = [ADSI]"WinNT://$env:COMPUTERNAME/Administrators,group"
+            $adminGroupName = (Get-CimInstance -ClassName Win32_Group -Filter 'SID = "S-1-5-32-544"' -ErrorAction Stop | Select-Object -First 1).Name
+            if (-not $adminGroupName) { throw 'Could not resolve SID S-1-5-32-544 to the built-in Administrators group.' }
+            $adminGroup = [ADSI]"WinNT://$env:COMPUTERNAME/$adminGroupName,group"
             $rawMembers = @($adminGroup.psbase.Invoke('Members'))
             $memberNames = @()
             foreach ($m in $rawMembers) {
@@ -10968,7 +10970,7 @@ function Test-DomainMemberFunctionality {
         $decodeCcmError = {
             param($line)
             if (-not $line) { return $null }
-            $l = "$line".ToLower()
+            $l = "$line".ToLowerInvariant()
             if ($l -match '0x87d00454') {
                 return "CCM_E_NO_CLIENT_PKI_CERT -- the client had no usable PKI client-auth certificate for an HTTPS site, so ccmsetup aborted BEFORE any request reached the MP (ConfigMgr requestresponse.cpp: 'Client is not allowed to use or doesn't have PKI cert while talking to HTTPS server'). The 'StatusCode 200' printed alongside is the value ccmsetup seeds itself before each attempt ('Reset status to ok' in ccmsetup.cpp), NOT a reply from the MP -- nothing was sent. This is NOT a content-distribution race: an MP that answers with no content location returns 0x87d00215 (CCM_E_ITEMNOTFOUND) instead. Check ccmsetup.log for CCMCERTISSUERS + 'Unable to find any Certificate based on Certificate Issuers': either the machine never enrolled (Enroll/AutoEnroll not granted to this domain's computers on the ConfigMgr client template) or the issuing CA is not trusted here (cross-forest: root/NTAuth not published into this forest)."
             }
@@ -12984,12 +12986,12 @@ function Get-ClientPackageValidationScope {
         } | ForEach-Object { @($_.DistributionPoints) })
     $ownedSiteCodes += @($scopeRecords | Where-Object { $_.Role -eq 'Secondary' } | ForEach-Object { "$($_.SiteCode)" })
     $ownedSiteCodes = @($ownedSiteCodes | Where-Object { $_ } | Select-Object -Unique)
-    $ownedSiteUpper = @($ownedSiteCodes | ForEach-Object { "$($_)".ToUpper() })
+    $ownedSiteUpper = @($ownedSiteCodes | ForEach-Object { "$($_)".ToUpperInvariant() })
 
     $dpVms = @($DeployConfig.virtualMachines | Where-Object {
             if (-not $_.vmName -or -not $_.siteCode) { return $false }
             $isDp = ($_.installDP -eq $true -or $_.enablePullDP -eq $true -or $_.role -eq 'Secondary')
-            return $isDp -and ($ownedSiteUpper -contains "$($_.siteCode)".ToUpper())
+            return $isDp -and ($ownedSiteUpper -contains "$($_.siteCode)".ToUpperInvariant())
         })
     foreach ($record in $scopeRecords) {
         $name = "$($record.VmName)"
@@ -13080,14 +13082,14 @@ function Test-CMClientPackageDistribution {
         # every DP and boundary group any EARLIER test ever created. A DP is this
         # deployment's when it is a VM in the config, or when its site is one this server
         # owns. Everything else is reported for context and never judged.
-        $ownedSites = @("$ownedSitesCsv" -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToUpper() })
-        $ownedDps = @("$ownedDpCsv" -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToUpper() })
-        $requiredDps = @("$requiredDpCsv" -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToUpper() })
+        $ownedSites = @("$ownedSitesCsv" -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToUpperInvariant() })
+        $ownedDps = @("$ownedDpCsv" -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToUpperInvariant() })
+        $requiredDps = @("$requiredDpCsv" -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToUpperInvariant() })
         $isOwnedDp = {
             param($DpNameOrFqdn, $DpSiteCode)
-            $short = ("$DpNameOrFqdn" -split '\.')[0].ToUpper()
+            $short = ("$DpNameOrFqdn" -split '\.')[0].ToUpperInvariant()
             if ($ownedDps -contains $short) { return $true }
-            if ($DpSiteCode -and ($ownedSites -contains "$DpSiteCode".ToUpper())) { return $true }
+            if ($DpSiteCode -and ($ownedSites -contains "$DpSiteCode".ToUpperInvariant())) { return $true }
             return $false
         }
 
@@ -13187,7 +13189,7 @@ function Test-CMClientPackageDistribution {
             if ($requiredClientPackageId -and $pkg.PackageID -eq $requiredClientPackageId) {
                 foreach ($requiredDp in $requiredDps) {
                     $requiredRows = @($dpRows | Where-Object {
-                            (("$(& $dpNameOf $_.ServerNALPath)" -split '\.')[0]).ToUpper() -eq $requiredDp
+                            (("$(& $dpNameOf $_.ServerNALPath)" -split '\.')[0]).ToUpperInvariant() -eq $requiredDp
                         })
                     if (@($requiredRows | Where-Object {
                                 [int]$_.State -eq 0 -and [int]$pkg.SourceVersion -gt 0 -and
@@ -13320,12 +13322,12 @@ function Test-CMClientPackageDistribution {
                 $dpSite = @{}
                 foreach ($row in @(Invoke-CmWmiQueryWithRetry -Namespace $ns -Class SMS_PackageStatusDistPointsSummarizer `
                         -Filter "PackageID='$($pkg.PackageID)'" -Label "Client package $($pkg.PackageID) boundary coverage" -Details $results.Details)) {
-                    $rowName = (& $dpNameOf $row.ServerNALPath).ToUpper()
+                    $rowName = (& $dpNameOf $row.ServerNALPath).ToUpperInvariant()
                     $dpState[$rowName] = [int]$row.State
                     $dpSite[$rowName] = "$($row.SiteCode)"
                 }
                 foreach ($bg in $bgs) {
-                    $bgDps = @($bgLinks | Where-Object { $_.GroupID -eq $bg.GroupID } | ForEach-Object { (& $dpNameOf $_.ServerNALPath).ToUpper() } | Select-Object -Unique)
+                    $bgDps = @($bgLinks | Where-Object { $_.GroupID -eq $bg.GroupID } | ForEach-Object { (& $dpNameOf $_.ServerNALPath).ToUpperInvariant() } | Select-Object -Unique)
                     if ($bgDps.Count -eq 0) { continue }
                     $ownedInBg = @($bgDps | Where-Object { & $isOwnedDp $_ $dpSite[$_] })
                     if ($ownedInBg.Count -eq 0) {
@@ -13518,8 +13520,8 @@ function Test-CMClientPackageDistribution {
         [void]$collectedFrom.Add($VMName)
 
         foreach ($dpShort in ($failing | Select-Object -Unique)) {
-            $dpVm = $DeployConfig.virtualMachines | Where-Object { $_.vmName -and ($_.vmName.ToUpper() -eq "$dpShort".ToUpper()) } | Select-Object -First 1
-            if (-not $dpVm) { $dpVm = $domainVms | Where-Object { $_.vmName -and ($_.vmName.ToUpper() -eq "$dpShort".ToUpper()) } | Select-Object -First 1 }
+            $dpVm = $DeployConfig.virtualMachines | Where-Object { $_.vmName -and ($_.vmName.ToUpperInvariant() -eq "$dpShort".ToUpperInvariant()) } | Select-Object -First 1
+            if (-not $dpVm) { $dpVm = $domainVms | Where-Object { $_.vmName -and ($_.vmName.ToUpperInvariant() -eq "$dpShort".ToUpperInvariant()) } | Select-Object -First 1 }
             if (-not $dpVm) {
                 Add-Phase11Output "[Phase $Phase] $VMName [ClientPkg]: failing DP '$dpShort' matches no VM in domain '$domain' -- no DP-side logs collected, triage it by hand." -Level Warning
                 continue
@@ -13630,7 +13632,7 @@ function Test-CMClientPackageDistribution {
             Add-Phase11Output "[Phase $Phase] $VMName [ClientPkg]: no Installed DP to use as a content-probe baseline -- the failing DP's content/vdir readings have no control to compare against." -Level Warning
         }
         else {
-            $baselineVm = @(@($DeployConfig.virtualMachines) + @($domainVms) | Where-Object { $_.vmName -and ($_.vmName.ToUpper() -eq "$baselineName".ToUpper()) }) | Select-Object -First 1
+            $baselineVm = @(@($DeployConfig.virtualMachines) + @($domainVms) | Where-Object { $_.vmName -and ($_.vmName.ToUpperInvariant() -eq "$baselineName".ToUpperInvariant()) }) | Select-Object -First 1
             if (-not $baselineVm) {
                 Add-Phase11Output "[Phase $Phase] $VMName [ClientPkg]: baseline DP '$baselineName' matches no VM in domain '$domain' -- no control content probe collected." -Level Warning
             }
@@ -13713,7 +13715,7 @@ function Test-AdditionalDisks {
         $results = @{ Passed = $true; Details = [System.Collections.Generic.List[string]]::new() }
 
         foreach ($letter in $expected) {
-            $letter = $letter.TrimEnd(':').ToUpper()
+            $letter = $letter.TrimEnd(':').ToUpperInvariant()
             $results.Details.Add("CMD: Get-Volume -DriveLetter $letter")
             $vol = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $vol) {
@@ -17733,15 +17735,16 @@ function Test-WindowsProxyConfig {
         $edgePolKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
 
         # Parse the proxy server string out of a DefaultConnectionSettings blob.
-        # Layout: [0..3] counter, [4..7] flags, [8..11] proxy-len, then proxy
-        # bytes (ASCII). Returns '' if absent/unparseable.
+        # Layout: [0..3] version 0x46, [4..7] counter, [8..11] flags,
+        # [12..15] proxy length, then ASCII proxy bytes.
         $proxyFromBlob = {
             param($blob)
-            if (-not $blob -or $blob.Length -lt 12) { return '' }
+            if (-not $blob -or $blob.Length -lt 16) { return '' }
             try {
-                $len = [BitConverter]::ToInt32($blob, 8)
-                if ($len -le 0 -or (12 + $len) -gt $blob.Length) { return '' }
-                return [Text.Encoding]::ASCII.GetString($blob, 12, $len)
+                if ([BitConverter]::ToUInt32($blob, 0) -ne 0x46) { return '' }
+                $len = [BitConverter]::ToInt32($blob, 12)
+                if ($len -le 0 -or (16 + $len) -gt $blob.Length) { return '' }
+                return [Text.Encoding]::ASCII.GetString($blob, 16, $len)
             }
             catch { return '' }
         }
@@ -18304,7 +18307,7 @@ function Test-LinuxDomainJoin {
     $Phase = 11
     $RoleLabel = $CurrentItem.role
     $domain = $DeployConfig.vmOptions.domainName
-    $domainLower = if ($domain) { $domain.ToLower() } else { $domain }
+    $domainLower = if ($domain) { $domain.ToLowerInvariant() } else { $domain }
 
     if (-not (Get-Command Invoke-LinuxVmCommand -ErrorAction SilentlyContinue)) {
         Write-Log "[Phase $Phase] $VMName [$RoleLabel]: Domain-join check skipped (Invoke-LinuxVmCommand unavailable)" -LogOnly

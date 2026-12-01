@@ -1924,6 +1924,32 @@ Validate with
 and
 [`Test-WindowsFeatureUpdateAccess.ps1`](vmbuild/tools/Test-WindowsFeatureUpdateAccess.ps1).
 
+## Windows proxy discovery consistency
+
+Windows proxy connection blobs use version `0x46`, followed by the change
+counter, flags, and proxy-string length at offsets 4, 8, and 12; the proxy starts
+at offset 16. Setup, removal, interactive-logon and machine-logon writers use
+this same layout, and proxy validation rejects malformed older blobs.
+Machine-logon restamping preserves the configured proxy bypass list. A maximum
+DWORD change counter resets to 1 instead of blocking reapplication or removal.
+WinHTTP and .NET settings alone do not prove native proxy discovery is valid.
+
+Phase 3 establishes its process proxy from the machine environment and checks
+the expected scheme, host and port rather than parsing localized `netsh` output.
+Later `ModuleAdd` resources establish their process proxy and explicitly pass
+it to network-backed package commands. Required guest modules remain bundled
+offline in the matching DSC package.
+
+Updating source does not repair existing VM registry data or registered task
+actions. On retained VMs, refresh `Enable-LogMachine` through the updated
+`Fix-EnableLogMachine`, execute the refreshed logon helper to replace its proxy
+tasks, then reapply Phase 2 proxy configuration before retrying Phase 3. This does
+not require recreating the VMs. The restored code does not relax proxy-enforcement
+ACLs or prove that a particular guest download failure had this cause.
+
+Validate with
+[`Test-WindowsProxyRegression.ps1`](vmbuild/tools/Test-WindowsProxyRegression.ps1).
+
 ## Interrupted ADK acquisition evidence
 
 When Phase 3 fails or is gracefully cancelled, the launcher collects ADK evidence

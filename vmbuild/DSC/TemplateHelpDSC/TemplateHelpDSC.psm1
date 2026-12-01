@@ -7732,6 +7732,49 @@ function Test-ModuleAvailable {
     finally { $global:VerbosePreference = $savedVP }
 }
 
+function Initialize-ModuleAddProxy {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$ProxyAddress)
+
+    if (-not $PSBoundParameters.ContainsKey('ProxyAddress')) {
+        $ProxyAddress = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
+        if ([string]::IsNullOrWhiteSpace($ProxyAddress)) {
+            $savedPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $output = @(& netsh.exe winhttp show proxy 2>&1)
+                $proxyExit = $LASTEXITCODE
+            }
+            finally { $ErrorActionPreference = $savedPreference }
+            if ($null -eq $proxyExit -or $proxyExit -ne 0 -or @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count) {
+                Write-Status 'ModuleAdd: machine WinHTTP proxy discovery failed.'
+                throw 'ModuleAdd could not read the machine WinHTTP proxy.'
+            }
+            $winHttp = $output -join "`n"
+            if ($winHttp -match 'Proxy Server\(s\)\s*:\s*(\S+)') {
+                $ProxyAddress = $Matches[1].Trim()
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($ProxyAddress)) { return $null }
+    $ProxyAddress = $ProxyAddress.Trim()
+    if ($ProxyAddress -notmatch '^[a-z][a-z0-9+.-]*://') { $ProxyAddress = "http://$ProxyAddress" }
+    $proxyUri = $null
+    if (-not [Uri]::TryCreate($ProxyAddress, [UriKind]::Absolute, [ref]$proxyUri) -or $proxyUri.Scheme -notin @('http', 'https')) {
+        Write-Status 'ModuleAdd: configured machine proxy is invalid.'
+        throw 'ModuleAdd requires a valid absolute HTTP(S) proxy endpoint.'
+    }
+    try {
+        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($proxyUri, $true)
+        Write-Verbose 'ModuleAdd: using the configured package proxy.'
+        return $proxyUri
+    }
+    catch {
+        Write-Status 'ModuleAdd: the process package proxy could not be initialized.'
+        throw
+    }
+}
+
 [DscResource()]
 class ModuleAdd {
     [DscProperty(Key)]
@@ -7758,6 +7801,14 @@ class ModuleAdd {
         # causing Install-Module to hang or time out for up to 30 minutes.
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+        # PackageManagement does not reliably inherit machine.config proxy
+        # changes in a later DSC AppDomain. This was already fixed for Phase 3
+        # download resources; establish the same bridge here and also pass the
+        # URI explicitly to every network-backed package command.
+        $packageProxyParams = @{}
+        $packageProxy = Initialize-ModuleAddProxy
+        if ($packageProxy) { $packageProxyParams.Proxy = $packageProxy }
+
         # Pre-import package modules quietly to prevent DSC verbose log
         # flooding with hundreds of "Importing cmdlet ..." lines.
         $savedVP = $global:VerbosePreference; $global:VerbosePreference = 'SilentlyContinue'
@@ -7778,16 +7829,17 @@ class ModuleAdd {
         try {
         
         IF ($null -eq $NuGet) {
-            #Install-PackageProvider Nuget -force -Confirm:$false
-            Find-PackageProvider -Name NuGet -Force | Install-PackageProvider -Force -Scope AllUsers -Confirm:$false
-            Register-PackageSource -Name nuget.org -Location https://www.nuget.org/api/v2 -ProviderName NuGet -Force -Trusted
+            $provider = Find-PackageProvider -Name NuGet -Force -ErrorAction Stop @packageProxyParams
+            if (-not $provider) { throw 'NuGet package provider discovery returned no provider.' }
+            $provider | Install-PackageProvider -Force -Scope AllUsers -Confirm:$false -ErrorAction Stop @packageProxyParams | Out-Null
+            Register-PackageSource -Name nuget.org -Location https://www.nuget.org/api/v2 -ProviderName NuGet -Force -Trusted -ErrorAction Stop | Out-Null
         }
 
         $module = Get-InstalledModule -Name PowerShellGet -ErrorAction SilentlyContinue -WarningAction SilentlyContinue 
 
         if ($null -eq $module) {
             try { 
-                Install-Module -Name PowerShellGet -Force -Confirm:$false -Scope $_userScope -ErrorAction Stop
+                Install-Module -Name PowerShellGet -Force -Confirm:$false -Scope $_userScope -ErrorAction Stop @packageProxyParams
             }
             catch {
                 $global:VerbosePreference = $savedVP
@@ -7796,7 +7848,7 @@ class ModuleAdd {
                 write-Status "Retry. Installing powershell module PowerShellGet for scope $_userScope"
                 Clear-DnsClientCache -ErrorAction SilentlyContinue
                 Start-Sleep -Seconds 20
-                Install-Module -Name PowerShellGet -Force -Confirm:$false -Scope $_userScope -SkipPublisherCheck -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+                Install-Module -Name PowerShellGet -Force -Confirm:$false -Scope $_userScope -SkipPublisherCheck -ErrorAction Stop -WarningAction SilentlyContinue @packageProxyParams
             }
         }
 
@@ -7812,7 +7864,7 @@ class ModuleAdd {
             if ($this.Clobber -eq 'Yes') {
                 try {
                     write-Status "Installing powershell module $_moduleName for scope $_userScope."
-                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -AllowClobber -ErrorAction Stop
+                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -AllowClobber -ErrorAction Stop @packageProxyParams
                 }
                 catch {
                     $global:VerbosePreference = $savedVP
@@ -7821,13 +7873,13 @@ class ModuleAdd {
                     write-Status "Retry. Installing powershell module $_moduleName for scope $_userScope.."
                     Clear-DnsClientCache -ErrorAction SilentlyContinue
                     Start-Sleep -Seconds 20
-                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -AllowClobber -SkipPublisherCheck -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -AllowClobber -SkipPublisherCheck -ErrorAction Stop -WarningAction SilentlyContinue @packageProxyParams
                 }
             }
             else {
                 try {
                     write-Status "Installing powershell module $_moduleName for scope $_userScope..."
-                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -ErrorAction Stop
+                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -ErrorAction Stop @packageProxyParams
                 }
                 catch {
                     $global:VerbosePreference = $savedVP
@@ -7836,7 +7888,7 @@ class ModuleAdd {
                     write-Status "Retry. Installing powershell module $_moduleName for scope $_userScope...."
                     Clear-DnsClientCache -ErrorAction SilentlyContinue
                     Start-Sleep -Seconds 20
-                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -SkipPublisherCheck -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+                    Install-Module -Name $_moduleName -Force -Confirm:$false -Scope $_userScope -SkipPublisherCheck -ErrorAction Stop -WarningAction SilentlyContinue @packageProxyParams
                 }
             }
         }

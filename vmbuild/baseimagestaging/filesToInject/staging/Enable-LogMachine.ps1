@@ -14,21 +14,26 @@ function Add-Permissions {
     # (SMS_DP$, C:\PBIRS) break ACL inheritance and don't include the interactive
     # admin, which is why the shortcut/Explorer reported "cannot be accessed"
     # until the user manually clicked Continue.
-    $identities = @('BUILTIN\Administrators')
-    if ($env:UserName -and $env:UserName -ne 'SYSTEM') { $identities += $env:UserName }
+    $identities = @([pscustomobject]@{
+            AclIdentity = [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'
+            IcaclsIdentity = '*S-1-5-32-544'
+        })
+    if ($env:UserName -and $env:UserName -ne 'SYSTEM') {
+        $identities += [pscustomobject]@{ AclIdentity = $env:UserName; IcaclsIdentity = $env:UserName }
+    }
 
     # Grant Read+Execute (with inheritance) on the target log folder itself.
-    foreach ($id in $identities) {
+    foreach ($identity in $identities) {
         try {
             $acl = Get-Acl $folderPath
             $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $id, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+                $identity.AclIdentity, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
             $acl.SetAccessRule($rule)
             Set-Acl -Path $folderPath -AclObject $acl -ErrorAction Stop
         }
         catch {
             # Fall back to icacls, which can lean on privileges Set-Acl can't.
-            try { & icacls "$folderPath" /grant "${id}:(OI)(CI)RX" /T /C 2>$null | Out-Null } catch { }
+            try { & icacls "$folderPath" /grant "$($identity.IcaclsIdentity):(OI)(CI)RX" /T /C 2>$null | Out-Null } catch { }
         }
     }
 
@@ -41,16 +46,16 @@ function Add-Permissions {
         while ($parent) {
             $grand = Split-Path $parent -Parent
             if (-not $grand) { break }   # reached the drive root (e.g. E:\)
-            foreach ($id in $identities) {
+            foreach ($identity in $identities) {
                 try {
                     $pacl = Get-Acl $parent
                     $prule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                        $id, 'ReadAndExecute', 'None', 'None', 'Allow')
+                        $identity.AclIdentity, 'ReadAndExecute', 'None', 'None', 'Allow')
                     $pacl.SetAccessRule($prule)
                     Set-Acl -Path $parent -AclObject $pacl -ErrorAction Stop
                 }
                 catch {
-                    try { & icacls "$parent" /grant "${id}:(RX)" /C 2>$null | Out-Null } catch { }
+                    try { & icacls "$parent" /grant "$($identity.IcaclsIdentity):(RX)" /C 2>$null | Out-Null } catch { }
                 }
             }
             $parent = $grand
@@ -198,17 +203,17 @@ else {
         $fileTime = $dateTime.ToFileTime()
         $hi = ($fileTime -shr 32)
         $low = ($fileTime -band 0xFFFFFFFFL)
-        ($hi.ToString("X8") + $low.ToString("X8")).ToLower()
+        ($hi.ToString("X8") + $low.ToString("X8")).ToLowerInvariant()
     }
 
     function Set-FileTypeAssociation {
         param ([string]$Extension, [string]$ProgId, [int]$MaxRetries = 2)
 
         # Get user SID (domain-aware)
-        $userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent().User).Value.ToLower()
+        $userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent().User).Value.ToLowerInvariant()
         $userDateTime = Get-HexDateTime
 
-        $baseInfo = "$Extension$userSid$ProgId$userDateTime$script:UserExperience".ToLower()
+        $baseInfo = "$Extension$userSid$ProgId$userDateTime$script:UserExperience".ToLowerInvariant()
         $progHash = Get-Hash $baseInfo
 
         if (-not $progHash) {
@@ -253,7 +258,7 @@ namespace RegHelper {
                 Start-Sleep -Milliseconds 200
                 try { [RegHelper.Utils]::DeleteKey($ucKeyPath) } catch {}
                 $userDateTime = Get-HexDateTime
-                $baseInfo = "$Extension$userSid$ProgId$userDateTime$script:UserExperience".ToLower()
+                $baseInfo = "$Extension$userSid$ProgId$userDateTime$script:UserExperience".ToLowerInvariant()
                 $progHash = Get-Hash $baseInfo
                 if (-not $progHash) { return $false }
             }
@@ -622,10 +627,15 @@ if ($p -and $p.ProxyEnable -eq 1 -and $p.ProxyServer) {
 $conn = "$hkcu\Connections"
 if (-not (Test-Path $conn)) { New-Item $conn -Force | Out-Null }
 $old = (Get-ItemProperty $conn -Name DefaultConnectionSettings -EA SilentlyContinue).DefaultConnectionSettings
-$ctr = if ($old -and $old.Length -ge 4) { [BitConverter]::ToUInt32($old,0)+1 } else { 46 }
+$ctr = 1
+if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old,0) -eq 0x46) {
+    $previous = [BitConverter]::ToUInt32($old,4)
+    if ($previous -lt [uint32]::MaxValue) { $ctr = $previous + 1 }
+}
 if ($en) { $pB=[Text.Encoding]::ASCII.GetBytes($pS); $bB=[Text.Encoding]::ASCII.GetBytes($bL); $fl=[uint32]3 }
 else      { $pB=[byte[]]@(); $bB=[byte[]]@(); $fl=[uint32]9 }
-$blob = New-Object byte[] (4+4+4+$pB.Length+4+$bB.Length+4+32); $o=0
+$blob = New-Object byte[] (4+4+4+4+$pB.Length+4+$bB.Length+4+32); $o=0
+[Array]::Copy([BitConverter]::GetBytes([uint32]0x46),0,$blob,$o,4); $o+=4
 [Array]::Copy([BitConverter]::GetBytes([uint32]$ctr),0,$blob,$o,4); $o+=4
 [Array]::Copy([BitConverter]::GetBytes($fl),0,$blob,$o,4); $o+=4
 [Array]::Copy([BitConverter]::GetBytes([uint32]$pB.Length),0,$blob,$o,4); $o+=4
@@ -661,28 +671,38 @@ elseif (-not $proxyConfigured -and $taskExists) {
 #     at every user logon, so the values self-heal within seconds.
 $systemTaskName = 'MemLabs-SetMachineProxy'
 $hklmProxyServer = (Get-ItemProperty -Path $hklmIeKey -Name 'ProxyServer' -ErrorAction SilentlyContinue).ProxyServer
+$hklmProxyBypass = [string](Get-ItemProperty -Path $hklmIeKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue).ProxyOverride
 $systemTaskExists = Get-ScheduledTask -TaskName $systemTaskName -ErrorAction SilentlyContinue
 
 if ($proxyConfigured -and $hklmProxyServer) {
     $machineTaskScript = @'
 $srv = '__PROXY_SERVER__'
+$bypass = '__PROXY_BYPASS__'
 $ie  = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
 Set-ItemProperty $ie -Name ProxyEnable           -Value 1    -Type DWord  -Force -ErrorAction SilentlyContinue
 Set-ItemProperty $ie -Name ProxyServer           -Value $srv -Type String -Force -ErrorAction SilentlyContinue
+Set-ItemProperty $ie -Name ProxyOverride         -Value $bypass -Type String -Force -ErrorAction SilentlyContinue
 Set-ItemProperty $ie -Name ProxySettingsPerUser  -Value 0    -Type DWord  -Force -ErrorAction SilentlyContinue
 $conn = ($ie + '\Connections')
 if (-not (Test-Path $conn)) { New-Item $conn -Force | Out-Null }
 $old = (Get-ItemProperty $conn -Name DefaultConnectionSettings -EA SilentlyContinue).DefaultConnectionSettings
-$ctr = if ($old -and $old.Length -ge 4) { [BitConverter]::ToUInt32($old,0)+1 } else { 46 }
+$ctr = 1
+if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old,0) -eq 0x46) {
+    $previous = [BitConverter]::ToUInt32($old,4)
+    if ($previous -lt [uint32]::MaxValue) { $ctr = $previous + 1 }
+}
 $pB = [Text.Encoding]::ASCII.GetBytes($srv)
-$blob = New-Object byte[] (4+4+4+$pB.Length+4+0+4+32); $o=0
+$bB = [Text.Encoding]::ASCII.GetBytes($bypass)
+$blob = New-Object byte[] (4+4+4+4+$pB.Length+4+$bB.Length+4+32); $o=0
+[Array]::Copy([BitConverter]::GetBytes([uint32]0x46),0,$blob,$o,4); $o+=4
 [Array]::Copy([BitConverter]::GetBytes([uint32]$ctr),0,$blob,$o,4); $o+=4
 [Array]::Copy([BitConverter]::GetBytes([uint32]3),0,$blob,$o,4); $o+=4
 [Array]::Copy([BitConverter]::GetBytes([uint32]$pB.Length),0,$blob,$o,4); $o+=4
 if ($pB.Length) { [Array]::Copy($pB,0,$blob,$o,$pB.Length); $o+=$pB.Length }
-[Array]::Copy([BitConverter]::GetBytes([uint32]0),0,$blob,$o,4); $o+=4
+[Array]::Copy([BitConverter]::GetBytes([uint32]$bB.Length),0,$blob,$o,4); $o+=4
+if ($bB.Length) { [Array]::Copy($bB,0,$blob,$o,$bB.Length); $o+=$bB.Length }
 Set-ItemProperty $conn -Name DefaultConnectionSettings -Value $blob -Type Binary -Force -ErrorAction SilentlyContinue
-'@ -replace '__PROXY_SERVER__', $hklmProxyServer
+'@.Replace('__PROXY_SERVER__', $hklmProxyServer.Replace("'", "''")).Replace('__PROXY_BYPASS__', $hklmProxyBypass.Replace("'", "''"))
 
     try {
         $sysAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
