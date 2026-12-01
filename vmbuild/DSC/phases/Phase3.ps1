@@ -122,6 +122,8 @@
             DependsOn  = $addUserDependency
             GetScript  = { @{ Result = "$([System.Net.WebRequest]::DefaultWebProxy)" } }
             TestScript = {
+                try { $null = TemplateHelpDSC\Save-DscProxyContext -Resource 'EnsureProcessProxy' -Stage Test }
+                catch { Write-Verbose 'EnsureProcessProxy: process proxy evidence could not be saved.' }
                 try {
                     $proxyMatches = {
                         param([Uri]$Actual, [Uri]$Expected)
@@ -144,6 +146,7 @@
                 return $false
             }
             SetScript  = {
+                try {
                 $proxyUri = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
                 if ($proxyUri) {
                     $bypass = [Environment]::GetEnvironmentVariable('NO_PROXY', 'Machine')
@@ -157,6 +160,11 @@
                     }
                     [System.Net.WebRequest]::DefaultWebProxy = $wp
                     Write-Verbose 'EnsureProcessProxy: applied the configured machine proxy.'
+                }
+                }
+                finally {
+                    try { $null = TemplateHelpDSC\Save-DscProxyContext -Resource 'EnsureProcessProxy' -Stage Set }
+                    catch { Write-Verbose 'EnsureProcessProxy: process proxy evidence could not be saved.' }
                 }
             }
         }

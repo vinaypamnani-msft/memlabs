@@ -1151,6 +1151,7 @@ class InstallADK {
             if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }
 
             $full = @($argv) + @('/log', $logFile)
+            $null = Save-DscProxyContext -Resource "InstallADK.$label" -Stage BeforeSetup
             Write-Status ("ADK {0}: running adksetup (downloading + installing, may take several minutes): {1} {2}" -f $label, $exe, ($full -join ' '))
             # MEASURED 2026-08-29: one successful leg took 64m, then WinPE ran another 3h53m
             # without returning before the outer 5h phase timeout. Keep a conservative 90m hard
@@ -7732,6 +7733,102 @@ function Test-ModuleAvailable {
     finally { $global:VerbosePreference = $savedVP }
 }
 
+function Save-DscProxyContext {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Resource,
+        [Parameter(Mandatory)][ValidateSet('Test', 'Set', 'BeforeProxy', 'ProxyReady', 'Failed', 'BeforeSetup')][string]$Stage,
+        [string]$DiagnosticRoot = 'C:\staging\DSC\ProxyEvidence',
+        [AllowEmptyString()][string]$ExpectedProxyAddress
+    )
+
+    $key = [regex]::Replace($Resource, '[^A-Za-z0-9._-]', '_')
+    if ($key.Length -gt 80) { $key = $key.Substring(0, 80) }
+    $temporaryPath = $null
+    try {
+        $safeEndpoint = {
+            param([AllowNull()][string]$Address)
+            if ([string]::IsNullOrWhiteSpace($Address)) { return $null }
+            if ($Address -notmatch '^[a-z][a-z0-9+.-]*://') { $Address = "http://$Address" }
+            $uri = $null
+            if (-not [Uri]::TryCreate($Address, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http', 'https')) {
+                return '[invalid proxy endpoint]'
+            }
+            return $uri.GetComponents([UriComponents]::SchemeAndServer, [UriFormat]::UriEscaped)
+        }
+        if (-not $PSBoundParameters.ContainsKey('ExpectedProxyAddress')) {
+            $ExpectedProxyAddress = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
+        }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $identitySid = $identity.User.Value }
+        finally { $identity.Dispose() }
+        $record = [ordered]@{
+            SchemaVersion = 1
+            CapturedAtUtc = [DateTime]::UtcNow.ToString('o')
+            Resource = $key
+            Stage = $Stage
+            ProcessId = $PID
+            ProcessBitness = [IntPtr]::Size * 8
+            IdentitySid = $identitySid
+            IsSystem = $identitySid -eq 'S-1-5-18'
+            AppDomainId = [AppDomain]::CurrentDomain.Id
+            AppDomainName = [AppDomain]::CurrentDomain.FriendlyName
+            ExpectedEndpoint = (& $safeEndpoint $ExpectedProxyAddress)
+            ProxyType = $null
+            ProxyAddress = $null
+            BypassProxyOnLocal = $null
+            BypassRuleCount = $null
+            ResolutionStatus = 'NotProbedNonStaticProxy'
+            Routes = @()
+            SourceModuleSha256 = $null
+            Note = 'Static process routing only; no HTTP request or native-installer connectivity test'
+        }
+        $moduleFile = $MyInvocation.MyCommand.ScriptBlock.File
+        if ($moduleFile) { $record.SourceModuleSha256 = (Get-FileHash -LiteralPath $moduleFile -Algorithm SHA256 -ErrorAction Stop).Hash }
+        $proxy = [Net.WebRequest]::DefaultWebProxy
+        if ($proxy) { $record.ProxyType = $proxy.GetType().FullName }
+        if ($null -eq $proxy -or ($proxy -is [Net.WebProxy] -and $proxy.Address)) {
+            $record.ResolutionStatus = 'StaticRoutingCaptured'
+            if ($proxy) {
+                $record.ProxyAddress = & $safeEndpoint $proxy.Address.AbsoluteUri
+                $record.BypassProxyOnLocal = $proxy.BypassProxyOnLocal
+                $record.BypassRuleCount = @($proxy.BypassList).Count
+            }
+            foreach ($target in @([Uri]'https://aka.ms/', [Uri]'http://memlabs-proxy-diagnostic/')) {
+                $resolved = if ($proxy) { $proxy.GetProxy($target) } else { $target }
+                $record.Routes += [pscustomobject]@{
+                    Target = $target.AbsoluteUri
+                    ResolvedEndpoint = (& $safeEndpoint $resolved.AbsoluteUri)
+                    Bypassed = $resolved.Equals($target)
+                }
+            }
+        }
+        $null = New-Item -ItemType Directory -Path $DiagnosticRoot -Force -ErrorAction Stop
+        $path = Join-Path $DiagnosticRoot "$key-$Stage.json"
+        $temporaryPath = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+        $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temporaryPath -Encoding UTF8 -ErrorAction Stop
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            [IO.File]::Replace($temporaryPath, $path, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($temporaryPath, $path)
+        }
+        return $true
+    }
+    catch {
+        Write-Warning "DSC process proxy evidence could not be saved for $key/$Stage ($($_.Exception.GetType().Name))." -WarningAction Continue
+        return $false
+    }
+    finally {
+        try {
+            if ($temporaryPath -and (Test-Path -LiteralPath $temporaryPath)) {
+                Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+            }
+        }
+        catch { Write-Warning "DSC process proxy temporary evidence could not be removed for $key/$Stage." -WarningAction Continue }
+    }
+}
+
 function Initialize-ModuleAddProxy {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$ProxyAddress)
@@ -7806,8 +7903,14 @@ class ModuleAdd {
         # download resources; establish the same bridge here and also pass the
         # URI explicitly to every network-backed package command.
         $packageProxyParams = @{}
-        $packageProxy = Initialize-ModuleAddProxy
+        $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage BeforeProxy
+        try { $packageProxy = Initialize-ModuleAddProxy }
+        catch {
+            $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage Failed
+            throw
+        }
         if ($packageProxy) { $packageProxyParams.Proxy = $packageProxy }
+        $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage ProxyReady
 
         # Pre-import package modules quietly to prevent DSC verbose log
         # flooding with hundreds of "Importing cmdlet ..." lines.
@@ -7893,7 +7996,12 @@ class ModuleAdd {
             }
         }
 
-        } finally { $global:VerbosePreference = $savedVP }
+        }
+        catch {
+            $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage Failed
+            throw
+        }
+        finally { $global:VerbosePreference = $savedVP }
 
         # Verify the module is actually usable now and stamp a marker so future
         # Test() calls (a phase re-run, or Phase 4/5/7 which each ModuleAdd
@@ -7911,6 +8019,7 @@ class ModuleAdd {
     [bool] Test() {
 
         $_ModuleName = $this.CheckModuleName
+        $null = Save-DscProxyContext -Resource "ModuleAdd.$_ModuleName" -Stage Test
         write-verbose ('Searching for module:' + $_ModuleName)
 
         # Fast path: a previously-verified install drops a marker file. When the

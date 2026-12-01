@@ -1953,11 +1953,32 @@ Validate with
 ## Interrupted ADK acquisition evidence
 
 When Phase 3 fails or is gracefully cancelled, the launcher collects ADK evidence
-from the selected CAS, Primary, passive site, and SMS Provider VMs after stopping
-its workers and before closing PowerShell Direct sessions. It saves current DSC
+from the selected CAS, Primary, passive site, and SMS Provider VMs. Failed or
+gracefully cancelled Phases 4, 5 and 7 also collect package/proxy evidence from
+their SQL/module targets, using the same node builders as deployment. Collection
+runs after stopping workers and before closing PowerShell Direct sessions. It saves current DSC
 and ADK setup log excerpts beside the host build log, plus an `AdkAcquisition.json`
 manifest with bootstrapper versions/SHA-256 hashes, WinHTTP output, and machine
-and SYSTEM-profile proxy settings. Proxy credentials and signed-URL secrets are
+and SYSTEM-profile proxy settings. The snapshot decodes native connection blob
+version, counter, flags, proxy, bypass and PAC fields; malformed data is retained
+as an explicit decode failure, never replaced or repaired. It records helper
+SHA-256 identity, scheduled-task state/results, and exact action-argument matches
+against the current helper and machine settings, without saving task arguments
+or credential-bearing argument hashes. A mismatch is byte-identity evidence,
+not proof that an equivalent task definition is broken.
+
+The Phase 3 bridge, ADK resource and `ModuleAdd` also save bounded process-context
+records from inside DSC: SID/SYSTEM identity, PID/bitness, AppDomain, module hash,
+configured/actual safe proxy endpoints, and external/local routing decisions.
+Non-static proxy implementations are explicitly not probed, to avoid WPAD
+network discovery during diagnostics. These records are routing observations,
+not HTTP connectivity tests. Files predating the current phase are marked stale;
+missing current-phase context makes the capture partial. Later-phase bundles
+use a `PackageAcquisition.json` suffix and do not require ADK logs.
+Process records are replaced atomically; a failed write preserves the previous
+snapshot and emits a warning without changing the installation outcome.
+
+Proxy credentials and signed-URL secrets are
 redacted. Quoted sensitive values are withheld whole; ambiguous credential or
 signed-query records are withheld rather than risking secret fragments.
 The manifest marks redacted or withheld log content explicitly.

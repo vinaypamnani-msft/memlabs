@@ -22,7 +22,47 @@ $guestDsc = Join-Path $work 'guest-dsc'
 $guestInstallers = Join-Path $work 'guest-installers'
 $hostLogs = Join-Path $work 'host-logs'
 $adkLogs = Join-Path $guestDsc 'ADKSetupLogs'
-New-Item -ItemType Directory -Path $guestDsc, $guestInstallers, $hostLogs, $adkLogs | Out-Null
+$processLogs = Join-Path $guestDsc 'ProxyEvidence'
+New-Item -ItemType Directory -Path $guestDsc, $guestInstallers, $hostLogs, $adkLogs, $processLogs | Out-Null
+$processLog = Join-Path $processLogs 'ModuleAdd.SqlServer-ProxyReady.json'
+[IO.File]::WriteAllText($processLog, '{"SchemaVersion":1,"Resource":"ModuleAdd.SqlServer","Stage":"ProxyReady","IsSystem":true}')
+$referenceHelper = Join-Path $RootPath 'baseimagestaging\filesToInject\staging\Enable-LogMachine.ps1'
+$guestHelper = Join-Path $work 'Enable-LogMachine.ps1'
+Copy-Item -LiteralPath $referenceHelper -Destination $guestHelper
+$helperAst = [Management.Automation.Language.Parser]::ParseFile($referenceHelper, [ref]$null, [ref]$null)
+$script:TaskArguments = @{}
+foreach ($name in @('$taskScript', '$machineTaskScript')) {
+    $assignment = @($helperAst.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq $name
+            }, $true))[0]
+    $expression = [scriptblock]::Create('param($hklmProxyServer, $hklmProxyBypass)' + "`n" + $assignment.Right.Extent.Text)
+    $body = & $expression 'http://fixture:proxy-secret@proxy.example:3128' '<local>;*.example.test;192.168.4.*'
+    $taskName = if ($name -eq '$taskScript') { 'MemLabs-SetUserProxy' } else { 'MemLabs-SetMachineProxy' }
+    $script:TaskArguments[$taskName] = '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + $body.Replace('"', '\"') + '"'
+}
+$proxyBytes = [Text.Encoding]::ASCII.GetBytes('http://fixture:proxy-secret@proxy.example:3128')
+$bypassBytes = [Text.Encoding]::ASCII.GetBytes('<local>;*.example.test;192.168.4.*')
+$pacBytes = [Text.Encoding]::ASCII.GetBytes('https://pac.example/proxy.pac')
+$script:NativeBlob = [byte[]]::new(16 + $proxyBytes.Length + 4 + $bypassBytes.Length + 4 + $pacBytes.Length + 32)
+[BitConverter]::GetBytes([uint32]0x46).CopyTo($script:NativeBlob, 0)
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($script:NativeBlob, 4)
+[BitConverter]::GetBytes([uint32]3).CopyTo($script:NativeBlob, 8)
+[BitConverter]::GetBytes([uint32]$proxyBytes.Length).CopyTo($script:NativeBlob, 12)
+$proxyBytes.CopyTo($script:NativeBlob, 16)
+[BitConverter]::GetBytes([uint32]$bypassBytes.Length).CopyTo($script:NativeBlob, (16 + $proxyBytes.Length))
+$bypassBytes.CopyTo($script:NativeBlob, (20 + $proxyBytes.Length))
+[BitConverter]::GetBytes([uint32]$pacBytes.Length).CopyTo($script:NativeBlob, (20 + $proxyBytes.Length + $bypassBytes.Length))
+$pacBytes.CopyTo($script:NativeBlob, (24 + $proxyBytes.Length + $bypassBytes.Length))
+$validBlob = $script:NativeBlob.Clone()
+$phaseAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RootPath 'common\Common.Phases.ps1'), [ref]$null, [ref]$null)
+foreach ($phase in @(4, 5, 7)) {
+    $definition = @($phaseAst.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-Phase${phase}ConfigurationData"
+            }, $true))[0]
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
 $script:Common = [pscustomobject]@{ LogPath = Join-Path $hostLogs 'VMBuild.fixture.log' }
 $script:Mode = 'Normal'
 $script:NativeExit = 0
@@ -49,7 +89,26 @@ function Get-ItemProperty {
     [CmdletBinding()]
     param([string]$LiteralPath)
     if ($LiteralPath -notmatch '^(?:HKLM:|Registry::)') { throw "Unexpected registry fixture: $LiteralPath" }
-    [pscustomobject]@{ ProxyEnable = 1; ProxyServer = 'http://fixture:proxy-secret@proxy.example:3128'; ProxySettingsPerUser = 0 }
+    if ($LiteralPath.EndsWith('\Connections')) {
+        return [pscustomobject]@{ DefaultConnectionSettings = $script:NativeBlob }
+    }
+    [pscustomobject]@{ ProxyEnable = 1; ProxyServer = 'http://fixture:proxy-secret@proxy.example:3128'; ProxyOverride = '<local>;*.example.test;192.168.4.*'; ProxySettingsPerUser = 0 }
+}
+function Get-ScheduledTask {
+    [CmdletBinding()]
+    param($TaskName, $TaskPath)
+    $null = $TaskPath
+    [pscustomobject]@{
+        State = 'Ready'
+        Principal = [pscustomobject]@{ UserId = 'S-1-5-18'; GroupId = ''; RunLevel = 'Highest' }
+        Actions = @([pscustomobject]@{ Execute = 'powershell.exe'; Arguments = $script:TaskArguments[$TaskName] })
+    }
+}
+function Get-ScheduledTaskInfo {
+    [CmdletBinding()]
+    param($TaskName, $TaskPath)
+    $null = $TaskName, $TaskPath
+    [pscustomobject]@{ LastRunTime = (Get-Date); LastTaskResult = 0 }
 }
 function Get-Item {
     [CmdletBinding()]
@@ -83,7 +142,7 @@ function Invoke-VmCommand {
     if ($script:Mode -eq 'Timeout') {
         return [pscustomobject]@{ ScriptBlockFailed = $true; ScriptBlockOutput = $null; TimedOut = $true; ErrorDetails = @('fixture timeout') }
     }
-    $evidence = & $ScriptBlock $guestDsc $guestInstallers
+    $evidence = & $ScriptBlock $guestDsc $guestInstallers $ArgumentList[2] $ArgumentList[3] $ArgumentList[4]
     $script:LastGuestEvidenceJson = $evidence | ConvertTo-Json -Depth 12
     [pscustomobject]@{ ScriptBlockFailed = $false; ScriptBlockOutput = $evidence; TimedOut = $false }
 }
@@ -94,6 +153,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $guestDsc 'DSC_Log.log'), 'current DSC evidence known-admin-secret')
     [IO.File]::WriteAllText((Join-Path $adkLogs 'adksetup-winpe.log'),
         'native failure https://fixture:proxy-secret@download.example/file?sig=sas-secret&sv=1')
+    [IO.File]::WriteAllText((Join-Path $adkLogs 'adksetup-deptools-process.json'), '{"RootPid":1234,"TimedOut":true}')
     $oldLog = Join-Path $adkLogs 'old.log'
     [IO.File]::WriteAllText($oldLog, 'old-run evidence')
     (Get-Item -LiteralPath $oldLog).LastWriteTime = (Get-Date).AddHours(-9)
@@ -108,10 +168,27 @@ try {
     Assert-Equal 3 @($manifest.Evidence.Bootstrappers).Count 'both WinPE filename conventions are inventoried'
     Assert-Equal ((Get-FileHash -LiteralPath $adkExe -Algorithm SHA256).Hash) $manifest.Evidence.Bootstrappers[0].SHA256 'actual bootstrapper bytes are hashed'
     Assert-Equal $false $manifest.Evidence.Bootstrappers[1].Exists 'missing bootstrapper is explicit'
-    Assert-Equal 1 $manifest.Evidence.Sources.RecentAdkLogCount 'old-run ADK logs are excluded'
+    Assert-Equal 2 $manifest.Evidence.Sources.RecentAdkLogCount 'recent native log and watchdog JSON are captured while old-run logs are excluded'
     Assert-Equal $true ($manifest.Evidence.CollectionContext -match 'not an effective') 'proxy collection does not claim connectivity validation'
     Assert-Equal 0 $manifest.Evidence.Proxy.WinHttp.ExitCode 'native proxy exit code is retained'
     Assert-Equal 4 @($manifest.Evidence.Proxy.Registry).Count 'machine, 32-bit, policy and SYSTEM keys are captured'
+    Assert-Equal 4 @($manifest.Evidence.Proxy.Connections).Count 'native connection snapshots include machine, 32-bit, policy and SYSTEM locations'
+    $connection = $manifest.Evidence.Proxy.Connections[0].DefaultConnectionSettings
+    Assert-Equal $true $connection.Decoded 'canonical native connection data is decoded rather than inferred from named settings'
+    Assert-Equal 70 $connection.Version 'native version DWORD is retained'
+    Assert-Equal ([uint32]::MaxValue) $connection.Counter 'full unsigned change counter is retained'
+    Assert-Equal 3 $connection.Flags 'native flags are retained'
+    Assert-Equal '<local>;*.example.test;192.168.4.*' $connection.ProxyOverride 'native bypass bytes reach the host'
+    Assert-Equal 'https://pac.example/proxy.pac' $connection.AutoConfigURL 'nonempty native PAC data reaches the host without being executed'
+    Assert-Equal 1 @(Get-ChildItem -LiteralPath $hostLogs -Filter 'ADK-OK-*-adksetup-deptools-process.json').Count 'watchdog JSON is persisted beside the host log'
+    Assert-Equal $true $manifest.Evidence.Proxy.Helper.MatchesReference 'guest helper bytes are compared with the current source'
+    Assert-Equal 3 @($manifest.Evidence.Proxy.ScheduledTasks).Count 'parent and both proxy tasks are inventoried'
+    foreach ($taskName in @('MemLabs-SetUserProxy', 'MemLabs-SetMachineProxy')) {
+        $task = @($manifest.Evidence.Proxy.ScheduledTasks | Where-Object Name -eq $taskName)[0]
+        Assert-Equal $true $task.Actions[0].ArgumentsMatchCurrentHelperAndSettings 'actual task generation matches the source reference comparison'
+        Assert-Equal 0 $task.LastTaskResult 'task execution result reaches the host'
+    }
+    Assert-Equal 1 $manifest.Evidence.Sources.CurrentPhaseProcessProxyFileCount 'in-DSC process evidence is collected separately from the PowerShell Direct snapshot'
     Assert-Equal $false ($text -match 'proxy-secret|sas-secret|known-admin-secret') 'manifest excludes proxy, SAS and known admin secrets'
     Assert-Equal $true @($manifest.Evidence.Artifacts | Where-Object Name -eq 'DSC_Log.log')[0].Redacted 'host-side credential redaction is reflected in the manifest'
     $captured = @(Get-ChildItem -LiteralPath $hostLogs -Filter 'ADK-OK-*.log')
@@ -120,6 +197,50 @@ try {
     Assert-Equal $true $script:Calls[0].AsJob 'guest read uses a bounded remote job'
     Assert-Equal 15 $script:Calls[0].Timeout 'normal remote capture timeout is fifteen seconds'
     Assert-Equal 1 $script:Calls[0].Retries 'capture does not run the default session retry ladder'
+
+    $currentArguments = $script:TaskArguments['MemLabs-SetMachineProxy']
+    $script:TaskArguments['MemLabs-SetMachineProxy'] += ' # stale definition'
+    [IO.File]::AppendAllText($guestHelper, "`n# stale helper")
+    $null = Save-AdkAcquisitionDiagnosticsFromVm -VmName 'ADK-STALE-TASK' -DomainName 'example.test'
+    $staleTask = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $hostLogs -Filter 'ADK-STALE-TASK-*-AdkAcquisition.json').FullName -Raw | ConvertFrom-Json
+    Assert-Equal $false $staleTask.Evidence.Proxy.Helper.MatchesReference 'old helper bytes cannot be presented as the current helper'
+    Assert-Equal $false @($staleTask.Evidence.Proxy.ScheduledTasks | Where-Object Name -eq 'MemLabs-SetMachineProxy')[0].Actions[0].ArgumentsMatchCurrentHelperAndSettings 'stale task arguments are distinguishable from the current generated task'
+    $script:TaskArguments['MemLabs-SetMachineProxy'] = $currentArguments
+    Copy-Item -LiteralPath $referenceHelper -Destination $guestHelper -Force
+    foreach ($case in @('Short', 'LegacyHeader', 'OversizedString', 'WrongRegistryType')) {
+        $script:NativeBlob = $validBlob.Clone()
+        switch ($case) {
+            'Short' { $script:NativeBlob = [byte[]]::new(4) }
+            'LegacyHeader' { [BitConverter]::GetBytes([uint32]46).CopyTo($script:NativeBlob, 0) }
+            'OversizedString' { [BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($script:NativeBlob, 12) }
+            'WrongRegistryType' { $script:NativeBlob = 'not a REG_BINARY value' }
+        }
+        $null = Save-AdkAcquisitionDiagnosticsFromVm -VmName "ADK-BLOB-$case" -DomainName 'example.test'
+        $invalid = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $hostLogs -Filter "ADK-BLOB-$case-*-AdkAcquisition.json").FullName -Raw | ConvertFrom-Json
+        $entry = $invalid.Evidence.Proxy.Connections[0]
+        $decoded = $entry.DefaultConnectionSettings
+        $reason = if ($entry.Error) { $entry.Error } else { $decoded.Error }
+        Assert-Equal $true $entry.Exists "$case existing native data is not misreported as absent"
+        Assert-Equal $false ([bool]$decoded.Decoded) "$case native data is not falsely declared decoded"
+        Assert-Equal $true ([bool]$reason) "$case native data retains the diagnostic reason"
+    }
+    $script:NativeBlob = $validBlob.Clone()
+    (Get-Item -LiteralPath $processLog).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-1)
+    $null = Save-AdkAcquisitionDiagnosticsFromVm -VmName 'ADK-STALE-CONTEXT' -DomainName 'example.test' -PhaseStartedUtc ([DateTime]::UtcNow.AddMinutes(-5))
+    $staleContext = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $hostLogs -Filter 'ADK-STALE-CONTEXT-*-AdkAcquisition.json').FullName -Raw | ConvertFrom-Json
+    Assert-Equal 'Partial' $staleContext.CaptureStatus 'older DSC process records cannot make current-phase capture complete'
+    Assert-Equal 0 $staleContext.Evidence.Sources.CurrentPhaseProcessProxyFileCount 'old process context is distinguished from the current attempt'
+    Assert-Equal $true @($staleContext.Evidence.Artifacts | Where-Object Name -like 'ModuleAdd.*')[0].BeforeCurrentPhase 'older context is retained with a stale marker'
+    (Get-Item -LiteralPath $processLog).LastWriteTimeUtc = [DateTime]::UtcNow
+    $adkBackup = "$adkLogs-saved"
+    Move-Item -LiteralPath $adkLogs -Destination $adkBackup
+    try {
+        $null = Save-AdkAcquisitionDiagnosticsFromVm -VmName 'SQL-LATER' -DomainName 'example.test' -Phase 4
+        $later = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $hostLogs -Filter 'SQL-LATER-Phase4-*-PackageAcquisition.json').FullName -Raw | ConvertFrom-Json
+        Assert-Equal 'Collected' $later.CaptureStatus 'package-only nodes do not require nonexistent ADK logs'
+        Assert-Equal 'Phase4DidNotComplete' $later.Trigger 'later package failure records its actual phase'
+    }
+    finally { Move-Item -LiteralPath $adkBackup -Destination $adkLogs }
 
     $helperAst = [Management.Automation.Language.Parser]::ParseFile($helperPath, [ref]$null, [ref]$null)
     $protectAssignments = @($helperAst.FindAll({
@@ -255,6 +376,11 @@ try {
             [pscustomobject]@{ vmName = 'HIDDEN-PRI'; role = 'Primary'; hidden = $true }
             [pscustomobject]@{ vmName = 'CLIENT'; role = 'DomainMember' }
             [pscustomobject]@{ vmName = 'VISIBLE-PROVIDER'; role = 'SiteSystem'; InstallSMSProv = $true }
+            [pscustomobject]@{ vmName = 'SQL-A'; role = 'SQLAO'; sqlVersion = 'SQL2022'; OtherNode = 'SQL-B'; fileServerVM = 'FILESERVER' }
+            [pscustomobject]@{ vmName = 'SQL-B'; role = 'SQLAO'; sqlVersion = 'SQL2022' }
+            [pscustomobject]@{ vmName = 'REPORTING'; role = 'SiteSystem'; installRP = $true }
+            [pscustomobject]@{ vmName = 'SUP-ONLY'; role = 'SiteSystem'; installSUP = $true }
+            [pscustomobject]@{ vmName = 'LINUX'; role = 'Proxy' }
         )
     }
     $script:Calls.Clear()
@@ -271,12 +397,17 @@ try {
     if (-not $guards.Count) { throw 'Launcher interruption capture guard is missing.' }
     $guard = [scriptblock]::Create($guards[0].Extent.Text)
     $deployConfig = $config
-    $null = $deployConfig # Consumed dynamically by the extracted launcher guard.
+    $currentPhaseStartedUtc = [DateTime]::UtcNow.AddMinutes(-1)
+    $null = $deployConfig, $currentPhaseStartedUtc # Consumed dynamically by the extracted launcher guard.
     $script:Calls.Clear()
     foreach ($case in @(
             @{ Success = $true; Phase = 3; Count = 0 },
             @{ Success = $false; Phase = 2; Count = 0 },
-            @{ Success = $false; Phase = 3; Count = 2 }
+            @{ Success = $false; Phase = 3; Count = 2 },
+            @{ Success = $false; Phase = 4; Count = 6 },
+            @{ Success = $false; Phase = 5; Count = 2 },
+            @{ Success = $false; Phase = 7; Count = 1 },
+            @{ Success = $false; Phase = 8; Count = 0 }
         )) {
         $NewLabsuccess = $case.Success
         $currentPhase = $case.Phase
@@ -285,6 +416,8 @@ try {
         . $guard
         Assert-Equal $case.Count $script:Calls.Count "launcher capture guard success=$NewLabsuccess phase=$currentPhase"
         Assert-Equal $case.Success $NewLabsuccess 'diagnostics do not change the deployment outcome'
+        if ($case.Phase -eq 5) { Assert-Equal 'SQL-A,SQL-B' ($script:Calls.VmName -join ',') 'AOAG capture targets both module-install nodes, not the file server' }
+        if ($case.Phase -eq 7) { Assert-Equal 'REPORTING' ($script:Calls.VmName -join ',') 'package capture targets reporting, not SUP-only or Linux nodes' }
     }
     $launcherText = [IO.File]::ReadAllText($launcher)
     $captureAt = $launcherText.IndexOf('Save-InterruptedAdkDiagnostics -DeployConfig')

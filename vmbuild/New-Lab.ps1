@@ -1245,10 +1245,13 @@ try {
                 continue
             }
             $lastPhase = $currentPhase
+            $lastPhaseStartedUtc = $currentPhaseStartedUtc
             $currentPhase = $i
+            $currentPhaseStartedUtc = [DateTime]::UtcNow
             $configured = Resolve-PhaseResult -Raw (Start-Phase -Phase $i -deployConfig $deployConfig -WhatIf:$WhatIf) -Phase $i
             if ($global:PhaseSkipped) {
                 $currentPhase = $lastPhase
+                $currentPhaseStartedUtc = $lastPhaseStartedUtc
             }
             if (-not $configured) {
                 break
@@ -1693,8 +1696,8 @@ finally {
         Write-Log "$($leak.WorkerProcs) PowerShell job worker process(es) survived cleanup, holding $($leak.WorkerMB)MB. They will keep that memory until this shell exits; see the [JobLeak] lines above for pids." -Warning
     }
 
-    if ($NewLabsuccess -ne $true -and $currentPhase -eq 3 -and $deployConfig) {
-        try { Save-InterruptedAdkDiagnostics -DeployConfig $deployConfig }
+    if ($NewLabsuccess -ne $true -and $currentPhase -in @(3, 4, 5, 7) -and $deployConfig) {
+        try { Save-InterruptedAdkDiagnostics -DeployConfig $deployConfig -Phase $currentPhase -PhaseStartedUtc $currentPhaseStartedUtc }
         catch {
             Write-Log "Interrupted ADK diagnostic collection failed: $($_.Exception.Message)" -Warning
         }

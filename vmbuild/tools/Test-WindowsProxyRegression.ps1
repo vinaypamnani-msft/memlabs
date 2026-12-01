@@ -201,6 +201,109 @@ try {
         Assert-Equal $case.Match (& $matchesProxy $case.Actual $case.Expected) 'Phase 3 matches the exact proxy endpoint independently of culture'
     }
     $module = Get-TestAst 'DSC\TemplateHelpDSC\TemplateHelpDSC.psm1'
+    $saver = @($module.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Save-DscProxyContext'
+            }, $true))
+    if ($saver.Count -ne 1) { throw 'Expected the DSC process proxy evidence saver.' }
+    & {
+        param($Source)
+        function Test-Path {
+            [CmdletBinding()]
+            param($LiteralPath, $PathType)
+            Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
+        }
+        function New-Item {
+            [CmdletBinding()]
+            param($Path, $ItemType, [switch]$Force)
+            Microsoft.PowerShell.Management\New-Item @PSBoundParameters
+        }
+        . ([scriptblock]::Create($Source))
+        $directory = Join-Path ([IO.Path]::GetTempPath()) ('proxy-process-' + [guid]::NewGuid().ToString('N'))
+        $savedProxy = [Net.WebRequest]::DefaultWebProxy
+        try {
+            [Net.WebRequest]::DefaultWebProxy = [Net.WebProxy]::new([Uri]'http://fixture:proxy-secret@proxy.example:3128/?sig=signed-secret', $true)
+            Assert-Equal $true (Save-DscProxyContext -Resource 'Fixture' -Stage Set -DiagnosticRoot $directory -ExpectedProxyAddress 'http://fixture:proxy-secret@proxy.example:3128/?sig=signed-secret') 'DSC context is persisted without changing the configured process proxy'
+            $json = [IO.File]::ReadAllText((Join-Path $directory 'Fixture-Set.json'))
+            $context = $json | ConvertFrom-Json
+            Assert-Equal $PID $context.ProcessId 'snapshot comes from the actual executing process'
+            Assert-Equal ([AppDomain]::CurrentDomain.Id) $context.AppDomainId 'snapshot identifies the actual executing AppDomain'
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try { Assert-Equal $identity.User.Value $context.IdentitySid 'snapshot identifies the actual security token' }
+            finally { $identity.Dispose() }
+            Assert-Equal 'http://proxy.example:3128' $context.ExpectedEndpoint 'configured endpoint omits credentials and signed queries'
+            Assert-Equal 'http://proxy.example:3128' $context.Routes[0].ResolvedEndpoint 'effective external route is observed inside the executing process'
+            Assert-Equal $true $context.Routes[1].Bypassed 'local bypass is measured from the real proxy object'
+            Assert-Equal $false ($json -match 'proxy-secret|signed-secret') 'persisted process context contains no proxy credentials or query secret'
+            $loaded = Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $RootPath 'DSC\TemplateHelpDSC\TemplateHelpDSC.psd1') -Function Save-DscProxyContext -NoClobber -PassThru -ErrorAction Stop
+            try {
+                # The real module must not inherit this fixture's registry-writer mocks.
+                & $loaded {
+                    function script:Test-Path {
+                        [CmdletBinding()]
+                        param($LiteralPath, $PathType)
+                        Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
+                    }
+                    function script:New-Item {
+                        [CmdletBinding()]
+                        param($Path, $ItemType, [switch]$Force)
+                        Microsoft.PowerShell.Management\New-Item @PSBoundParameters
+                    }
+                }
+                Assert-Equal $true (TemplateHelpDSC\Save-DscProxyContext -Resource 'Qualified' -Stage Test -DiagnosticRoot $directory -ExpectedProxyAddress '') 'the Phase 3 module-qualified diagnostic command resolves through the actual manifest'
+                $qualified = [IO.File]::ReadAllText((Join-Path $directory 'Qualified-Test.json')) | ConvertFrom-Json
+                Assert-Equal ((Get-FileHash -LiteralPath (Join-Path $RootPath 'DSC\TemplateHelpDSC\TemplateHelpDSC.psm1') -Algorithm SHA256).Hash) $qualified.SourceModuleSha256 'module-qualified context identifies the real module file bytes'
+            }
+            finally { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $loaded -ErrorAction Stop }
+            if (-not ('MemLabsUnprobedProxyFixture' -as [type])) {
+                Add-Type -TypeDefinition @'
+public sealed class MemLabsUnprobedProxyFixture : System.Net.IWebProxy {
+    public int Calls;
+    public System.Net.ICredentials Credentials { get; set; }
+    public System.Uri GetProxy(System.Uri destination) { Calls++; throw new System.InvalidOperationException("must not resolve"); }
+    public bool IsBypassed(System.Uri host) { Calls++; throw new System.InvalidOperationException("must not resolve"); }
+}
+'@
+            }
+            $unprobed = New-Object MemLabsUnprobedProxyFixture
+            [Net.WebRequest]::DefaultWebProxy = $unprobed
+            Assert-Equal $true (Save-DscProxyContext -Resource 'Unprobed' -Stage Test -DiagnosticRoot $directory -ExpectedProxyAddress '') 'non-static proxy context is captured without invoking arbitrary resolution'
+            $unknown = [IO.File]::ReadAllText((Join-Path $directory 'Unprobed-Test.json')) | ConvertFrom-Json
+            Assert-Equal 'NotProbedNonStaticProxy' $unknown.ResolutionStatus 'unsupported proxy routing remains explicitly unproven'
+            Assert-Equal 0 $unprobed.Calls 'non-static proxy GetProxy and IsBypassed were never invoked'
+            [Net.WebRequest]::DefaultWebProxy = $null
+            $null = Save-DscProxyContext -Resource 'Direct' -Stage Test -DiagnosticRoot $directory -ExpectedProxyAddress ''
+            $direct = [IO.File]::ReadAllText((Join-Path $directory 'Direct-Test.json')) | ConvertFrom-Json
+            Assert-Equal 2 @($direct.Routes | Where-Object Bypassed).Count 'explicit direct routing is observed without inventing a proxy'
+            $previous = [IO.File]::ReadAllText((Join-Path $directory 'Fixture-Set.json'))
+            $locked = [IO.File]::Open((Join-Path $directory 'Fixture-Set.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                $replaceWarnings = @()
+                Assert-Equal $false (Save-DscProxyContext -Resource 'Fixture' -Stage Set -DiagnosticRoot $directory -ExpectedProxyAddress '' -WarningVariable replaceWarnings) 'replacement failure after temporary-file creation remains nonfatal'
+                Assert-Equal $true ($replaceWarnings.Count -gt 0) 'replacement failure is surfaced explicitly'
+                Assert-Equal $previous ([IO.File]::ReadAllText((Join-Path $directory 'Fixture-Set.json'))) 'failed replacement preserves the previous complete process snapshot'
+                Assert-Equal 0 @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $directory -Filter '*.tmp' -File).Count 'failed replacement leaves no temporary artifacts'
+            }
+            finally { $locked.Dispose() }
+            Assert-Equal $true (Save-DscProxyContext -Resource 'Fixture' -Stage Set -DiagnosticRoot $directory -ExpectedProxyAddress '') 'process context capture recovers after the replacement lock is released'
+            Assert-Equal $false ($previous -ceq [IO.File]::ReadAllText((Join-Path $directory 'Fixture-Set.json'))) 'successful recovery replaces the old process snapshot'
+            $blocked = Join-Path $directory 'blocked'
+            [IO.File]::WriteAllText($blocked, 'fixture')
+            $warnings = @()
+            Assert-Equal $false (Save-DscProxyContext -Resource 'Blocked' -Stage Failed -DiagnosticRoot (Join-Path $blocked 'child') -ExpectedProxyAddress '' -WarningVariable warnings) 'diagnostic write failure does not become an installation failure'
+            Assert-Equal $true ($warnings.Count -gt 0) 'diagnostic write failure remains explicitly visible'
+        }
+        finally {
+            [Net.WebRequest]::DefaultWebProxy = $savedProxy
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction Stop
+        }
+    } $saver[0].Extent.Text
+    $script:ProxyContextCalls = [Collections.Generic.List[object]]::new()
+    function Save-DscProxyContext {
+        param($Resource, $Stage)
+        $script:ProxyContextCalls.Add([pscustomobject]@{ Resource = $Resource; Stage = $Stage })
+        return $true
+    }
     $initializers = @($module.FindAll({
                 param($node)
                 $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-ModuleAddProxy'
@@ -301,6 +404,12 @@ try {
     $set = & ([scriptblock]::Create($setBody))
     $resourceFixture = [pscustomobject]@{ CheckModuleName = 'FixtureDsc'; UserScope = 'AllUsers'; Clobber = 'Yes' }
     $resourceFixture | Add-Member -MemberType ScriptMethod -Name SetForTest -Value $set
+    $testBody = @($classes[0].Members | Where-Object Name -eq 'Test')[0].Body.Extent.Text
+    $testMethod = & ([scriptblock]::Create($testBody))
+    $resourceFixture | Add-Member -MemberType ScriptMethod -Name TestForTest -Value $testMethod
+    Assert-Equal $true $resourceFixture.TestForTest() 'offline module fast path remains network-free and satisfied'
+    Assert-Equal 'Test' $script:ProxyContextCalls[0].Stage 'even offline ModuleAdd tests record the executing DSC process'
+    $script:ProxyContextCalls.Clear()
     $invokeSet = {
         $ErrorActionPreference = 'Continue'
         try { $null = $resourceFixture.SetForTest() }
@@ -310,17 +419,20 @@ try {
     Assert-Equal 4 $script:NetworkCalls.Count 'provider discovery/install and both module installs use the explicit proxy'
     Assert-Equal 'NuGet,NuGet,PowerShellGet,FixtureDsc' ($script:NetworkCalls.Name -join ',') 'the shipped method uses the intended resource context and package names'
     Assert-Equal 0 @($script:NetworkCalls | Where-Object { -not $_.Proxy -or $_.Proxy.AbsoluteUri -ne 'http://proxy.example:3128/' }).Count 'no package network command loses its proxy'
+    Assert-Equal 'BeforeProxy,ProxyReady' ($script:ProxyContextCalls.Stage -join ',') 'ModuleAdd records process routing before and after the proxy bridge'
     $script:InstalledProvider = $true
     $script:FailModuleName = 'PowerShellGet'
     $script:ModuleFailuresRemaining = -1
     $script:NetworkCalls.Clear()
     $script:Markers = 0
+    $script:ProxyContextCalls.Clear()
     $failed = $false
     try { & $invokeSet } catch { $failed = $true }
     Assert-Equal $true $failed 'PowerShellGet retry failure remains terminal under ambient Continue'
     Assert-Equal 2 $script:NetworkCalls.Count 'PowerShellGet failure reaches both installation attempts'
     Assert-Equal 0 @($script:NetworkCalls | Where-Object { -not $_.Proxy -or $_.Proxy.AbsoluteUri -ne 'http://proxy.example:3128/' }).Count 'PowerShellGet retry retains the explicit proxy'
     Assert-Equal 0 $script:Markers 'failed PowerShellGet retry cannot write a completion marker'
+    Assert-Equal 'Failed' $script:ProxyContextCalls[$script:ProxyContextCalls.Count - 1].Stage 'terminal package failure retains process context before propagating'
     $script:InstalledPowerShellGet = $true
     $script:FailModuleName = 'FixtureDsc'
     foreach ($clobber in @('Yes', 'No')) {
