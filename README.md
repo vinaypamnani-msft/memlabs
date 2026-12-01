@@ -1924,6 +1924,28 @@ Validate with
 and
 [`Test-WindowsFeatureUpdateAccess.ps1`](vmbuild/tools/Test-WindowsFeatureUpdateAccess.ps1).
 
+## Interrupted ADK acquisition evidence
+
+When Phase 3 fails or is gracefully cancelled, the launcher collects ADK evidence
+from the selected CAS, Primary, passive site, and SMS Provider VMs after stopping
+its workers and before closing PowerShell Direct sessions. It saves current DSC
+and ADK setup log excerpts beside the host build log, plus an `AdkAcquisition.json`
+manifest with bootstrapper versions/SHA-256 hashes, WinHTTP output, and machine
+and SYSTEM-profile proxy settings. Proxy credentials and signed-URL secrets are
+redacted. Quoted sensitive values are withheld whole; ambiguous credential or
+signed-query records are withheld rather than risking secret fragments.
+The manifest marks redacted or withheld log content explicitly.
+Large logs and bootstrapper hashing are bounded; installer payloads
+are not copied. Missing or unreachable evidence is explicitly recorded.
+
+Each read uses a 15-second remote timeout and one session-acquisition attempt.
+New targets stop being scheduled after 60 seconds; session acquisition retains
+its existing connection budget. Diagnostics never start/reboot VMs or change the
+deployment result. Force-closing the launcher cannot guarantee collection.
+
+Validate with
+[`Test-AdkAcquisitionDiagnostics.ps1`](vmbuild/tools/Test-AdkAcquisitionDiagnostics.ps1).
+
 ## Automatic MP/RP failure evidence
 
 Phase 7/8 failures automatically collect configured reporting targets and, during

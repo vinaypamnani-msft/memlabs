@@ -174,6 +174,7 @@ if (-not ($bomBytes[0] -eq 0xEF -and $bomBytes[1] -eq 0xBB -and $bomBytes[2] -eq
 
 # Dot source common
 . $PSScriptRoot\Common.ps1 -VerboseEnabled:$enableVerbose -InJob:$false
+. $PSScriptRoot\common\Common.AdkDiagnostics.ps1
 
 if ($global:init_failed) {
     Write-Log "Failed to initialize common. Exiting." -Failure
@@ -1690,6 +1691,13 @@ finally {
     $leak = @(Write-PowerShellJobLeakDiag -Context 'after end-of-run job cleanup') | Select-Object -Last 1
     if ($leak -and $leak.WorkerProcs -gt 0) {
         Write-Log "$($leak.WorkerProcs) PowerShell job worker process(es) survived cleanup, holding $($leak.WorkerMB)MB. They will keep that memory until this shell exits; see the [JobLeak] lines above for pids." -Warning
+    }
+
+    if ($NewLabsuccess -ne $true -and $currentPhase -eq 3 -and $deployConfig) {
+        try { Save-InterruptedAdkDiagnostics -DeployConfig $deployConfig }
+        catch {
+            Write-Log "Interrupted ADK diagnostic collection failed: $($_.Exception.Message)" -Warning
+        }
     }
 
     # Close PS Sessions. MUST be Remove-VmSession, not Remove-PSSession:
