@@ -119,6 +119,7 @@ Write-DscStatus "ScriptWorkflow.ps1 called with $ConfigFilePath and $LogPath)"
 
 # Read required items from config json
 $deployConfig = Get-Content $ConfigFilePath | ConvertFrom-Json
+$DomainFullName = $deployConfig.vmOptions.domainName
 $ThisVM = $deployConfig.virtualMachines | where-object { $_.vmName -eq $deployconfig.Parameters.ThisMachineName }
 $CurrentRole = $ThisVM.role
 $configuredPushTargets = @()

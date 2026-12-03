@@ -525,7 +525,12 @@ $bounce = @($workflowAst.FindAll({
                 $node.Clauses[0].Item1.Extent.Text -eq '$requiresTlsRefresh -and -not (Test-Path $mpBounceFlag)'
         }, $true))
 Assert-True ($refresh.Count -eq 1 -and $bounce.Count -eq 1) 'Could not locate production MP TLS refresh control flow.'
-$bounceBlock = [scriptblock]::Create($refresh[0].Extent.Text + "`n" + $bounce[0].Extent.Text)
+$domainInitialization = @($workflowAst.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $_.Left.Extent.Text -eq '$DomainFullName'
+    })
+$domainInitializationText = $domainInitialization.Extent.Text -join "`n"
+$bounceBlock = [scriptblock]::Create($domainInitializationText + "`n" + $refresh[0].Extent.Text + "`n" + $bounce[0].Extent.Text)
 $script:BounceCalls = [Collections.Generic.List[string]]::new()
 $script:BounceContextCalls = [Collections.Generic.List[string]]::new()
 $script:BounceMessages = [Collections.Generic.List[string]]::new()
@@ -580,13 +585,16 @@ function Set-Content {
 $local = $site.PSObject.Copy()
 $local | Add-Member -MemberType NoteProperty -Name installMP -Value $true
 $ThisVM = $local
-$deployConfig = [pscustomobject]@{ virtualMachines = @($local, $roleVm) }
-$DomainFullName = 'lab.test'
+$deployConfig = [pscustomobject]@{
+    vmOptions = [pscustomobject]@{ domainName = 'lab.test' }
+    virtualMachines = @($local, $roleVm)
+}
+$DomainFullName = $null
 $mpBounceFlag = 'C:\fixture\mp.flag'
 $needCertPulse = $false
 & $bounceBlock
 Assert-True (($script:BounceCalls -join ',') -eq 'IIS,CcmExec,Restart:ROLE,Stamp') `
-    'PKI retrofit skipped local/remote MP TLS refresh when no new client push was required.'
+    'A Primary without a passive server failed to initialize its domain and refresh local/remote MPs without new client push.'
 foreach ($failure in @('IisFailure', 'RestartFailure', 'StampFailure')) {
     $script:BounceCalls.Clear()
     $script:BounceMode = $failure
@@ -603,7 +611,10 @@ $foreignMp = [pscustomobject]@{
     vmName='FOREIGN'; role='SiteSystem'; siteCode='PRI'; domain='foreign.test'; installMP=$true
 }
 $ThisVM=$implicitPrimary
-$deployConfig=[pscustomobject]@{ virtualMachines=@($implicitPrimary,$roleVm,$implicitSecondary,$foreignMp) }
+$deployConfig=[pscustomobject]@{
+    vmOptions=[pscustomobject]@{ domainName='lab.test' }
+    virtualMachines=@($implicitPrimary,$roleVm,$implicitSecondary,$foreignMp)
+}
 & $bounceBlock
 Assert-True (($script:BounceCalls -join ',') -eq 'Restart:ROLE,Restart:SEC,Stamp' -and
     ($script:BounceContextCalls -join ',') -eq 'Connect:PRI') 'Implicit MP discovery lost its provider context, used the Secondary as provider, or restarted a Primary with no local MP.'
@@ -616,8 +627,18 @@ $healthSelection = @($workflowAst.FindAll({
             $node.Left.Extent.Text -eq '$siteMPsForHealth'
         }, $true))
 Assert-True ($healthSelection.Count -eq 1) 'Could not locate the shipped MP health target selection.'
-$healthBlock = [scriptblock]::Create($healthSelection[0].Extent.Text + "`n`$siteMPsForHealth.vmName")
+$healthBlock = [scriptblock]::Create($domainInitializationText + "`n" + $healthSelection[0].Extent.Text + "`n`$siteMPsForHealth.vmName")
 Assert-True ((@(& $healthBlock) -join ',') -eq 'ROLE') 'MP pre-push health selection crossed the owning domain.'
+foreach ($missingDomain in @('', '   ', $null)) {
+    $script:BounceCalls.Clear(); $script:BounceContextCalls.Clear()
+    $deployConfig.vmOptions.domainName = $missingDomain
+    $DomainFullName = 'stale.test'
+    Assert-Throws { & $bounceBlock } '*requires a measured provider site and domain*'
+    Assert-True ($script:BounceCalls.Count -eq 0 -and $script:BounceContextCalls.Count -eq 0) `
+        'Missing workflow domain reused an inherited value or refreshed an MP without valid domain metadata.'
+}
+$deployConfig.vmOptions.domainName = 'lab.test'
+$DomainFullName = $null
 foreach ($failure in @('ProviderFailure','LocationFailure','DiscoveryFailure')) {
     $script:BounceCalls.Clear(); $script:BounceMode=$failure; $script:BounceActiveSite=''
     Assert-Throws { & $bounceBlock } '*'

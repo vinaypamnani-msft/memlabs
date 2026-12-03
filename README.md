@@ -1585,7 +1585,9 @@ selected metadata rather than complete configuration or credential dumps, and
 are retained by the existing build-log bundle.
 Existing MPs refresh their TLS state even when no new client push is required;
 conversion does not reuse an old build's TLS-refresh flag, and refresh failures
-are terminal rather than warning-only.
+are terminal rather than warning-only. The workflow reads the DNS domain directly
+from deployment settings, including on Primaries without passive site servers;
+missing domain metadata remains a terminal MP-discovery error.
 Pre-population reuses registered CMSite drives and creates missing drives in
 global scope, so a child script cannot dispose a shadow drive used by the
 workflow. Before implicit MP discovery, TLS refresh explicitly reconnects and
