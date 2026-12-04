@@ -173,11 +173,29 @@ $unsupported | Add-Member -NotePropertyName installOffice -NotePropertyValue $tr
 Assert-True (-not (Get-ExistingVmQuickUpdatePlan -Config $config -ExistingMachines @($unsupported) -ConfigBaselineJson $configBaseline).CanApplyQuickly) 'A non-memory edit was incorrectly routed around deployment.'
 $newConfig = [pscustomobject]@{ vmOptions = $config.vmOptions; virtualMachines = @([pscustomobject]@{ vmName = 'LAB-NEW'; hidden = $false }) }
 Assert-True (-not (Get-ExistingVmQuickUpdatePlan -Config $newConfig -ExistingMachines @($vm) -ConfigBaselineJson $configBaseline).CanApplyQuickly) 'A new VM was incorrectly included in the quick path.'
+foreach ($case in @(
+        @{ Name = 'null'; Machines = $null },
+        @{ Name = 'empty'; Machines = @() },
+        @{ Name = 'null-only'; Machines = @($null) }
+    )) {
+    $emptyPlan = Get-ExistingVmQuickUpdatePlan -Config $newConfig -ExistingMachines $case.Machines `
+        -ConfigBaselineJson ($newConfig | ConvertTo-Json -Depth 10 -Compress)
+    Assert-True (-not $emptyPlan.CanApplyQuickly -and $emptyPlan.VMs.Count -eq 0 -and
+        $emptyPlan.NewVmCount -eq 1 -and -not $emptyPlan.RequiresScopeConfirmation) `
+        "Existing inventory '$($case.Name)' did not preserve the normal new-VM deployment plan."
+    $callCount = $script:Calls.Count
+    $emptyResult = Invoke-ExistingVmQuickUpdates -Config $newConfig -ExistingMachines $case.Machines
+    Assert-True (-not $emptyResult.Handled -and $emptyResult.Applied -eq 0 -and
+        $emptyResult.Failed -eq 0 -and $script:Calls.Count -eq $callCount) `
+        "Existing inventory '$($case.Name)' blocked deployment or performed a Hyper-V update."
+}
+$paddedPlan = Get-ExistingVmQuickUpdatePlan -Config $config -ExistingMachines @($null, $vm, $null) -ConfigBaselineJson $configBaseline
+Assert-True ($paddedPlan.CanApplyQuickly -and $paddedPlan.VMs.Count -eq 1) 'Null inventory entries hid a real pending RAM edit.'
 $globalEdit = $config | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $globalEdit.vmOptions | Add-Member -NotePropertyName network -NotePropertyValue '192.0.3.0' -Force
 Assert-True (-not (Get-ExistingVmQuickUpdatePlan -Config $globalEdit -ExistingMachines @($vm) -ConfigBaselineJson $configBaseline).CanApplyQuickly) 'A global config edit incorrectly used the existing-VM quick path.'
 
-$quick = Invoke-ExistingVmQuickUpdates -Config $config -ExistingMachines @($vm)
+$quick = Invoke-ExistingVmQuickUpdates -Config $config -ExistingMachines @($null, $vm, $null)
 Assert-True ($quick.Handled -and $quick.Applied -eq 1 -and $quick.Failed -eq 0) 'The RAM-only edit did not complete through the quick path.'
 Assert-True (@($script:Calls | Where-Object Action -eq 'Stop').Count -eq 1 -and
     @($script:Calls | Where-Object Action -eq 'Start').Count -eq 1) 'A running RAM edit did not restart exactly once.'
@@ -565,6 +583,28 @@ foreach ($case in @(
                 $explicitPlan.UnsupportedChanges -contains "$($explicitEdit.vmName):$propertyName") 'An intentional locale/proxy edit was mistaken for a legacy editor default.'
         }
     }
+
+    $script:LegacyNotes = @{}
+    $global:existingMachines = $null
+    $global:GenConfigQuickApplyBaselineJson = $null
+    $global:PendingValidationErrors = $null
+    $global:Config = New-UserConfig -Domain 'new.test' -Subnet '192.168.4.0'
+    $global:Config.virtualMachines = @([pscustomobject]@{
+            vmName = 'NEW'; role = 'DomainMember'; operatingSystem = 'Server 2022'
+            memory = '4GB'; dynamicMinRam = '1GB'
+        })
+    $script:LegacyDeploymentRequests = 0
+    $script:LegacyScopePrompts = 0
+    $script:LegacyPauses = 0
+    $script:LegacyMemoryRequests.Clear()
+    $script:LegacyNoteWrites.Clear()
+    $script:LegacyResponses.Clear()
+    $script:LegacyResponses.Enqueue('D')
+    $deploy = Select-MainMenu
+    Assert-True ($deploy -eq $true -and $script:LegacyDeploymentRequests -eq 1 -and
+        $script:LegacyMemoryRequests.Count -eq 0 -and $script:LegacyNoteWrites.Count -eq 0 -and
+        $script:LegacyScopePrompts -eq 0 -and $script:LegacyPauses -eq 0) `
+        'Deploying a new domain with no existing VMs did not return to normal deployment without quick-update side effects.'
 }
 
 Write-Host "PASS -- $script:Assertions existing-VM RAM quick-apply assertions."

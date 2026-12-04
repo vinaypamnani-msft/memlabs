@@ -548,6 +548,8 @@ an empty/null authoring list is not a new VM. If otherwise RAM-only edits are
 blocked by changed global configuration or a missing baseline, GenConfig logs
 the exact rejection and requires a separate, default-No confirmation before
 expanding into deployment that can configure dependency servers.
+A new domain with no existing VMs skips the RAM-only shortcut and follows the
+normal validation, save, and deployment workflow.
 
 ## ConfigMgr options
 
@@ -1113,6 +1115,10 @@ Do not copy these back into a hand-authored file unless debugging the expansion:
 
 Menu-level orange notices created by `Add-ErrorMessage -Warning` are change
 notices and are not necessarily the same as validation warnings.
+
+Existing-domain editing can start with no proposed VMs. Standalone WSUS HTTPS
+validation skips empty VM entries and configurations without `wsusUseHTTPS`;
+any configured WSUS transport and all other applicable checks still run.
 
 ### Core blocking constraints
 

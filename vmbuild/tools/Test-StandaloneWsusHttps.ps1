@@ -115,7 +115,8 @@ function Assert-Throws {
 function Write-Log { param($Message, [switch]$LogOnly, [switch]$Failure, [switch]$Warning) }
 function Write-Status { param($Status) }
 $script:Inventory = @()
-function Get-List { param($Type, $DomainName) $script:Inventory }
+$script:InventoryReads = 0
+function Get-List { param($Type, $DomainName) $script:InventoryReads++; $script:Inventory }
 $script:Errors = @()
 function Add-ErrorMessage { param($Message, $Property, [switch]$Persist) $script:Errors += $Message }
 function Add-ValidationMessage { param($Message, $ReturnObject, [switch]$Failure) $script:Errors += $Message }
@@ -132,6 +133,25 @@ foreach ($name in @('Test-ValidStandaloneWsusHttps', 'Resolve-DomainVmReference'
     . (Import-TestFunction (Join-Path $root 'common\Common.Validation.ps1') $name)
 }
 . (Import-TestFunction (Join-Path $root 'Common.ps1') 'Test-VmIsLinux')
+. (Import-TestFunction (Join-Path $root 'common\Common.Internet.ps1') 'Test-VmNoInternetEligible')
+
+foreach ($case in @(
+        @{ Name = 'missing' },
+        @{ Name = 'null'; VMs = $null },
+        @{ Name = 'empty'; VMs = @() },
+        @{ Name = 'null-only'; VMs = @($null) },
+        @{ Name = 'unconfigured'; VMs = @($null, [pscustomobject]@{ vmName = 'CLIENT1'; role = 'DomainMember' }) }
+    )) {
+    $noWsusConfig = [pscustomobject]@{ vmOptions = [pscustomobject]@{ domainName = 'lab.test' } }
+    if ($case.ContainsKey('VMs')) {
+        $noWsusConfig | Add-Member -NotePropertyName virtualMachines -NotePropertyValue $case.VMs
+    }
+    $script:Errors = @()
+    $inventoryReads = $script:InventoryReads
+    Test-ValidStandaloneWsusHttps -ConfigObject $noWsusConfig -ReturnObject @{}
+    Assert-True ($script:Errors.Count -eq 0 -and $script:InventoryReads -eq $inventoryReads) `
+        "Authoring VM list '$($case.Name)' failed WSUS validation or queried inventory without a configured WSUS transport."
+}
 
 $wsus = [pscustomobject]@{ vmName = 'WSUS1'; role = 'WSUS'; wsusUseHTTPS = $true }
 $global:Config = [pscustomobject]@{
@@ -144,6 +164,13 @@ Assert-True ($global:Config.pkiOptions.EnablePKI -and $global:Config.pkiOptions.
 Assert-True (-not $global:Config.PSObject.Properties['cmOptions']) 'Standalone HTTPS created ConfigMgr options.'
 Test-ValidStandaloneWsusHttps -ConfigObject $global:Config -ReturnObject @{}
 Assert-True ($script:Errors.Count -eq 0) "Valid standalone config failed: $($script:Errors)"
+$sparseConfig = [pscustomobject]@{
+    vmOptions = $global:Config.vmOptions
+    pkiOptions = $global:Config.pkiOptions
+    virtualMachines = @($null, $global:Config.virtualMachines[0], $wsus, $null)
+}
+Test-ValidStandaloneWsusHttps -ConfigObject $sparseConfig -ReturnObject @{}
+Assert-True ($script:Errors.Count -eq 0) 'Null authoring entries prevented validation of a valid standalone HTTPS WSUS VM.'
 foreach ($cmMode in @($false, $true)) {
     $global:Config | Add-Member -NotePropertyName cmOptions -NotePropertyValue ([pscustomobject]@{ UsePKI = $cmMode; Version = '2309' }) -Force
     foreach ($wsusMode in @($false, $true)) {
@@ -159,7 +186,7 @@ foreach ($cmMode in @($false, $true)) {
 }
 $script:Errors = @()
 $wsus.wsusUseHTTPS = 'false'
-Test-ValidStandaloneWsusHttps -ConfigObject $global:Config -ReturnObject @{}
+Test-ValidStandaloneWsusHttps -ConfigObject $sparseConfig -ReturnObject @{}
 Assert-True (($script:Errors -join ' ') -match 'Boolean') 'A string flag was silently coerced.'
 $wsus.wsusUseHTTPS = $true
 $script:Inventory = @([pscustomobject]@{ vmName = 'WSUS1'; role = 'WSUS' })

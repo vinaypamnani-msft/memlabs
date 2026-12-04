@@ -929,14 +929,14 @@ function Get-ExistingVmQuickUpdatePlan {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][object]$Config,
-        [Parameter(Mandatory = $true)][object[]]$ExistingMachines,
+        [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][object[]]$ExistingMachines,
         [Parameter(Mandatory = $false)][AllowNull()][string]$ConfigBaselineJson
     )
 
     $configChanged = [string]::IsNullOrWhiteSpace($ConfigBaselineJson) -or
         (($Config | ConvertTo-Json -Depth 10 -Compress) -cne $ConfigBaselineJson)
     $newVms = @($Config.virtualMachines | Where-Object { $null -ne $_ -and -not $_.Hidden -and -not $_.ExistingVM })
-    $modified = @($ExistingMachines | Where-Object { get-IsExistingVMModified -virtualMachine $_ })
+    $modified = @($ExistingMachines | Where-Object { $null -ne $_ -and (get-IsExistingVMModified -virtualMachine $_) })
     $unsupported = [System.Collections.Generic.List[string]]::new()
     foreach ($vm in $modified) {
         foreach ($prop in $vm.PSObject.Properties | Where-Object { $_.Name.EndsWith('-Original') }) {
@@ -969,7 +969,7 @@ function Invoke-ExistingVmQuickUpdates {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][object]$Config,
-        [Parameter(Mandatory = $true)][object[]]$ExistingMachines
+        [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][object[]]$ExistingMachines
     )
 
     $plan = Get-ExistingVmQuickUpdatePlan -Config $Config -ExistingMachines $ExistingMachines `

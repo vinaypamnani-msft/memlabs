@@ -585,7 +585,7 @@ function Test-MachineNameExists {
 function Test-ValidStandaloneWsusHttps {
     param([object]$ConfigObject, [object]$ReturnObject)
 
-    $configured = @($ConfigObject.virtualMachines | Where-Object { $_.PSObject.Properties['wsusUseHTTPS'] })
+    $configured = @($ConfigObject.virtualMachines | Where-Object { $null -ne $_ -and $_.PSObject.Properties['wsusUseHTTPS'] })
     if ($configured.Count -eq 0) { return }
     $inventory = @(Get-List -Type VM -DomainName $ConfigObject.vmOptions.domainName)
     foreach ($vm in $configured) {
