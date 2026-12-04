@@ -52,7 +52,7 @@ function Test-MemLabsRetentionConflict {
 
 function Get-MemLabsExpiredRetentions {
     param(
-        [Parameter(Mandatory = $true)][object[]] $Retentions,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]] $Retentions,
         [DateTime] $NowUtc = [DateTime]::UtcNow
     )
 

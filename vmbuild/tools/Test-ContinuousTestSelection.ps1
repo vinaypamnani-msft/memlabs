@@ -2,10 +2,12 @@
 .SYNOPSIS
     Verifies capacity-aware test selection and failed-lab retention policy.
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'MaximumRetainedLabs', Justification = 'Consumed by AST-extracted retention maintenance.')]
 [CmdletBinding()]
 param([string] $RootPath)
 
 $ErrorActionPreference = 'Stop'
+$script:Assertions = 0
 if (-not $RootPath) { $RootPath = Split-Path -Parent $PSScriptRoot }
 $repoRoot = Split-Path -Parent $RootPath
 . (Join-Path $RootPath 'tools\Common.TestHistory.ps1')
@@ -29,10 +31,12 @@ function Import-TestFunction {
 
 function Assert-True {
     param([bool] $Condition, [string] $Message)
+    $script:Assertions++
     if (-not $Condition) { throw $Message }
 }
 function Assert-Equal {
     param($Expected, $Actual, [string] $Message)
+    $script:Assertions++
     if ("$Expected" -ne "$Actual") { throw "$Message`nExpected: $Expected`nActual:   $Actual" }
 }
 
@@ -109,6 +113,60 @@ try {
     Assert-Equal 0 @(Read-MemLabsTestRetentions -Path $retentionPath).Count 'Empty retention registry did not round-trip as an empty array.'
     Assert-Equal 1 @(Get-MemLabsExpiredRetentions -Retentions @($retention) -NowUtc $now).Count `
         'Expired retention was not detected.'
+
+    & {
+        . (Import-TestFunction -Path $continuousPath -Name 'Invoke-MemLabsRetentionMaintenance')
+        function Get-Command {
+            [CmdletBinding()]
+            param([string] $Name)
+            if ($Name -ne 'Get-VM') { throw "Unexpected command discovery: $Name" }
+            if ($case.NativeInventory) { [pscustomobject]@{ Name = 'Get-VM' } }
+        }
+        function Get-VM {
+            [CmdletBinding()]
+            param([string] $Name)
+        }
+        function Remove-MemLabsRetention {
+            param($Retention, $Reason, $AllRetentions, [switch] $SkipCleanup)
+            $removed.Add([pscustomobject]@{ Reason = $Reason; SkipCleanup = $SkipCleanup.IsPresent })
+            @($AllRetentions | Where-Object { $_.RetentionId -ne $Retention.RetentionId })
+        }
+
+        $MaximumRetainedLabs = 2
+        $removed = [Collections.Generic.List[object]]::new()
+        $future = $retention.PSObject.Copy()
+        $future.RetentionId = 'future'
+        $future.ExpiresUtc = $now.AddDays(1).ToString('o')
+        foreach ($case in @(
+                @{ Name = 'missing'; NativeInventory = $false; ExpectedIds = ''; ExpectedRemoval = '' },
+                @{ Name = 'empty'; Retentions = @(); NativeInventory = $false; ExpectedIds = ''; ExpectedRemoval = '' },
+                @{ Name = 'last-stale'; Retentions = @($future); NativeInventory = $true; ExpectedIds = ''; ExpectedRemoval = 'retained lab no longer exists' },
+                @{ Name = 'unexpired'; Retentions = @($future); NativeInventory = $false; ExpectedIds = 'future'; ExpectedRemoval = '' },
+                @{ Name = 'expired-and-unexpired'; Retentions = @($retention, $future); NativeInventory = $false; ExpectedIds = 'future'; ExpectedRemoval = 'expired' }
+            )) {
+            $RetentionPath = Join-Path $testRoot "$($case.Name)-retained.json"
+            if ($case.ContainsKey('Retentions')) {
+                Write-MemLabsTestRetentions -Retentions $case.Retentions -Path $RetentionPath
+            }
+            $removed.Clear()
+            $remaining = @(Invoke-MemLabsRetentionMaintenance)
+            Assert-Equal $case.ExpectedIds (($remaining | ForEach-Object RetentionId) -join ',') `
+                "Retention maintenance returned the wrong inventory for '$($case.Name)'."
+            Assert-Equal $case.ExpectedRemoval (($removed | ForEach-Object Reason) -join ',') `
+                "Retention maintenance performed unexpected cleanup for '$($case.Name)'."
+            if ($case.Name -eq 'last-stale') {
+                Assert-True $removed[0].SkipCleanup 'A missing retained VM triggered domain cleanup instead of registry-only removal.'
+            }
+        }
+
+        $RetentionPath = Join-Path $testRoot 'malformed-retained.json'
+        [IO.File]::WriteAllText($RetentionPath, '{bad json')
+        $message = ''
+        try { $null = Invoke-MemLabsRetentionMaintenance } catch { $message = $_.Exception.Message }
+        Assert-True ($message -like 'Could not read retained-test registry*') `
+            'Malformed retention data was treated as a valid empty registry.'
+    }
+
     $candidate = [pscustomobject]@{ Domains = @('nocm.com'); VmNames = @('OTHER') }
     Assert-True (Test-MemLabsRetentionConflict -Retention $retention -Candidate $candidate) `
         'Domain conflict was not detected.'
@@ -150,7 +208,7 @@ try {
     Assert-True ($secondRoot -ne $firstRoot -and $secondRoot -like '*-run2') `
         'Completed cross-revision selection did not advance to a fresh state generation.'
 
-    Write-Host 'PASS -- continuous selection is capacity-aware, risk/freshness scored, and retention is bounded/conflict-safe.'
+    Write-Host "PASS -- $script:Assertions continuous selection and retention assertions; no live VM changes."
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }

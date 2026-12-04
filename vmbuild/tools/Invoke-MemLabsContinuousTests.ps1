@@ -4,6 +4,8 @@
 .DESCRIPTION
     Runs only while this foreground process is alive. No watcher or child is
     detached. Ctrl-C stops the scheduler and its attached Start-Test invocation.
+    A missing retention registry or a JSON [] registry means no labs are retained;
+    neither prevents normal test selection.
 #>
 [CmdletBinding()]
 param(

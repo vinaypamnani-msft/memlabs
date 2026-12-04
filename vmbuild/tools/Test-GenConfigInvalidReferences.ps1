@@ -534,6 +534,7 @@ try {
     catch [System.IO.IOException] { $unexpectedVisible = $true }
     Assert-Equal $true $unexpectedVisible 'The menu boundary hid an unrelated implementation error.'
 
+    . (Import-TestFunction 'Common.Validation.ps1' 'Test-ValidStandaloneWsusHttps')
     . (Import-TestFunction 'Common.Validation.ps1' 'Test-Configuration')
     function New-DeployConfig {
         param($configObject)
