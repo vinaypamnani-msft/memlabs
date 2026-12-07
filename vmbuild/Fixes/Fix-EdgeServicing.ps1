@@ -91,7 +91,8 @@ $Prepare_EdgeServicing = {
                 }
                 if ($cached) { Assert-LabEdgeInstaller -Path $installer -Payload $payload }
                 else {
-                    $temporary = "$installer.$([guid]::NewGuid().ToString('N')).download.msi"
+                    # Native MSI signature verification still has MAX_PATH limits.
+                    $temporary = Join-Path $directory "$([guid]::NewGuid().ToString('N')).download.msi"
                     $null = Invoke-WebRequest -Uri $payload.Uri -OutFile $temporary -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
                     Assert-LabEdgeInstaller -Path $temporary -Payload $payload
                     Move-Item -LiteralPath $temporary -Destination $installer -Force -ErrorAction Stop

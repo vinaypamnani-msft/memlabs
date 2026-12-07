@@ -28,6 +28,7 @@ $state = [pscustomobject]@{
     Calls=[Collections.Generic.List[object]]::new(); VerificationSleeps=0
     AllowNetwork=$false; MetadataCalls=0; StagedPresent=$true; DownloadFailure=$false
     ProbeMode=''; ProbeArchitecture=''; ProbeCalls=0; ServiceWrites=0; TaskWrites=0
+    NativePathLimit=$false; SignaturePaths=[Collections.Generic.List[string]]::new()
 }
 function Write-Log { param($Message,[switch]$Warning,[switch]$LogOnly); $state.Logs.Add("$Message") }
 function Write-FixLog {
@@ -149,6 +150,8 @@ function Invoke-VmCommand {
 function Get-FileHash { param($LiteralPath,$Algorithm,$ErrorAction); $state.Logs.Add("Hash valid=$($state.HashValid)"); [pscustomobject]@{Hash=$(if($state.HashValid){'A'*64}else{'B'*64})} }
 function Get-AuthenticodeSignature {
     param($LiteralPath,$ErrorAction)
+    $state.SignaturePaths.Add($LiteralPath)
+    if ($state.NativePathLimit -and $LiteralPath.Length -ge 260) { return [pscustomobject]@{Status='UnknownError';SignerCertificate=$null} }
     [pscustomobject]@{Status=$(if($state.SignatureValid){'Valid'}else{'NotTrusted'});SignerCertificate=[pscustomobject]@{Subject=$state.SignerSubject}}
 }
 function Start-Process {
@@ -317,7 +320,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) "memlabs-edge-staging-$([guid]:
 $null = [IO.Directory]::CreateDirectory($testRoot)
 $savedCommon = $global:Common
 try {
-    $hostCases = @('Old','Current','Newer','Uninstalled','CacheReuse','CacheCorrupt','CachedSignatureFailure',
+    $hostCases = @('Old','Current','Newer','Uninstalled','CacheReuse','CacheCorrupt','CachedSignatureFailure','DeepProtectedWorkspace',
         'X86','Arm64','LowercaseHash','MetadataOffline','HashFailure','SizeMismatch','SignatureFailure','WrongSigner',
         'DownloadFailure','ProbeFailure','ProbeEmpty','ProbeAmbiguous','ProbeArchitecture','ProbeVersion') + $metadataFailures
     foreach ($case in $hostCases) {
@@ -327,7 +330,12 @@ try {
         $state.SignerSubject='CN=Microsoft Corporation, O=Microsoft Corporation, C=US'
         $state.ProbeMode=''; $state.ProbeArchitecture=''; $state.ProbeCalls=0; $state.PendingVersionReads=0
         $state.ServiceWrites=0; $state.TaskWrites=0; $state.InstallCalls=0; $state.Logs.Clear()
+        $state.NativePathLimit=$false; $state.SignaturePaths.Clear()
         $directory = Join-Path $testRoot $case
+        if ($case -eq 'DeepProtectedWorkspace') {
+            $directory = Join-Path $testRoot ('n' * (180 - $testRoot.Length - 1))
+            $state.NativePathLimit=$true
+        }
         $global:Common = [pscustomobject]@{StagingInjectPath=$directory}
         $definition = [pscustomobject]@{ScriptBlock=$body;RunAsAccount='setupadmin';InjectFiles=@();ArgumentList=@()}
         switch ($case) {
@@ -366,7 +374,7 @@ try {
             }
         }
         catch { $failure=$_.Exception.Message }
-        $success = $case -in @('Old','Current','Newer','Uninstalled','CacheReuse','CacheCorrupt','X86','Arm64','LowercaseHash')
+        $success = $case -in @('Old','Current','Newer','Uninstalled','CacheReuse','CacheCorrupt','X86','Arm64','LowercaseHash','DeepProtectedWorkspace')
         if ($success -ne (-not $failure) -or $output.Count) { throw "Host Edge scenario '$case' returned an incorrect preparation result: $failure" }
         if ($state.InstallCalls -or $state.ServiceWrites -or $state.TaskWrites) { throw "$case modified guest software/updaters during host preparation." }
         if (@(Get-ChildItem -LiteralPath $testRoot -Filter '*.download.msi' -Recurse -File).Count) { throw "$case leaked a partial host download." }
@@ -387,6 +395,11 @@ try {
         }
         if ($case -eq 'CacheReuse' -and $state.ProbeCalls -ne 2) { throw 'Cache reuse skipped guest-state validation.' }
         if ($case -eq 'CacheCorrupt' -and ($state.Logs -join "`n") -notmatch 'Cached Edge MSI failed') { throw 'Corrupt host media was refreshed without an explicit diagnostic.' }
+        if ($case -eq 'DeepProtectedWorkspace') {
+            $legacyTemporary = Join-Path $directory "staging\$($definition.InjectFiles[0]).00000000000000000000000000000000.download.msi"
+            if ($legacyTemporary.Length -lt 260 -or $state.SignaturePaths.Count -eq 0 -or
+                @($state.SignaturePaths | Where-Object Length -ge 260).Count) { throw 'Deep workspace did not exercise the native path limit while retaining all signature checks.' }
+        }
     }
 
     $parallelDirectory = Join-Path $testRoot 'parallel'
