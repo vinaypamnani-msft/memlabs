@@ -73,6 +73,20 @@ function Get-ControlMcpTools {
             annotations = @{ readOnlyHint = $false; destructiveHint = $true; openWorldHint = $false }
         },
         @{
+            name = 'memlabs_deploy_pki_test_domain'
+            description = 'Create a NEW isolated two-VM Server 2025 PKI test domain (DC/enterprise CA plus domain member) with explicit RSA 3072 or 4096. Preserves every existing VM and keeps the shared DHCP appliance running. Requires an unused already-prepared internal 10.x.x.0 switch/scope; no network creation, DHCP rebuild, deletion, replacement or restore. Claims only its blank switch note under the host lease. Poll through Phase11 and real CA/template readback. Existing domains, names, storage and occupied networks are refused; failures retain new artifacts for diagnosis.'
+            inputSchema = @{
+                type='object';properties=@{
+                    domain=@{type='string'}
+                    prefix=@{type='string';pattern='^[A-Za-z][A-Za-z0-9-]{0,6}-$'}
+                    network=@{type='string';description='Exact unused prepared 10.x.x.0 switch and DHCP scope, for example 10.220.205.0.'}
+                    keyLength=@{type='integer';enum=@(3072,4096)}
+                    confirm=@{type='boolean';const=$true}
+                };required=@('domain','prefix','network','keyLength','confirm');additionalProperties=$false
+            }
+            annotations=@{readOnlyHint=$false;destructiveHint=$false;openWorldHint=$false}
+        },
+        @{
             name = 'memlabs_deploy_domain_member'
             description = 'Fully provision one NEW Server 2025 DomainMember in an existing MemLabs domain. Optionally resume only the exact retained VM proven created by a previous failed MCP operation, without rebuilding. Uses 4 GiB startup RAM, 2 CPUs and existing domain infrastructure. Poll for verified Phase 11/domain-join completion.'
             inputSchema = @{
@@ -253,6 +267,7 @@ $initialized = $false
                     memlabs_status = 'status'; memlabs_list_vms = 'inventory'; memlabs_start_vm = 'start_vm'
                     memlabs_stop_vm = 'stop_vm'; memlabs_get_operation = 'operation'
                     memlabs_deploy_domain_member = 'deploy_domain_member'
+                    memlabs_deploy_pki_test_domain = 'deploy_pki_test_domain'
                     memlabs_delete_vm = 'delete_vm'; memlabs_get_diagnostics = 'diagnostics'
                     memlabs_prepare_lab_replacement = 'prepare_lab_replacement'; memlabs_replace_lab = 'replace_lab'; memlabs_verify_lab = 'verify_lab'
                     memlabs_dp_staging_experiment = 'dp_staging_experiment'

@@ -66,7 +66,7 @@ param (
     [switch]$VerboseWindow,
     [Parameter(Mandatory = $false, HelpMessage = "Noninteractive deployment under a verified Live Ops handoff; skip launcher appearance and host preparation.")]
     [switch]$Automation,
-    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')]
+    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http', 'PkiRsaTest')]
     [string]$AutomationProfile = 'DomainMember'
 
 )
@@ -357,7 +357,7 @@ function Invoke-NewLabEnhancedSessionModeCheck {
 
 function Assert-NewLabAutomationNetwork {
     param([Parameter(Mandatory)]$DeployConfig, [AllowNull()][hashtable]$Cache, [string]$DNSServer,
-        [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')][string]$DeploymentProfile = 'DomainMember')
+        [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http', 'PkiRsaTest')][string]$DeploymentProfile = 'DomainMember')
 
     $targets = @(Get-MemLabsRequestedDeploymentVMs -DeployConfig $DeployConfig)
     if ($DeploymentProfile -eq 'StandalonePki2609') {
@@ -366,6 +366,15 @@ function Assert-NewLabAutomationNetwork {
             $DeployConfig.cmOptions.version -ne '2609' -or $DeployConfig.cmOptions.UsePKI -ne $true -or
             $DeployConfig.pkiOptions.EnablePKI -ne $true -or $DeployConfig.pkiOptions.UseOfflineRoot -eq $true) {
             throw 'Standalone automation requires the fixed three-VM ConfigMgr 2609/PKI profile.'
+        }
+    }
+    elseif ($DeploymentProfile -ceq 'PkiRsaTest') {
+        if ($targets.Count -ne 2 -or @($targets | Where-Object role -CEQ 'DC').Count -ne 1 -or
+            @($targets | Where-Object role -CEQ 'DomainMember').Count -ne 1 -or
+            @($targets | Where-Object operatingSystem -CNE 'Server 2025').Count -ne 0 -or
+            $DeployConfig.controlProfile -cne 'PkiRsaTest' -or $DeployConfig.cmOptions -or $DeployConfig.pkiOptions.EnablePKI -ne $true -or
+            $DeployConfig.pkiOptions.KeyLength -notin @(3072,4096) -or $DeployConfig.pkiOptions.UseOfflineRoot -eq $true) {
+            throw 'PKI test automation requires exactly one new Server 2025 DC/CA and one domain member, no ConfigMgr, and explicit RSA 3072/4096.'
         }
     }
     elseif ($DeploymentProfile -ceq 'DpStaging2509Http') {

@@ -511,9 +511,9 @@ function Get-MemLabsControlLabProfileDefinition {
 
 function Get-MemLabsControlWorkspaceInputs {
     param([Parameter(Mandatory)]$Manifest,
-        [ValidateSet('DomainMember','StandalonePki2609','DpStaging2509Http')][string]$DeploymentProfile='DomainMember')
+        [ValidateSet('DomainMember','StandalonePki2609','DpStaging2509Http','PkiRsaTest')][string]$DeploymentProfile='DomainMember')
 
-    $definition=if ($DeploymentProfile -cne 'DomainMember') { Get-MemLabsControlLabProfileDefinition -DeploymentProfile $DeploymentProfile } else { $null }
+    $definition=if ($DeploymentProfile -cin @('StandalonePki2609','DpStaging2509Http')) { Get-MemLabsControlLabProfileDefinition -DeploymentProfile $DeploymentProfile } else { $null }
     foreach ($inputFile in $Manifest.inputs) {
         Assert-MemLabsControlInputDescriptor -InputFile $inputFile
         $shared=$inputFile.Name -cmatch '^azureFiles/(?:_fileList(?:_develop)?\.json|os/SERVER-2025\.vhdx|tools/.+)$'
@@ -529,7 +529,7 @@ function Get-MemLabsControlWorkspaceInputs {
 function New-MemLabsControlDeploymentWorkspace {
     param([Parameter(Mandatory)][string]$ClientSid, [Parameter(Mandatory)][string]$JobRoot,
         [Parameter(Mandatory)][string]$PackagePath, [switch]$LabProfile,
-        [ValidateSet('DomainMember','StandalonePki2609','DpStaging2509Http')][string]$DeploymentProfile='DomainMember')
+        [ValidateSet('DomainMember','StandalonePki2609','DpStaging2509Http','PkiRsaTest')][string]$DeploymentProfile='DomainMember')
 
     $paths = Get-MemLabsControlPaths -ClientSid $ClientSid
     Assert-MemLabsControlProtectedPath -Path $JobRoot -Boundary $paths.RuntimeRoot
@@ -563,7 +563,7 @@ function New-MemLabsControlDeploymentWorkspace {
 }
 
 function Get-MemLabsControlLabStorageLocations {
-    param([Parameter(Mandatory)]$Object)
+    param([Parameter(Mandatory)]$Object,[switch]$IncludeFieldNames)
 
     foreach ($field in @('Path','ConfigurationLocation','CheckpointFileLocation','SnapshotFileLocation','SmartPagingFilePath')) {
         $property=$Object.PSObject.Properties[$field]
@@ -571,7 +571,8 @@ function Get-MemLabsControlLabStorageLocations {
             if (-not [IO.Path]::IsPathFullyQualified([string]$property.Value)) { throw 'A VM/checkpoint storage location is not absolute.' }
             $path=[IO.Path]::GetFullPath([string]$property.Value).TrimEnd('\')
             Assert-MemLabsControlNoReparsePoint -Path $path
-            $path
+            if ($IncludeFieldNames) {[pscustomobject]@{Field=$field;Path=$path}}
+            else {$path}
         }
     }
 }
@@ -950,7 +951,7 @@ function Assert-MemLabsControlPreparedLabFiles {
 
 function Invoke-MemLabsControlLabValidation {
     param([Parameter(Mandatory)][string]$VmBuildRoot, [Parameter(Mandatory)][string]$ConfigurationPath,
-        [Parameter(Mandatory)][guid[]]$RetiringVmIds)
+        [Parameter(Mandatory)][AllowEmptyCollection()][guid[]]$RetiringVmIds)
 
     $shell = [PowerShell]::Create()
     try {
@@ -1866,6 +1867,374 @@ function Invoke-MemLabsControlLabWorkflow {
         }
     }
     finally { if ($labProcess) { if (-not $labProcess.HasExited) { $labProcess.WaitForExit() };$labProcess.Dispose() } }
+}
+
+function Get-MemLabsControlPkiStorageHash {
+    param([Parameter(Mandatory)]$VM)
+
+    $records=[Collections.Generic.List[string]]::new()
+    $records.Add('notes|'+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$VM.Notes))))
+    $snapshots=@(Get-VMSnapshot -VM $VM -ErrorAction Stop)
+    if ($snapshots.Count -gt 128) {throw 'PKI preservation exceeds its checkpoint inventory bound.'}
+    $objects=@([pscustomobject]@{Object=$VM;SnapshotId='';Arguments=@{VM=$VM}})
+    foreach($snapshot in $snapshots) {
+        $id=[guid]::Empty
+        if (-not [guid]::TryParse([string]$snapshot.Id,[ref]$id) -or $id -eq [guid]::Empty) {throw 'Checkpoint identity is unavailable for preservation.'}
+        $objects+=[pscustomobject]@{Object=$snapshot;SnapshotId=$id.ToString('D');Arguments=@{VMSnapshot=$snapshot}}
+    }
+    foreach($entry in $objects) {
+        $locations=@(Get-MemLabsControlLabStorageLocations -Object $entry.Object -IncludeFieldNames)
+        if ($locations.Count -eq 0) {throw 'VM/checkpoint storage cannot be measured for preservation.'}
+        foreach($location in $locations) {$records.Add('config|'+$entry.SnapshotId+'|'+$location.Field+'|'+$location.Path.ToUpperInvariant())}
+        $arguments=$entry.Arguments
+        $drives=@(Get-VMHardDiskDrive @arguments -ErrorAction Stop)
+        if ($drives.Count -gt 128) {throw 'PKI preservation exceeds its disk inventory bound.'}
+        foreach($drive in $drives) {
+            $attachment=Get-MemLabsControlLabAttachmentInfo -Device $drive -Kind Disk -SnapshotId $entry.SnapshotId
+            $records.Add('disk|'+($attachment | ConvertTo-Json -Compress))
+            $cursor=[string]$drive.Path
+            if (-not $cursor) {throw 'An unmeasured disk cannot be certified preserved.'}
+            $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            while($cursor) {
+                if (-not $seen.Add($cursor) -or $seen.Count -gt 128) {throw 'A VHD parent cycle or excessive chain prevents preservation verification.'}
+                Assert-MemLabsControlNoReparsePoint -Path $cursor
+                $disk=Get-VHD -Path $cursor -ErrorAction Stop
+                $size=$disk.PSObject.Properties['Size']
+                if (-not $disk.Path -or -not $disk.DiskIdentifier -or -not $size -or
+                    ($size.Value -isnot [uint64] -and $size.Value -isnot [long] -and $size.Value -isnot [int]) -or $size.Value -le 0) {
+                    throw 'A VHD identity or virtual capacity cannot be measured for preservation.'
+                }
+                $records.Add('vhd|'+$entry.SnapshotId+'|'+([IO.Path]::GetFullPath($disk.Path)).ToUpperInvariant()+'|'+
+                    ([string]$disk.ParentPath).ToUpperInvariant()+'|'+[string]$disk.DiskIdentifier+'|'+[string]$size.Value)
+                $cursor=[string]$disk.ParentPath
+            }
+        }
+        $media=@(Get-VMDvdDrive @arguments -ErrorAction Stop | ForEach-Object {
+            Get-MemLabsControlLabAttachmentInfo -Device $_ -Kind DVD -SnapshotId $entry.SnapshotId
+        })
+        if ($VM.Generation -eq 1) {
+            $media+=@(Get-VMFloppyDiskDrive @arguments -ErrorAction Stop | ForEach-Object {
+                Get-MemLabsControlLabAttachmentInfo -Device $_ -Kind Floppy -SnapshotId $entry.SnapshotId
+            })
+        }
+        foreach($device in $media) {$records.Add('media|'+($device | ConvertTo-Json -Compress))}
+        foreach($adapter in @(Get-VMNetworkAdapter @arguments -ErrorAction Stop)) {
+            if (-not $adapter.Id -or -not $adapter.MacAddress) {throw 'A VM/checkpoint adapter identity is unavailable for preservation.'}
+            $records.Add('nic|'+$entry.SnapshotId+'|'+[string]$adapter.Id+'|'+[string]$adapter.MacAddress+'|'+[string]$adapter.SwitchName)
+        }
+    }
+    $description=($records | Sort-Object -CaseSensitive) -join "`n"
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($description)))
+}
+
+function Test-MemLabsControlPkiPreservedVms {
+    param([Parameter(Mandatory)][object[]]$Baseline,[Parameter(Mandatory)][datetimeoffset]$ObservedUtc)
+
+    if (-not (Test-MemLabsControlPreservedLabVms -Baseline $Baseline -ObservedUtc $ObservedUtc)) {return $false}
+    foreach($old in $Baseline) {
+        $vm=Get-VM -Id ([guid]$old.Id) -ErrorAction Stop
+        if ([IO.Path]::GetFullPath($vm.Path).TrimEnd('\') -ine [IO.Path]::GetFullPath($old.Path).TrimEnd('\') -or
+            (Get-MemLabsControlPkiStorageHash -VM $vm) -cne $old.StorageHash) {return $false}
+    }
+    return $true
+}
+
+function Assert-MemLabsControlPkiProof {
+    param([Parameter(Mandatory)]$Report,[Parameter(Mandatory)][int]$KeyLength,[switch]$CaOnly)
+
+    if ($Report -is [Collections.IList] -or $Report -is [string] -or
+        ($Report.caKeyLength -isnot [int] -and $Report.caKeyLength -isnot [long]) -or
+        $Report.caKeyLength -ne $KeyLength -or $Report.caThumbprint -isnot [string] -or
+        $Report.caThumbprint -cnotmatch '^[A-Fa-f0-9]{40}$') {throw 'PKI proof has an invalid scalar CA key size or certificate thumbprint.'}
+    if ($CaOnly) {return}
+    if ($Report.templates -isnot [Collections.IList] -or $Report.templates.Count -ne 3) {throw 'PKI proof must contain three template objects.'}
+    $remaining=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($name in @('ConfigMgrClientCertificate','ConfigMgrWebServerCertificate','ConfigMgrClientDistributionPointCertificate')) {$null=$remaining.Add($name)}
+    foreach($row in $Report.templates) {
+        if ($null -eq $row -or $row -is [Collections.IList] -or $row -is [string] -or
+            $row.name -isnot [string] -or -not $remaining.Remove($row.name) -or
+            ($row.minimumKeyLength -isnot [int] -and $row.minimumKeyLength -isnot [long]) -or
+            $row.minimumKeyLength -ne $KeyLength) {throw 'PKI proof contains a duplicate, unrelated or malformed template/key size.'}
+    }
+    if ($remaining.Count) {throw 'PKI proof omitted an expected template.'}
+}
+
+function Get-MemLabsControlActivePkiCaProof {
+    param([ValidateSet(3072,4096)][int]$ExpectedKeyLength,[string]$TemplateListString)
+
+    $ErrorActionPreference='Stop'
+    if ((Get-Service CertSvc -ErrorAction Stop).Status -ne 'Running') {throw 'The configured CA service is not Running.'}
+    $registry='HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
+    $caName=(Get-ItemProperty $registry -Name Active -ErrorAction Stop).Active
+    if ([string]::IsNullOrWhiteSpace($caName)) {throw 'The active CA registry identity is missing.'}
+    $hashes=@((Get-ItemProperty (Join-Path $registry $caName) -Name CACertHash -ErrorAction Stop).CACertHash |
+        ForEach-Object {([string]$_ -replace '\s','').ToUpperInvariant()})
+    $path=Join-Path ([IO.Path]::GetTempPath()) ('MemLabs-PkiCa-'+[guid]::NewGuid().ToString('N')+'.cer')
+    $cert=$null
+    try {
+        $prior=$ErrorActionPreference
+        try {
+            $ErrorActionPreference='Continue'
+            $null=@(& certutil.exe '-config' "$env:COMPUTERNAME\$caName" '-ca.cert' $path 2>&1)
+            $exitCode=$LASTEXITCODE
+        }
+        finally {$ErrorActionPreference=$prior}
+        if ($exitCode -ne 0) {throw "The configured CA certificate query failed with native exit $exitCode."}
+        $cert=[Security.Cryptography.X509Certificates.X509Certificate2]::new($path)
+        $constraints=@($cert.Extensions | Where-Object {$_.Oid.Value -eq '2.5.29.19'})
+        if ($cert.Thumbprint.ToUpperInvariant() -notin $hashes -or $cert.NotBefore -gt (Get-Date) -or $cert.NotAfter -le (Get-Date) -or
+            $cert.PublicKey.Oid.Value -ne '1.2.840.113549.1.1.1' -or $cert.PublicKey.Key.KeySize -ne $ExpectedKeyLength -or
+            $constraints.Count -ne 1 -or -not ([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($constraints[0],$constraints[0].Critical)).CertificateAuthority) {
+            throw 'The actual configured CA certificate does not prove a valid CA identity and the selected fresh RSA key length.'
+        }
+        $rows=@()
+        if ($TemplateListString) {
+            $configDN=([ADSI]'LDAP://RootDSE').configurationNamingContext
+            $rows=@(foreach($name in ($TemplateListString -split '\|')) {
+                $entry=[ADSI]"LDAP://CN=$name,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configDN"
+                $entry.RefreshCache(@('msPKI-Minimal-Key-Size'))
+                $size=[int]$entry.Properties['msPKI-Minimal-Key-Size'].Value
+                if ($size -ne $ExpectedKeyLength) {throw "Real template '$name' key size did not match $ExpectedKeyLength."}
+                [pscustomobject]@{name=$name;minimumKeyLength=$size}
+            })
+        }
+        [pscustomobject]@{caKeyLength=$cert.PublicKey.Key.KeySize;caThumbprint=$cert.Thumbprint;templates=$rows}
+    }
+    finally {
+        if ($cert) {$cert.Dispose()}
+        if (Test-Path -LiteralPath $path) {[IO.File]::Delete($path)}
+    }
+}
+
+function Get-MemLabsControlPkiCreatedVms {
+    param([Parameter(Mandatory)]$Plan,[Parameter(Mandatory)][string]$ClientSid,
+        [Parameter(Mandatory)][guid]$RequestId,[Parameter(Mandatory)][string]$ConfigurationPath)
+
+    $paths=Get-MemLabsControlPaths -ClientSid $ClientSid
+    $job=Join-Path $paths.RuntimeRoot ('Deployments\'+$RequestId.ToString('D'))
+    $expected=Join-Path $job ('vmbuild\config\mcp-'+$RequestId.ToString('N')+'.json')
+    if ([IO.Path]::GetFullPath($ConfigurationPath) -ine [IO.Path]::GetFullPath($expected)) {throw 'PKI creation proof is not bound to this private configuration path.'}
+    Assert-MemLabsControlProtectedPath -Path $ConfigurationPath -Boundary $paths.RuntimeRoot
+    $hash=(Get-FileHash -LiteralPath $ConfigurationPath -Algorithm SHA256 -ErrorAction Stop).Hash
+    $seen=[Collections.Generic.HashSet[guid]]::new()
+    foreach($target in $Plan.Configuration.virtualMachines) {
+        $name=$Plan.Configuration.vmOptions.prefix+$target.vmName
+        $record=Read-MemLabsControlPrivateJson -Path (Join-Path $job ("Ownership\$name.json")) -Boundary $paths.RuntimeRoot
+        $id=[guid]::Empty
+        $directory=Join-Path $Plan.TargetPath $name
+        if ($record.SchemaVersion -ne 1 -or $record.Profile -cne 'PkiRsaTest' -or $record.OperationId -cne $RequestId.ToString('D') -or
+            $record.ConfigurationHash -cne $hash -or $record.Name -cne $name -or $record.Domain -cne $Plan.Domain -or
+            $record.Role -cne $target.role -or $record.Network -cne $Plan.Network -or $record.KeyLength -ne $Plan.KeyLength -or
+            $record.ApprovalMode -cne 'CreatedUnderLease' -or $record.InitialTargetAbsent -isnot [bool] -or -not $record.InitialTargetAbsent -or
+            -not [guid]::TryParseExact([string]$record.VmId,'D',[ref]$id) -or $id -eq [guid]::Empty -or -not $seen.Add($id) -or
+            [IO.Path]::GetFullPath($record.Path).TrimEnd('\') -ine [IO.Path]::GetFullPath($directory).TrimEnd('\')) {
+            throw 'The private PKI creation receipt does not authorize this exact operation, configuration and VM.'
+        }
+        $vm=Get-VM -Id $id -ErrorAction Stop
+        $note=$vm.Notes | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $adapters=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
+        if ($vm.Name -cne $name -or [IO.Path]::GetFullPath($vm.Path).TrimEnd('\') -ine [IO.Path]::GetFullPath($directory).TrimEnd('\') -or
+            "$($vm.State)" -cne 'Running' -or $note.domain -ine $Plan.Domain -or $note.role -cne $target.role -or
+            $note.success -isnot [bool] -or -not $note.success -or $note.inProgress -isnot [bool] -or $note.inProgress -or
+            ($note.lastPhaseComplete -isnot [int] -and $note.lastPhaseComplete -isnot [long]) -or $note.lastPhaseComplete -lt 11 -or
+            $adapters.Count -ne 1 -or $adapters[0].SwitchName -cne $Plan.Network) {
+            throw 'A lease-created PKI VM changed identity, storage, network or verified provisioning state.'
+        }
+        [pscustomobject]@{vmId=$id.ToString('D');name=$name;role=$target.role;path=$directory}
+    }
+}
+
+function Get-MemLabsControlPkiTestDomainPlan {
+    param([Parameter(Mandatory)][string]$Domain, [Parameter(Mandatory)][string]$Prefix,
+        [Parameter(Mandatory)][string]$Network, [Parameter(Mandatory)][int]$KeyLength)
+
+    Assert-MemLabsControlArguments -Method deploy_pki_test_domain -Arguments @{
+        domain=$Domain;prefix=$Prefix;network=$Network;keyLength=$KeyLength;confirm=$true
+    }
+    $all=@(Get-VM -ErrorAction Stop)
+    if ($all.Count -gt 128) { throw 'PKI test preflight exceeds its bounded VM inventory.' }
+    $rows=@(foreach($vm in $all) {
+        if ([string]::IsNullOrWhiteSpace($vm.Notes)) { throw 'Every existing VM must have readable MemLabs metadata before a new PKI test domain is created.' }
+        try { $note=$vm.Notes | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
+        catch { throw 'Existing VM metadata is invalid; no test domain was authorized.' }
+        if ($note -isnot [Collections.IDictionary]) { throw 'Existing VM metadata must be an object.' }
+        if ($note.domain -ieq $Domain) { throw 'The requested PKI test domain already exists.' }
+        $infrastructure=$note.Contains('infrastructureType') -and $note.infrastructureType -ceq 'MemLabsDhcpAppliance'
+        if (-not $infrastructure -and "$($vm.State)" -cne 'Off') { throw 'Stop existing lab VMs before creating an isolated PKI test domain; preflight never stops them.' }
+        [pscustomobject]@{VM=$vm;Note=$note;Infrastructure=$infrastructure}
+    })
+    $owners=@($rows | Where-Object {$_.Infrastructure -and $Network -in @($_.Note.ownedScopeIds)})
+    if ($owners.Count -ne 1 -or "$($owners[0].VM.State)" -cne 'Running') {
+        throw 'The unused PKI network must already belong to exactly one Running DHCP appliance; no appliance creation or repair is permitted.'
+    }
+    $switches=@(Get-VMSwitch -Name $Network -ErrorAction Stop)
+    if ($switches.Count -ne 1 -or "$($switches[0].SwitchType)" -cne 'Internal' -or
+        -not [string]::IsNullOrWhiteSpace($switches[0].Notes)) {
+        throw 'A PKI test domain requires one exact, prepared, unclaimed internal switch.'
+    }
+    foreach($row in $rows) {
+        $adapters=@(Get-VMNetworkAdapter -VM $row.VM -ErrorAction Stop | Where-Object SwitchName -CEQ $Network)
+        if ($row.Infrastructure) {
+            if ($row.VM.Id -eq $owners[0].VM.Id -and $adapters.Count -ne 1) { throw 'The DHCP appliance must already have exactly one adapter on the prepared PKI network.' }
+            if ($row.VM.Id -ne $owners[0].VM.Id -and $adapters.Count) { throw 'Another DHCP appliance is attached to the PKI network.' }
+        }
+        elseif ($adapters.Count) { throw 'The requested PKI network is still attached to an existing lab VM, even if it is Off.' }
+    }
+    $nats=@(Get-NetNat -Name $Network -ErrorAction Stop)
+    if ($nats.Count -ne 1 -or "$($nats[0].InternalIPInterfaceAddressPrefix)" -cne "$Network/24") {
+        throw 'The prepared PKI NAT must already match its exact /24 network.'
+    }
+    $gateway=$Network -replace '\.0$','.200'
+    $addresses=@(Get-NetIPAddress -AddressFamily IPv4 -IPAddress $gateway -ErrorAction Stop |
+        Where-Object InterfaceAlias -CEQ "vEthernet ($Network)")
+    if ($addresses.Count -ne 1 -or $addresses[0].PrefixLength -ne 24) { throw 'The prepared PKI host gateway was not independently measured.' }
+    $interfaces=@(Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $addresses[0].InterfaceIndex -ErrorAction Stop)
+    if ($interfaces.Count -ne 1 -or "$($interfaces[0].Forwarding)" -cne 'Enabled') { throw 'The prepared PKI gateway must already have forwarding enabled.' }
+
+    $roots=@(foreach($row in $rows | Where-Object {$_.Note.role -ceq 'DC'}) {
+        $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($row.VM.Path).TrimEnd('\'))
+        if ([IO.Path]::GetFileName($parent) -ine $row.Note.domain) { throw 'Existing DC storage does not prove a dedicated MemLabs root.' }
+        [IO.Path]::GetDirectoryName($parent)
+    })
+    $roots=@($roots | Sort-Object -Unique)
+    if ($roots.Count -ne 1) { throw 'PKI test preflight requires one unambiguous existing MemLabs VM storage root.' }
+    $basePath=$roots[0]
+    Assert-MemLabsControlNoReparsePoint -Path $basePath
+    $targetPath=Join-Path $basePath $Domain
+    Assert-MemLabsControlNoReparsePoint -Path $targetPath
+    if (Test-Path -LiteralPath $targetPath -ErrorAction Stop) { throw 'The new PKI domain directory already exists; no files will be replaced.' }
+    $configuration=@{
+        controlProfile='PkiRsaTest'
+        vmOptions=@{domainName=$Domain;domainNetBiosName=($Domain -split '\.')[0].ToUpperInvariant();prefix=$Prefix
+            basePath=$basePath;network=$Network;adminName='admin';locale='en-US';timeZone=[TimeZoneInfo]::Local.Id}
+        pkiOptions=@{EnablePKI=$true;IssuingCAVM='DC1';UseOfflineRoot=$false;OfflineRootCAVM='';KeyLength=$KeyLength}
+        virtualMachines=@(
+            @{vmName='DC1';role='DC';operatingSystem='Server 2025';memory='4GB';dynamicMinRam='2GB';virtualProcs=2;tpmEnabled=$true;InstallCA=$true;ForestTrust='NONE';hidden=$false},
+            @{vmName='MEMBER1';role='DomainMember';operatingSystem='Server 2025';memory='4GB';dynamicMinRam='2GB';virtualProcs=2;tpmEnabled=$true;pushClient=$false;installSSMS=$false;hidden=$false}
+        )
+    }
+    foreach($vm in $configuration.virtualMachines) {
+        $name=$Prefix+$vm.vmName
+        if (@($all | Where-Object Name -IEQ $name).Count -or (Test-Path -LiteralPath (Join-Path $targetPath $name))) {
+            throw 'A PKI test VM name or directory already exists; rebuilding is not supported.'
+        }
+    }
+    $observedUtc=[datetimeoffset]::UtcNow
+    $preserved=@($all | Select-Object Id,Name,Path,@{n='State';e={"$($_.State)"}},@{n='UptimeSeconds';e={$_.Uptime.TotalSeconds}})
+    for($index=0;$index -lt $all.Count;$index++) {
+        $preserved[$index] | Add-Member -NotePropertyName StorageHash -NotePropertyValue (Get-MemLabsControlPkiStorageHash -VM $all[$index])
+    }
+    return [pscustomobject]@{
+        Name=($Prefix+'DC1');Domain=$Domain;Network=$Network;KeyLength=$KeyLength;TargetPath=$targetPath
+        Configuration=$configuration;SwitchId=$switches[0].Id;DhcpId=$owners[0].VM.Id;ObservedUtc=$observedUtc
+        PreservedVms=$preserved
+    }
+}
+
+function Set-MemLabsControlPkiTestNetwork {
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$PackagePath, [Parameter(Mandatory)][guid]$RequestId)
+
+    $context=@{Claimed=$false}
+    $getPlan=${function:Get-MemLabsControlPkiTestDomainPlan}
+    $preserved=${function:Test-MemLabsControlPkiPreservedVms}
+    $operation={
+        $current=& $getPlan -Domain $Plan.Domain -Prefix $Plan.Configuration.vmOptions.prefix -Network $Plan.Network -KeyLength $Plan.KeyLength
+        if ($current.SwitchId -ne $Plan.SwitchId -or $current.DhcpId -ne $Plan.DhcpId -or
+            $current.TargetPath -ine $Plan.TargetPath -or
+            -not (& $preserved -Baseline $Plan.PreservedVms -ObservedUtc $Plan.ObservedUtc)) {
+            throw 'The prepared PKI network or preserved VM identities changed before the lease; no network was claimed.'
+        }
+        $switch=Get-VMSwitch -Id $Plan.SwitchId -ErrorAction Stop
+        Set-VMSwitch -VMSwitch $switch -Notes $Plan.Domain -ErrorAction Stop
+        $context.Claimed=$true
+    }.GetNewClosure()
+    $postcondition={
+        $switch=Get-VMSwitch -Id $Plan.SwitchId -ErrorAction Stop
+        return ($switch.Name -ceq $Plan.Network -and $switch.Notes -ceq $Plan.Domain -and
+            (& $preserved -Baseline $Plan.PreservedVms -ObservedUtc $Plan.ObservedUtc))
+    }.GetNewClosure()
+    $diagnostics={ [pscustomobject]@{network=$Plan.Network;claimed=$context.Claimed} }.GetNewClosure()
+    $null=& (Join-Path $PackagePath 'Invoke-MemLabsLiveOperation.ps1') -Mode Mutate `
+        -Intent "Claim unused prepared network $($Plan.Network) for new PKI test domain $($Plan.Domain)" `
+        -TargetType HostResource -Target @("Switch:$($Plan.SwitchId)") -SessionId ('mcp-'+$RequestId.ToString('D')) `
+        -Operation $operation -Postcondition $postcondition -FailureDiagnostics $diagnostics
+}
+
+function Complete-MemLabsControlPkiTestDomain {
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$VmBuildRoot,
+        [Parameter(Mandatory)][string]$ConfigurationPath, [Parameter(Mandatory)][string]$PackagePath,
+        [Parameter(Mandatory)][guid]$RequestId,[Parameter(Mandatory)][string]$ClientSid)
+
+    $context=@{Report=$null;Vms=@()}
+    $preserved=${function:Test-MemLabsControlPkiPreservedVms}
+    $created=${function:Get-MemLabsControlPkiCreatedVms}
+    $validate=${function:Assert-MemLabsControlPkiProof}
+    $caWork=${function:Get-MemLabsControlActivePkiCaProof}.ToString()
+    $validateWork=$validate.ToString()
+    $operation={
+        if (-not (& $preserved -Baseline $Plan.PreservedVms -ObservedUtc $Plan.ObservedUtc)) {
+            throw 'Existing VM storage/checkpoints changed before PKI verification; no guest mutations were attempted.'
+        }
+        $context.Vms=@(& $created -Plan $Plan -ClientSid $ClientSid -RequestId $RequestId -ConfigurationPath $ConfigurationPath)
+        if ($context.Vms.Count -ne 2) {throw 'Both lease-created PKI VM identities must be proven before guest mutations.'}
+        $shell=[PowerShell]::Create()
+        try {
+            $null=$shell.AddScript({
+                param($Root,$ConfigPath,$CaWork,$ValidateWork)
+                $ErrorActionPreference='Stop'
+                Set-Location -LiteralPath $Root
+                $null=. (Join-Path $Root 'Common.ps1') -DevBranch -SkipHostPreparation -SkipMaintenanceRefresh `
+                    -SkipVmCacheRefresh -SkipEnvironmentDetection -DisableInitContextCache
+                if ($global:init_failed) { throw 'Private PKI template preparation initialization failed.' }
+                $config=Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json -ErrorAction Stop
+                foreach($vm in $config.virtualMachines) {$vm.vmName=$config.vmOptions.prefix+$vm.vmName}
+                $ca=@($config.virtualMachines | Where-Object role -EQ 'DC')[0].vmName
+                $member=@($config.virtualMachines | Where-Object role -EQ 'DomainMember')[0].vmName
+                $templates=@('ConfigMgrClientCertificate','ConfigMgrWebServerCertificate','ConfigMgrClientDistributionPointCertificate')
+                function Invoke-PkiCaReadback {
+                    param([string]$TemplateListString)
+                    $probe=Invoke-VmCommand -VmName $ca -VmDomainName $config.vmOptions.domainName -AsJob -TimeoutSeconds 120 `
+                        -DisplayName 'Verify configured PKI CA and template key sizes' -ScriptBlock ([scriptblock]::Create($CaWork)) `
+                        -ArgumentList $config.pkiOptions.KeyLength,$TemplateListString
+                    if ($null -eq $probe -or $probe -is [Collections.IList] -or $probe.ScriptBlockFailed -isnot [bool] -or $probe.ScriptBlockFailed -or
+                        $probe.CommandResult -isnot [bool] -or -not $probe.CommandResult) {throw 'The CA readback transport did not report one typed successful result.'}
+                    $values=@($probe.ScriptBlockOutput)
+                    if ($values.Count -ne 1 -or $null -eq $values[0]) {throw 'CA readback must return one proof object.'}
+                    return $values[0]
+                }
+                $first=Invoke-PkiCaReadback
+                & ([scriptblock]::Create($ValidateWork)) -Report $first -KeyLength $config.pkiOptions.KeyLength -CaOnly
+                if (-not (Install-PKICertificateTemplates -CAVMName $ca -DomainName $config.vmOptions.domainName `
+                    -DeployConfig $config -LogPrefix 'PkiRsaTest' -TemplateNames $templates -EnrollmentComputerNames @($member))) {
+                    throw 'PKI test template publication or enrollment permissions did not verify.'
+                }
+                $last=Invoke-PkiCaReadback -TemplateListString ($templates -join '|')
+                & ([scriptblock]::Create($ValidateWork)) -Report $last -KeyLength $config.pkiOptions.KeyLength
+                $last
+            }).AddArgument($VmBuildRoot).AddArgument($ConfigurationPath).AddArgument($caWork).AddArgument($validateWork)
+            $output=@($shell.Invoke())
+            if ($shell.HadErrors -or $output.Count -ne 1) {
+                $messages=@($shell.Streams.Error | ForEach-Object {$_.Exception.Message}) -join '; '
+                throw "PKI test CA/template verification failed. $messages"
+            }
+            & $validate -Report $output[0] -KeyLength $Plan.KeyLength
+            $context.Report=$output[0]
+        }
+        finally {$shell.Dispose()}
+    }.GetNewClosure()
+    $postcondition={
+        & $validate -Report $context.Report -KeyLength $Plan.KeyLength
+        $proof=@(& $created -Plan $Plan -ClientSid $ClientSid -RequestId $RequestId -ConfigurationPath $ConfigurationPath)
+        if ($proof.Count -ne 2) {return $false}
+        return (& $preserved -Baseline $Plan.PreservedVms -ObservedUtc $Plan.ObservedUtc)
+    }.GetNewClosure()
+    $diagnostics={ [pscustomobject]@{domain=$Plan.Domain;keyLength=$Plan.KeyLength;templatesReadBack=($null -ne $context.Report)} }.GetNewClosure()
+    $result=& (Join-Path $PackagePath 'Invoke-MemLabsLiveOperation.ps1') -Mode Mutate `
+        -Intent "Prepare and verify RSA $($Plan.KeyLength) templates in new PKI test domain $($Plan.Domain)" `
+        -TargetType HostResource -Target @("Domain:$($Plan.Domain)") -SessionId ('mcp-'+$RequestId.ToString('D')) `
+        -Operation $operation -Postcondition $postcondition -FailureDiagnostics $diagnostics
+    return [pscustomobject]@{caKeyLength=$context.Report.caKeyLength;caThumbprint=$context.Report.caThumbprint
+        templates=@($context.Report.templates);vms=@($context.Vms);journalOperationId=$result.OperationId;certificateIssuanceVerified=$false}
 }
 
 function Get-MemLabsControlDomainMemberPlan {

@@ -305,6 +305,18 @@ function Assert-MemLabsControlArguments {
                     throw 'Guest timeoutSeconds must be an integer from 1 through 1200.'
                 }
             }
+        'deploy_pki_test_domain' {
+            Assert-MemLabsControlKeys -Object $Arguments -Allowed @('domain','prefix','network','keyLength','confirm') `
+                -Required @('domain','prefix','network','keyLength','confirm')
+            if ($Arguments.domain -isnot [string] -or $Arguments.domain -cnotmatch '^(?:[a-z][a-z0-9-]{0,62}\.)+[a-z]{2,6}$' -or
+                $Arguments.domain.Length -gt 120 -or ($Arguments.domain -split '\.')[0].Length -gt 15 -or
+                $Arguments.prefix -isnot [string] -or $Arguments.prefix -cnotmatch '^[A-Za-z][A-Za-z0-9-]{0,6}-$' -or
+                $Arguments.network -isnot [string] -or $Arguments.network -cnotmatch '^10\.(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.0$' -or
+                ($Arguments.keyLength -isnot [int] -and $Arguments.keyLength -isnot [long]) -or
+                $Arguments.keyLength -notin @(3072,4096) -or $Arguments.confirm -isnot [bool] -or -not $Arguments.confirm) {
+                throw 'PKI test deployment requires a new DNS domain/prefix, an unused prepared 10.x.x.0 network, RSA 3072/4096, and confirm=true.'
+            }
+        }
         'deploy_domain_member' {
             Assert-MemLabsControlKeys -Object $Arguments -Allowed @('domain', 'computerName', 'confirm', 'resumeOperationId') -Required @('domain', 'computerName', 'confirm')
             if ($Arguments.domain -isnot [string] -or $Arguments.domain -cnotmatch '^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$' -or
@@ -396,7 +408,8 @@ function New-MemLabsControlOperationJob {
         [guid]$ReferenceOperationId = [guid]::Empty, [string]$ExperimentStep,
         [ValidateSet('StandalonePki2609','DpStaging2509Http')][string]$DeploymentProfile='StandalonePki2609',
         [Collections.IDictionary]$GuestRequest,
-        [Collections.IDictionary]$CheckpointRequest)
+        [Collections.IDictionary]$CheckpointRequest,
+        [string]$Network, [int]$KeyLength)
 
     $shell = [PowerShell]::Create()
     try {
@@ -421,6 +434,11 @@ function New-MemLabsControlOperationJob {
                 AddParameter('Mode', $(if ($Method -ceq 'replace_lab') { 'ReplaceLab' } else { 'PrepareLab' }))
             if ($Method -ceq 'replace_lab') { $null = $shell.AddParameter('PlanId',$PlanId) }
             else { $null = $shell.AddParameter('RetireVmIds',$RetireVmIds).AddParameter('Domain',$Domain).AddParameter('Prefix',$Prefix).AddParameter('SiteCode',$SiteCode).AddParameter('DeploymentProfile',$DeploymentProfile) }
+        }
+        elseif ($Method -ceq 'deploy_pki_test_domain') {
+            $null=$shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlDeployment.ps1')).
+                AddParameter('Mode','PkiTestDomain').AddParameter('Domain',$Domain).AddParameter('Prefix',$Prefix).
+                AddParameter('Network',$Network).AddParameter('KeyLength',$KeyLength)
         }
         elseif ($Method -ceq 'deploy_domain_member') {
             $null = $shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlDeployment.ps1')).
@@ -488,7 +506,8 @@ function Invoke-MemLabsControlDispatch {
                 requestCount = $(if ($State.Runtime.Contains('requestCount')) { $State.Runtime.requestCount } else { 0 })
                 capabilities = @('inventory', 'start_vm', 'stop_vm', 'operation', 'deploy_domain_member', 'delete_vm', 'diagnostics', 'prepare_lab_replacement', 'replace_lab', 'verify_lab', 'dp_staging_experiment') +
                     $(if ($State.Runtime.Contains('guestCommandsSupported') -and $State.Runtime.guestCommandsSupported) { @('run_vm_command') } else { @() }) +
-                    $(if ($State.Runtime.Contains('checkpointSetsSupported') -and $State.Runtime.checkpointSetsSupported) { @('vm_checkpoint_set') } else { @() })
+                    $(if ($State.Runtime.Contains('checkpointSetsSupported') -and $State.Runtime.checkpointSetsSupported) { @('vm_checkpoint_set') } else { @() }) +
+                    $(if ($State.Runtime.Contains('pkiTestDomainSupported') -and $State.Runtime.pkiTestDomainSupported) { @('deploy_pki_test_domain') } else { @() })
                 deploymentSupported = $(if ($State.Runtime.Contains('deploymentSupported')) { $State.Runtime.deploymentSupported } else { $false })
             }
         }
@@ -551,6 +570,21 @@ function Invoke-MemLabsControlDispatch {
                 operationId=$operationId.ToString('D'); action=$Method; vmId=$vmId.ToString('D'); vmName=$vm.Name
             }
             return [pscustomobject]@{operationId=$operationId.ToString('D'); state='Running'; vmId=$vmId.ToString('D'); vmName=$vm.Name}
+        }
+        'deploy_pki_test_domain' {
+            if ($null -ne $State.Active) { throw 'Control is busy; no PKI deployment was queued.' }
+            if (-not $State.Runtime.Contains('pkiTestDomainSupported') -or -not $State.Runtime.pkiTestDomainSupported -or
+                -not $State.Runtime.Contains('deploymentSupported') -or -not $State.Runtime.deploymentSupported) {
+                throw 'Non-destructive PKI test domains require an explicit protected-worker upgrade; no fallback or replacement was attempted.'
+            }
+            $operationId=[guid]::NewGuid()
+            $State.Active=New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId `
+                -Domain $Arguments.domain -Prefix $Arguments.prefix -Network $Arguments.network -KeyLength $Arguments.keyLength
+            $State.Runtime.state='Busy'
+            $State.Runtime.activeOperation=[pscustomobject]@{
+                operationId=$operationId.ToString('D');action=$Method;domain=$Arguments.domain;vmName='Two-VM PKI test domain'
+            }
+            return [pscustomobject]@{operationId=$operationId.ToString('D');state='Running';domain=$Arguments.domain;keyLength=$Arguments.keyLength}
         }
         'deploy_domain_member' {
             if ($null -ne $State.Active) { throw 'Control is busy; no additional deployment was queued.' }
@@ -780,6 +814,9 @@ function Invoke-MemLabsControlRequest {
     }
     if ($Method -ceq 'vm_checkpoint_set' -and (-not $runtime.Contains('checkpointSetsSupported') -or -not $runtime.checkpointSetsSupported)) {
         throw 'Checkpoint sets require an explicit protected-worker upgrade. No UAC or direct-command fallback was attempted.'
+    }
+    if ($Method -ceq 'deploy_pki_test_domain' -and (-not $runtime.Contains('pkiTestDomainSupported') -or -not $runtime.pkiTestDomainSupported)) {
+        throw 'Non-destructive PKI test domains require an explicit protected-worker upgrade. No elevation or replacement fallback was attempted.'
     }
     Initialize-MemLabsControlTransport
     $id = [guid]::NewGuid().ToString('D')

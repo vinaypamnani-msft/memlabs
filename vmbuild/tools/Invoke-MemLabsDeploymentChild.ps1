@@ -14,7 +14,7 @@ param (
     [switch] $NoSnapshot,
     [switch] $Restore,
     [switch] $Automation,
-    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')][string] $AutomationProfile = 'DomainMember'
+    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http', 'PkiRsaTest')][string] $AutomationProfile = 'DomainMember'
 )
 
 function Assert-MemLabsDeploymentLease {

@@ -27,7 +27,7 @@ param (
     [switch] $NoSnapshot,
     [switch] $Restore,
     [switch] $Automation,
-    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')][string] $AutomationProfile = 'DomainMember',
+    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http', 'PkiRsaTest')][string] $AutomationProfile = 'DomainMember',
     [switch] $RequireNewVMs,
     [guid] $ExpectedVmId = [guid]::Empty,
     [string] $OwnershipReceiptPath = '',
@@ -167,7 +167,8 @@ function Assert-MemLabsResumedDeploymentTarget {
 function Write-MemLabsCreatedDeploymentReceipt {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ConfigurationPath,
         [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$DomainName,
-        [Parameter(Mandatory)][guid]$OperationId, [Parameter(Mandatory)][datetime]$StartedUtc)
+        [Parameter(Mandatory)][guid]$OperationId, [Parameter(Mandatory)][datetime]$StartedUtc,
+        [switch]$PkiTest)
 
     $targets = @(Get-VM -ErrorAction Stop | Where-Object Name -ieq $Name)
     if ($targets.Count -eq 0) { Write-Log "No created VM ownership receipt was written for absent target '$Name'." -LogOnly; return }
@@ -175,7 +176,23 @@ function Write-MemLabsCreatedDeploymentReceipt {
         throw 'A created VM ownership receipt requires one new VM from this lease-held operation.'
     }
     $note = $targets[0].Notes | ConvertFrom-Json -ErrorAction Stop
-    if ($note.domain -ine $DomainName -or $note.role -ne 'DomainMember' -or $note.operatingSystem -ne 'Server 2025') {
+    $expectedRole='DomainMember'
+    $pkiConfig=$null
+    if ($PkiTest) {
+        $pkiConfig=Get-Content -LiteralPath $ConfigurationPath -Raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $configured=@($pkiConfig.virtualMachines | Where-Object {($pkiConfig.vmOptions.prefix+$_.vmName) -ceq $Name})
+        if ($pkiConfig.controlProfile -cne 'PkiRsaTest' -or @($pkiConfig.virtualMachines).Count -ne 2 -or
+            $pkiConfig.pkiOptions.KeyLength -notin @(3072,4096) -or $configured.Count -ne 1 -or
+            $configured[0].role -cnotin @('DC','DomainMember')) {throw 'PKI creation receipts require the exact closed two-VM configuration.'}
+        $expectedRole=$configured[0].role
+        $directory=Join-Path (Join-Path $pkiConfig.vmOptions.basePath $DomainName) $Name
+        $adapters=@(Get-VMNetworkAdapter -VM $targets[0] -ErrorAction Stop)
+        if ([IO.Path]::GetFullPath($targets[0].Path).TrimEnd('\') -ine [IO.Path]::GetFullPath($directory).TrimEnd('\') -or
+            $adapters.Count -ne 1 -or $adapters[0].SwitchName -cne $pkiConfig.vmOptions.network) {
+            throw 'The new PKI VM storage/network does not match the lease-held configuration.'
+        }
+    }
+    if ($note.domain -ine $DomainName -or $note.role -cne $expectedRole -or $note.operatingSystem -ne 'Server 2025') {
         throw 'The created VM does not match the fixed MCP domain-member profile; no ownership was certified.'
     }
     $record = @{
@@ -183,12 +200,20 @@ function Write-MemLabsCreatedDeploymentReceipt {
         VmId = $targets[0].Id.ToString('D'); ConfigurationHash = (Get-FileHash -LiteralPath $ConfigurationPath -Algorithm SHA256 -ErrorAction Stop).Hash
         ApprovalMode = 'CreatedUnderLease'; InitialTargetAbsent = $true; ApprovedUtc = [datetime]::UtcNow.ToString('o')
     }
+    if ($PkiTest) {
+        $record.Profile='PkiRsaTest';$record.Role=$expectedRole;$record.Path=$targets[0].Path
+        $record.Network=$pkiConfig.vmOptions.network;$record.KeyLength=$pkiConfig.pkiOptions.KeyLength
+    }
     if (Test-Path -LiteralPath $Path) {
         $existing = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($existing.SchemaVersion -ne 1 -or $existing.VmId -cne $record.VmId -or $existing.OperationId -cne $record.OperationId -or
             $existing.ConfigurationHash -cne $record.ConfigurationHash -or $existing.Name -ine $Name -or $existing.Domain -ine $DomainName -or
             $existing.ApprovalMode -cne 'CreatedUnderLease' -or $existing.InitialTargetAbsent -ne $true) {
             throw 'An existing private ownership receipt cannot be reassigned to another VM or configuration.'
+        }
+        if ($PkiTest -and ($existing.Profile -cne $record.Profile -or $existing.Role -cne $record.Role -or
+                $existing.Path -ine $record.Path -or $existing.Network -cne $record.Network -or $existing.KeyLength -ne $record.KeyLength)) {
+            throw 'An existing PKI creation receipt changed its closed profile binding.'
         }
         return
     }
@@ -566,7 +591,8 @@ if (($OwnershipReceiptPath -or $OwnershipReceiptDirectory -or $McpOperationId -n
     ((-not $OwnershipReceiptPath -and -not $OwnershipReceiptDirectory) -or $McpOperationId -eq [guid]::Empty -or -not $Automation -or -not $RequireNewVMs -or $ExpectedVmId -ne [guid]::Empty)) {
     throw 'Private creation receipts require a fresh, new-only automated MCP operation.'
 }
-if ($OwnershipReceiptDirectory -and $AutomationProfile -cne 'DpStaging2509Http') { throw 'Fixture receipt directories require the fixed DP staging profile.' }
+if ($OwnershipReceiptDirectory -and $AutomationProfile -cnotin @('DpStaging2509Http','PkiRsaTest')) { throw 'Fixture receipt directories require the fixed DP staging or PKI test profile.' }
+if ($AutomationProfile -ceq 'PkiRsaTest' -and -not $OwnershipReceiptDirectory) {throw 'PKI test automation requires lease-created receipts for both new VMs.'}
 if ($AutomationProfile -cne 'DomainMember' -and (-not $Automation -or -not $RequireNewVMs -or $StartPhase -or $Phase -or $Restore -or $StopPhase -or $OwnershipReceiptPath)) {
     throw 'Standalone PKI automation requires a fresh, complete new-only deployment without single-member receipts or restore.'
 }
@@ -732,10 +758,15 @@ $operation = {
                 -Name $vmNames[0] -DomainName $domainName -OperationId $McpOperationId -StartedUtc $startedUtc
         }
         if ($OwnershipReceiptDirectory) {
-            foreach ($fixture in @($config.virtualMachines | Where-Object { -not $_.hidden -and $_.role -ceq 'DomainMember' -and $_.operatingSystem -ceq 'Server 2025' })) {
+            $pkiReceipts=$null -ne $config.PSObject.Properties['controlProfile'] -and $config.controlProfile -ceq 'PkiRsaTest'
+            $extraReceiptArguments=@{}
+            if ($pkiReceipts) {$extraReceiptArguments.PkiTest=$true}
+            foreach ($fixture in @($config.virtualMachines | Where-Object {
+                -not $_.hidden -and ($_.role -ceq 'DomainMember' -or ($pkiReceipts -and $_.role -ceq 'DC')) -and $_.operatingSystem -ceq 'Server 2025'
+            })) {
                 $fixtureName=$prefix+$fixture.vmName
                 Write-MemLabsCreatedDeploymentReceipt -Path (Join-Path $OwnershipReceiptDirectory ($fixtureName+'.json')) `
-                    -ConfigurationPath $configurationPath -Name $fixtureName -DomainName $domainName -OperationId $McpOperationId -StartedUtc $startedUtc
+                    -ConfigurationPath $configurationPath -Name $fixtureName -DomainName $domainName -OperationId $McpOperationId -StartedUtc $startedUtc @extraReceiptArguments
             }
         }
     }

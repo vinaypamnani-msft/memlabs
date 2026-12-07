@@ -3,6 +3,38 @@
 Use MemLabs from an ordinary VS Code/Copilot session without granting the
 editor administrator rights or write access to privileged scripts.
 
+## Non-destructive RSA PKI test domain
+
+`memlabs_deploy_pki_test_domain` creates a fresh Server 2025 DC/Enterprise CA
+and one Server 2025 domain member, without installing ConfigMgr. Supply a new
+`domain`, `prefix`, unused prepared `network` (for example `10.220.205.0`),
+`keyLength` of `3072` or `4096`, and `confirm: true`.
+
+All existing lab VMs must already be Off. The selected internal /24 must have
+an existing gateway/NAT, blank ownership note, and one Running DHCP appliance
+that already owns the scope and adapter. No existing lab VM may be attached.
+The operation claims only that switch's note under the host lease; it never
+creates/rebuilds networking, restarts DHCP, or deletes/rebuilds existing VMs.
+Names, storage and domain collisions fail rather than adopting existing data.
+Failures retain newly created artifacts for diagnosis; there is no blind replay.
+The private plan retains existing VM storage-field bindings, virtual disk
+capacities, disk-parent, checkpoint, adapter
+and metadata fingerprints. Native provisioning writes both new VM IDs and
+configuration/storage/network bindings while its lease is held. Those receipts
+are checked before any template mutation and again before success; names and
+mutable VM notes alone are never creation authority.
+
+Poll the returned operation ID. Success requires Phase 11 and independent
+readback of the configured CA service's certificate (including its configured
+thumbprint, CA constraint and validity) and all three distinct template minimum sizes. The domain
+member receives enrollment permission for the web and DP templates as well as
+normal client autoenrollment. The result explicitly reports
+`certificateIssuanceVerified: false`: separately validate real leaf key sizes,
+the native 3072-bit request resource, DP PFX export and idempotent reruns.
+
+This capability requires an explicit protected-worker upgrade and MCP adapter
+reconnection. It never falls back to destructive lab replacement or elevation.
+
 ## Privileges and startup
 
 | Component | Runs elevated? | Responsibility |

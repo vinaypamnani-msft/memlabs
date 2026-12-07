@@ -243,9 +243,20 @@ if (-not $GuestOnly) {
         }
         Assert-True (Install-PKICertificateTemplates -CAVMName 'CA' -DomainName 'lab.test' -DeployConfig $config -LogPrefix 'fixture') `
             'Template preparation rejected its remoted result.'
-        Assert-True ($script:CapturedArguments.Count -eq 6 -and $script:CapturedArguments[5] -eq $length -and
+        Assert-True ($script:CapturedArguments.Count -eq 7 -and $script:CapturedArguments[5] -eq $length -and
             ($script:CapturedArguments[1] -split '\|').Count -eq 3) 'Template remoting lost the selected length or a certificate template.'
     }
+    $config = [pscustomobject]@{
+        pkiOptions = [pscustomobject]@{ KeyLength = 3072 }
+        virtualMachines = @([pscustomobject]@{ vmName = 'R3-MEMBER1'; role = 'DomainMember' })
+    }
+    $templates = @('ConfigMgrClientCertificate','ConfigMgrWebServerCertificate','ConfigMgrClientDistributionPointCertificate')
+    Assert-True (Install-PKICertificateTemplates -CAVMName 'R3-DC1' -DomainName 'rsa3072.lab' -DeployConfig $config `
+        -LogPrefix 'fixture' -TemplateNames $templates -EnrollmentComputerNames @('R3-MEMBER1')) 'Non-ConfigMgr PKI template preparation failed.'
+    Assert-True (($script:CapturedArguments[1] -split '\|').Count -eq 3 -and $script:CapturedArguments[3] -eq $true -and
+        $script:CapturedArguments[5] -eq 3072 -and $script:CapturedArguments[6] -eq 'R3-MEMBER1') 'Explicit PKI templates or exact enrollment-computer binding were lost.'
+    Assert-Throws { Install-PKICertificateTemplates -CAVMName 'R3-DC1' -DomainName 'rsa3072.lab' -DeployConfig $config `
+        -LogPrefix 'fixture' -TemplateNames $templates -EnrollmentComputerNames @('OTHER') } 'exact configured VM names'
 }
 
 . (Import-TestFunction $pkiAst 'Set-TemplateKeyLength')
@@ -291,6 +302,114 @@ $KeyLength = $null
 & ([scriptblock]::Create($templateGuard[0].Extent.Text))
 $KeyLength = ''
 Assert-Throws { & ([scriptblock]::Create($templateGuard[0].Extent.Text)) } 'Unsupported PKI RSA key length'
+
+& {
+    $memberships=@($templateAssignment.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -eq '$EnrollmentComputerNames'
+    },$true))
+    Assert-True ($memberships.Count -eq 1) 'Expected one production explicit-enrollment membership boundary.'
+    $membership=[scriptblock]::Create($memberships[0].Extent.Text)
+    $DomainName='fixture.lab';$dnPath='DC=fixture,DC=lab'
+    $probe=@{Exists=$true;Members=@();Creates=0;Adds=0;Reads=0;Mismatch=$false}
+    function Import-Module { [CmdletBinding()]param($Name) }
+    function Get-ADGroup {
+        [CmdletBinding()]param($LDAPFilter,$SearchBase,$Server,$Properties,$Identity)
+        $probe.Reads++
+        if (-not $probe.Exists) {return}
+        $members=@($probe.Members)
+        if ($probe.Mismatch) {$members=@($members | Where-Object {$_ -like 'CN=UNRELATED,*'})}
+        [pscustomobject]@{member=$members}
+    }
+    function New-ADGroup {
+        [CmdletBinding()]param($Name,$GroupScope,$GroupCategory,$Path,$Server,[switch]$PassThru)
+        $probe.Exists=$true;$probe.Creates++
+        [pscustomobject]@{member=@($probe.Members)}
+    }
+    function Get-ADComputer {
+        [CmdletBinding()]param($Identity,$Server)
+        if ($Identity -notin @('MEMBER1','MEMBER2')) {throw 'Fixture computer lookup failure.'}
+        [pscustomobject]@{DistinguishedName="CN=$Identity,CN=Computers,DC=fixture,DC=lab"}
+    }
+    function Add-ADGroupMember {
+        [CmdletBinding()]param($Identity,$Members,$Server)
+        $probe.Adds++;$probe.Members+=@($Members.DistinguishedName)
+    }
+    foreach($existing in @($false,$true)) {
+        $probe.Exists=$existing;$probe.Creates=0;$probe.Adds=0;$probe.Members=@('CN=UNRELATED,CN=Computers,DC=fixture,DC=lab')
+        $EnrollmentComputerNames='MEMBER1|MEMBER2'
+        & $membership
+        Assert-True ($probe.Creates -eq [int](-not $existing) -and $probe.Adds -eq 2 -and $probe.Members.Count -eq 3) `
+            'New/existing enrollment groups must retain unrelated members and bind both exact computers.'
+        & $membership
+        Assert-True ($probe.Adds -eq 2 -and $probe.Members.Count -eq 3) 'Enrollment-group reruns must not repeat existing membership additions.'
+    }
+    $probe.Members=@('CN=UNRELATED,CN=Computers,DC=fixture,DC=lab');$probe.Mismatch=$true
+    $EnrollmentComputerNames='MEMBER1'
+    Assert-Throws {& $membership} 'membership readback failed'
+    $probe.Mismatch=$false
+    & $membership
+    Assert-True ($probe.Members.Count -eq 2) 'Membership readback recovery must preserve existing and newly added entries.'
+    $reads=$probe.Reads;$EnrollmentComputerNames=''
+    & $membership
+    Assert-True ($probe.Reads -eq $reads) 'An absent enrollment-computer request must not query or change AD groups.'
+}
+
+& {
+    $controlAst=Read-TestAst (Join-Path $root 'control\Common.ControlDeployment.ps1')
+    . (Import-TestFunction $controlAst 'Get-MemLabsControlActivePkiCaProof')
+    $probe=@{Certificate=$null;Hashes=@();Exit=0;Service='Running'}
+    function Get-Service {[CmdletBinding()]param($Name) [pscustomobject]@{Status=$probe.Service}}
+    function Get-ItemProperty {
+        [CmdletBinding()]param($Path,$Name)
+        if ($Name -eq 'Active') {return [pscustomobject]@{Active='Fixture-CA'}}
+        [pscustomobject]@{CACertHash=$probe.Hashes}
+    }
+    function certutil.exe {
+        if ($args.Count -ne 4 -or $args[0] -cne '-config' -or
+            $args[1] -cne "$env:COMPUTERNAME\Fixture-CA" -or $args[2] -cne '-ca.cert') {
+            throw 'The CA query must pass four literal native arguments, including the complete dotted switch.'
+        }
+        $CertificatePath=[string]$args[-1]
+        if ([IO.Path]::GetDirectoryName($CertificatePath).TrimEnd('\') -ine [IO.Path]::GetTempPath().TrimEnd('\') -or
+            [IO.Path]::GetFileName($CertificatePath) -cnotmatch '^MemLabs-PkiCa-[a-f0-9]{32}\.cer$') {throw 'Fixture CA export escaped its exact temporary file boundary.'}
+        $global:LASTEXITCODE=$probe.Exit
+        if ($probe.Exit -eq 0) {
+            try {[IO.File]::WriteAllBytes($CertificatePath,$probe.Certificate.Export('Cert'))}
+            catch {throw "Fixture CA export failed: $($_.Exception.Message)"}
+        }
+        'Fixture native CA query'
+    }
+    function Get-ChildItem {throw 'Active CA proof must not select from a subject-filtered certificate store.'}
+    $rsa=[Security.Cryptography.RSACng]::new(3072)
+    $wrongRsa=[Security.Cryptography.RSACng]::new(2048)
+    $certificates=@()
+    try {
+        foreach($kind in @('full-dn','inactive-same-subject','wrong-key','future','expired','not-ca','native-failure','service-stopped')) {
+            $key=if($kind -eq 'wrong-key'){$wrongRsa}else{$rsa}
+            $subject=if($kind -eq 'full-dn'){'CN=Fixture-CA,DC=rsa3072,DC=lab'}else{'CN=Fixture-CA'}
+            $request=[Security.Cryptography.X509Certificates.CertificateRequest]::new($subject,$key,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new(($kind -ne 'not-ca'),$false,0,$true))
+            $before=[DateTimeOffset]::Now.AddDays(-1);$after=[DateTimeOffset]::Now.AddDays(10)
+            if($kind -eq 'future'){$before=[DateTimeOffset]::Now.AddDays(1)}
+            if($kind -eq 'expired'){$before=[DateTimeOffset]::Now.AddDays(-10);$after=[DateTimeOffset]::Now.AddDays(-1)}
+            $certificate=$request.CreateSelfSigned($before,$after)
+            $certificates+=$certificate
+            $probe.Certificate=$certificate;$probe.Hashes=@($certificate.Thumbprint);$probe.Exit=0;$probe.Service='Running'
+            if($kind -eq 'inactive-same-subject'){$probe.Hashes=@('0'*40)}
+            if($kind -eq 'native-failure'){$probe.Exit=7}
+            if($kind -eq 'service-stopped'){$probe.Service='Stopped'}
+            if($kind -eq 'full-dn') {
+                $proof=Get-MemLabsControlActivePkiCaProof -ExpectedKeyLength 3072
+                Assert-True ($proof.caKeyLength -eq 3072 -and $proof.caThumbprint -eq $certificate.Thumbprint) `
+                    'Active CA proof must accept a real valid CA with a full DN without subject-store selection.'
+            }
+            else {Assert-Throws {Get-MemLabsControlActivePkiCaProof -ExpectedKeyLength 3072} 'CA|native exit'}
+        }
+    }
+    finally {foreach($certificate in $certificates){$certificate.Dispose()};$rsa.Dispose();$wrongRsa.Dispose()}
+}
 
 function Install-AdcsCertificationAuthority {
     [CmdletBinding()]

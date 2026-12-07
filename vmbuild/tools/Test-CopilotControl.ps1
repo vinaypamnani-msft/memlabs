@@ -1540,7 +1540,7 @@ $paths = [pscustomobject]@{ RuntimeFile = 'C:\fixture\runtime.json' }
         $verifyTool=@($tools|Where-Object name -CEQ 'memlabs_verify_lab')
         $experimentTool=@($tools|Where-Object name -CEQ 'memlabs_dp_staging_experiment')
         $guestTool=@($tools|Where-Object name -CEQ 'memlabs_run_vm_command')
-        Assert-Control -Condition ($tools.Count -eq 14 -and @($tools|Where-Object name -eq 'memlabs_vm_checkpoint_set').Count -eq 1 -and $replaceTool.Count -eq 1 -and $prepareTool.Count -eq 1 -and
+        Assert-Control -Condition ($tools.Count -eq 15 -and @($tools|Where-Object name -eq 'memlabs_deploy_pki_test_domain').Count -eq 1 -and @($tools|Where-Object name -eq 'memlabs_vm_checkpoint_set').Count -eq 1 -and $replaceTool.Count -eq 1 -and $prepareTool.Count -eq 1 -and
             $guestTool.Count -eq 1 -and -not $guestTool[0].inputSchema.additionalProperties -and
             $guestTool[0].inputSchema.properties.confirm.const -and
             @($guestTool[0].inputSchema.properties.mode.enum).Count -eq 2 -and
@@ -1592,7 +1592,7 @@ $paths = [pscustomobject]@{ RuntimeFile = 'C:\fixture\runtime.json' }
                 ForEach-Object { $_ | ConvertFrom-Json -AsHashtable -ErrorAction Stop })
             $traceErrors = $parallelClient.Error.GetAwaiter().GetResult()
             Assert-Control -Condition ($parallelClient.Process.ExitCode -eq 0 -and $responses.Count -eq 10 -and
-                $responses[1].result.tools.Count -eq 14) -Message 'A concurrent protocol-only MCP client retains all response frames and fourteen closed-schema tools'
+                $responses[1].result.tools.Count -eq 15) -Message 'A concurrent protocol-only MCP client retains all response frames and fifteen closed-schema tools'
             Assert-Control -Condition ([string]::IsNullOrWhiteSpace($traceErrors)) -Message 'Concurrent MCP clients serialize adapter traces without sharing errors or protocol stderr'
         }
     }

@@ -133,7 +133,10 @@ function Install-PKICertificateTemplates {
         [Parameter(Mandatory)] [string] $DomainName,
         [Parameter(Mandatory)] [object] $DeployConfig,
         [Parameter(Mandatory)] [string] $LogPrefix,
-        [switch] $StandaloneWsusOnly
+        [switch] $StandaloneWsusOnly,
+        [ValidateSet('ConfigMgrClientCertificate','ConfigMgrWebServerCertificate','ConfigMgrClientDistributionPointCertificate')]
+        [string[]] $TemplateNames,
+        [string[]] $EnrollmentComputerNames
     )
 
     # Determine which templates are needed
@@ -157,6 +160,17 @@ function Install-PKICertificateTemplates {
         $templateList += 'ConfigMgrClientDistributionPointCertificate'
     }
     if (-not $StandaloneWsusOnly) { $templateList += 'ConfigMgrClientCertificate' }
+    if ($TemplateNames) {
+        if ($StandaloneWsusOnly) { throw 'Explicit template selection cannot be combined with standalone WSUS-only preparation.' }
+        $templateList = @($TemplateNames | Select-Object -Unique)
+        $hasIISServers = 'ConfigMgrWebServerCertificate' -in $templateList
+    }
+    foreach ($computerName in $EnrollmentComputerNames) {
+        if ($computerName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,14}$' -or
+            $computerName -notin @($DeployConfig.virtualMachines.vmName)) {
+            throw 'Explicit template enrollment computers must be exact configured VM names.'
+        }
+    }
     $webTemplateContent = ''
     $keyLength = $DeployConfig.pkiOptions.KeyLength
     if ($StandaloneWsusOnly) {
@@ -169,7 +183,7 @@ function Install-PKICertificateTemplates {
     $stepStart = Get-Date
 
     $templateScript = {
-        param($DomainName, $TemplateListString, $WsusComputerNames, $CmWebNeeded, $WebTemplateContent, $KeyLength)
+        param($DomainName, $TemplateListString, $WsusComputerNames, $CmWebNeeded, $WebTemplateContent, $KeyLength, $EnrollmentComputerNames)
 
         $TemplateList = $TemplateListString -split '\|'
         $ErrorActionPreference = 'Stop'
@@ -226,6 +240,23 @@ function Install-PKICertificateTemplates {
                     _Log "  RSAT-ADDS-Tools installed successfully"
                 } else {
                     throw "Failed to install RSAT-ADDS-Tools (needed for ldifde.exe)"
+                }
+            }
+
+            if ($EnrollmentComputerNames) {
+                Import-Module ActiveDirectory -ErrorAction Stop
+                $groupPath = "CN=ConfigMgr IIS Servers,CN=Users,$dnPath"
+                $group = Get-ADGroup -LDAPFilter '(cn=ConfigMgr IIS Servers)' -SearchBase "CN=Users,$dnPath" -Server $DomainName -Properties member -ErrorAction Stop
+                if (-not $group) {
+                    $group = New-ADGroup -Name 'ConfigMgr IIS Servers' -GroupScope Global -GroupCategory Security -Path "CN=Users,$dnPath" -Server $DomainName -PassThru -ErrorAction Stop
+                }
+                foreach ($computerName in ($EnrollmentComputerNames -split '\|')) {
+                    $computer = Get-ADComputer -Identity $computerName -Server $DomainName -ErrorAction Stop
+                    if ($group.member -notcontains $computer.DistinguishedName) {
+                        Add-ADGroupMember -Identity $groupPath -Members $computer -Server $DomainName -ErrorAction Stop
+                    }
+                    $group = Get-ADGroup -Identity $groupPath -Server $DomainName -Properties member -ErrorAction Stop
+                    if ($group.member -notcontains $computer.DistinguishedName) { throw "Certificate enrollment group membership readback failed for $computerName." }
                 }
             }
 
@@ -500,7 +531,7 @@ function Install-PKICertificateTemplates {
     Flush-LogBuffer -All
     $result = Invoke-VmCommand -VmName $CAVMName -VmDomainName $DomainName `
         -ScriptBlock $templateScript `
-        -ArgumentList $DomainName, ($templateList -join '|'), ($wsusComputers -join '|'), $hasIISServers, $webTemplateContent, $keyLength `
+        -ArgumentList $DomainName, ($templateList -join '|'), ($wsusComputers -join '|'), $hasIISServers, $webTemplateContent, $keyLength, ($EnrollmentComputerNames -join '|') `
         -DisplayName "$LogPrefix`: Import certificate templates"
 
     if (-not (Test-PKIStepResult -Result $result -StepName "Certificate template import" -LogPrefix $LogPrefix -LogSource "CA")) {

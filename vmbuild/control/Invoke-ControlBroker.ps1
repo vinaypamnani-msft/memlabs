@@ -46,6 +46,7 @@ $runtime = [ordered]@{
     dpExperimentSupported = $true
     guestCommandsSupported = $true
     checkpointSetsSupported = $true
+    pkiTestDomainSupported = $true
 }
 $listener = $null
 $serverLock = $null
@@ -102,7 +103,7 @@ try {
             }
             Assert-MemLabsControlArguments -Method $request.method -Arguments $request.arguments
             $answer = Invoke-MemLabsControlDispatch -State $state -Method $request.method -Arguments $request.arguments
-            if ($request.method -cin @('start_vm', 'stop_vm', 'deploy_domain_member', 'delete_vm', 'prepare_lab_replacement', 'replace_lab', 'verify_lab', 'dp_staging_experiment', 'run_vm_command', 'vm_checkpoint_set')) {
+            if ($request.method -cin @('start_vm', 'stop_vm', 'deploy_domain_member', 'deploy_pki_test_domain', 'delete_vm', 'prepare_lab_replacement', 'replace_lab', 'verify_lab', 'dp_staging_experiment', 'run_vm_command', 'vm_checkpoint_set')) {
                 Save-ControlRuntime
                 Write-ControlAudit -EventName 'OperationAccepted' -Message "$($answer.operationId) $($request.method) clientPID=$($listener.ClientProcessId)"
             }
