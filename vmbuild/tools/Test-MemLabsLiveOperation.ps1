@@ -43,10 +43,32 @@ function Import-LiveOpsTestFunction {
     return [scriptblock]::Create($definition[0].Extent.Text)
 }
 
+function Invoke-IdleLauncherCoordinationFixture {
+    param([Parameter(Mandatory)][scriptblock]$Action,[string]$LegacyCommandLine='')
+    function Get-CimInstance {
+        [CmdletBinding()]
+        param([string]$ClassName)
+        if ($ClassName -ne 'Win32_Process') { throw 'Unexpected idle-launcher fixture query.' }
+        @(
+            [pscustomobject]@{Name='pwsh.exe';ProcessId=$PID;ParentProcessId=0;CommandLine='pwsh -NoProfile';CreationDate=Get-Date},
+            [pscustomobject]@{Name='pwsh.exe';ProcessId=7001;ParentProcessId=0;CommandLine='pwsh -NoExit -Command "./New-Lab.ps1"';CreationDate=Get-Date},
+            [pscustomobject]@{Name='pwsh.exe';ProcessId=7002;ParentProcessId=0;CommandLine='pwsh -File C:\memlabs\vmbuild\New-Lab.ps1';CreationDate=Get-Date}
+            if($LegacyCommandLine){[pscustomobject]@{Name='pwsh.exe';ProcessId=7003;ParentProcessId=0;CommandLine=$LegacyCommandLine;CreationDate=Get-Date}}
+        )
+    }
+    & $helper -Mode Mutate -Intent 'harmless mutation with multiple idle launchers' -Target 'TEST-RESOURCE' `
+        -TargetType HostResource -TestCoordinationRoot $testRoot -Operation $Action -Postcondition {$true} `
+        -FailureDiagnostics {} -IncludeOperationOutput
+}
+
 $helper = Join-Path $RootPath 'tools\Invoke-MemLabsLiveOperation.ps1'
 $helperSource = Get-Content -LiteralPath $helper -Raw
 . (Import-LiveOpsTestFunction -Path $helper -Name 'Test-LiveOpsConflictingCommandLine')
 . (Import-LiveOpsTestFunction -Path $helper -Name 'Read-LiveOpsActiveOwner')
+$newLabPath=Join-Path $RootPath 'New-Lab.ps1'
+. (Import-LiveOpsTestFunction -Path $newLabPath -Name Enter-NewLabNativeActivity)
+. (Import-LiveOpsTestFunction -Path $newLabPath -Name Invoke-NewLabNativeConfigurationMenu)
+. (Import-LiveOpsTestFunction -Path $newLabPath -Name Test-NewLabInheritedDeploymentLease)
 $conflictingProcessesFunction = Import-LiveOpsTestFunction -Path $helper -Name 'Get-LiveOpsConflictingProcesses'
 $vmStateFunction = Import-LiveOpsTestFunction -Path $helper -Name 'Get-LiveOpsVmState'
 $missingState = @(& {
@@ -185,9 +207,103 @@ param($Helper, $TestRoot)
     catch { $controlLeaseError = $_ }
     Assert-LiveOpsEqual 'LeaseHeld' ([string]$controlLeaseError.Exception.Data['FailureReason']) 'Control lifecycle still honors the authoritative host lease'
     Assert-LiveOpsEqual $false $coordinationProbe.Ran 'A held lease prevents control lifecycle changes'
+    $idleLeaseError=$null
+    try { $null=Invoke-IdleLauncherCoordinationFixture -Action {$coordinationProbe.Ran=$true} }
+    catch { $idleLeaseError=$_ }
+    Assert-LiveOpsEqual 'LeaseHeld' ([string]$idleLeaseError.Exception.Data['FailureReason']) 'Multiple idle launcher instances reach the authoritative lease instead of causing a process conflict'
+    Assert-LiveOpsEqual $false $coordinationProbe.Ran 'A held mutation lease still prevents execution with multiple idle launchers open'
 
     $heldStream.Dispose()
     $heldStream = $null
+    $idleLauncherResult=Invoke-IdleLauncherCoordinationFixture -Action {'idle-launchers-coexist'}
+    Assert-LiveOpsEqual 'idle-launchers-coexist' $idleLauncherResult.Output[0] 'Idle New-Lab menus and NoExit shells may coexist with a lease-coordinated operation'
+    Assert-LiveOpsEqual $true $idleLauncherResult.PostconditionPassed 'Idle-launcher coexistence does not bypass the lease-held postcondition'
+
+    Assert-LiveOpsEqual $false (Test-NewLabInheritedDeploymentLease -VerifierPath (Join-Path $RootPath 'tools\Invoke-MemLabsDeploymentChild.ps1')) 'Ordinary native launchers cannot claim a monitored deployment lease'
+    & {
+        $inheritedProbe=@{Calls=0;Fail=$false}
+        function Assert-MemLabsDeploymentLease {
+            $inheritedProbe.Calls++
+            if($inheritedProbe.Fail){throw 'contained inherited handoff verification failure'}
+        }
+        Assert-LiveOpsEqual $true (Test-NewLabInheritedDeploymentLease -VerifierPath $PSCommandPath) 'A monitored child reuses its verified parent lease instead of deadlocking on the native activity gate'
+        Assert-LiveOpsEqual 1 $inheritedProbe.Calls 'Inherited lease reuse actually executes the owner-token/PID verifier'
+        $inheritedProbe.Fail=$true;$inheritedFailure=$null
+        try{$null=Test-NewLabInheritedDeploymentLease -VerifierPath $PSCommandPath}catch{$inheritedFailure=$_}
+        Assert-LiveOpsEqual $true ($inheritedFailure.Exception.Message -like '*handoff verification failure*') 'Inherited verification failure cannot become a successful lease reuse'
+        $inheritedProbe.Fail=$false;$inheritedProbe.Calls=0;$wrongVerifier=$null
+        try{$null=Test-NewLabInheritedDeploymentLease -VerifierPath (Join-Path $RootPath 'tools\Invoke-MemLabsDeploymentChild.ps1')}catch{$wrongVerifier=$_}
+        Assert-LiveOpsEqual $true ([bool]$wrongVerifier -and $inheritedProbe.Calls -eq 0) 'A same-named verifier from another file cannot authorize native activity-gate bypass'
+    }
+    $nativeActivityPath=Join-Path $testRoot 'native-deployments.lock'
+    $nativeOne=$null;$nativeTwo=$null
+    try {
+        $nativeOne=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+        $nativeTwo=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+        Assert-LiveOpsEqual $true ($nativeOne.CanWrite -and $nativeTwo.CanWrite) 'Two active native deployments share the activity gate without serializing each other'
+        $nativeConflict=$null;$coordinationProbe.Ran=$false
+        try{$null=Invoke-IdleLauncherCoordinationFixture -Action {$coordinationProbe.Ran=$true}}catch{$nativeConflict=$_}
+        Assert-LiveOpsEqual 'NativeDeploymentActive' ([string]$nativeConflict.Exception.Data['FailureReason']) 'Native activity blocks actual coordinated admission despite an unchanged idle-launcher command line'
+        Assert-LiveOpsEqual $false $coordinationProbe.Ran 'An exclusive MCP lab callback cannot run during native work'
+        $nativeControl=& $helper -Mode Mutate -CoordinationScope ControlLifecycle -Intent 'control start during parallel native deployments' `
+            -Target 'MemLabs:CopilotControl' -TargetType HostResource -TestCoordinationRoot $testRoot `
+            -Operation {'native-work-does-not-block-control-start'} -Postcondition {$true} -FailureDiagnostics {} -IncludeOperationOutput
+        Assert-LiveOpsEqual 'native-work-does-not-block-control-start' $nativeControl.Output[0] 'Starting MCP control does not block or interrupt active native deployments'
+        $nativeOne.Dispose();$nativeOne=$null
+        $lastNativeConflict=$null
+        try{$null=Invoke-IdleLauncherCoordinationFixture -Action {$coordinationProbe.Ran=$true}}catch{$lastNativeConflict=$_}
+        Assert-LiveOpsEqual 'NativeDeploymentActive' ([string]$lastNativeConflict.Exception.Data['FailureReason']) 'One native deployment finishing cannot release another native deployment activity claim'
+    }
+    finally {
+        if($nativeOne){$nativeOne.Dispose()}
+        if($nativeTwo){$nativeTwo.Dispose()}
+    }
+    $afterNativeResult=Invoke-IdleLauncherCoordinationFixture -Action {'last-native-finished'}
+    Assert-LiveOpsEqual 'last-native-finished' $afterNativeResult.Output[0] 'Exclusive MCP work resumes only after all native activity handles close'
+    $transitionProbe=@{Entered=$false;Gate=$null;MutationRan=$false;SelectionHadNoLease=$false;Denied=$false}
+    $nativeDeploymentLease=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+    try {
+        $transitionError=$null
+        try {
+            $null=Invoke-NewLabNativeConfigurationMenu -NativeLease ([ref]$nativeDeploymentLease) -LeasePath $nativeActivityPath -SelectConfiguration {
+                $transitionProbe.Entered=$true
+                $transitionProbe.SelectionHadNoLease=$null -eq $nativeDeploymentLease
+                $transitionProbe.Gate=[IO.File]::Open($nativeActivityPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::Read)
+                [pscustomobject]@{DeployNow=$true;DeployConfig=$null;ConfigFileName='Locale-CM-Standalone'}
+            }
+            $transitionProbe.MutationRan=$true
+        }
+        catch {$transitionError=$_}
+        Assert-LiveOpsEqual $true ($transitionProbe.Entered -and $transitionProbe.SelectionHadNoLease) 'The actual native menu releases startup activity before waiting for a selection'
+        Assert-LiveOpsEqual $true ($transitionError.Exception.Message -like '*active MCP / Live Ops*') 'An idle-menu DeployNow transition rechecks the activity gate held by MCP'
+        Assert-LiveOpsEqual $false $transitionProbe.MutationRan 'A denied DeployNow transition executes zero deployment mutation callbacks'
+        Assert-LiveOpsEqual $true ($null -eq $nativeDeploymentLease) 'Refused deployment admission leaves no native activity handle behind'
+    }
+    finally {
+        if($transitionProbe.Gate){$transitionProbe.Gate.Dispose()}
+        if($nativeDeploymentLease){$nativeDeploymentLease.Dispose()}
+    }
+    $cancelLease=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+    $cancelResult=Invoke-NewLabNativeConfigurationMenu -NativeLease ([ref]$cancelLease) -LeasePath $nativeActivityPath -SelectConfiguration {
+        [pscustomobject]@{DeployNow=$false;DeployConfig=$null}
+    }
+    Assert-LiveOpsEqual $true (-not $cancelResult.DeployNow -and $null -eq $cancelLease) 'Cancelling a menu leaves no deployment activity claim'
+    $emptyMenuLease=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+    $emptySelection=@(Invoke-NewLabNativeConfigurationMenu -NativeLease ([ref]$emptyMenuLease) -LeasePath $nativeActivityPath -SelectConfiguration {})
+    Assert-LiveOpsEqual $true ($emptySelection.Count -eq 0 -and $null -eq $emptyMenuLease) 'An existing no-result menu exit stays a harmless cancellation without retaining activity'
+    $failedMenuLease=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+    $menuFailure=$null
+    try{$null=Invoke-NewLabNativeConfigurationMenu -NativeLease ([ref]$failedMenuLease) -LeasePath $nativeActivityPath -SelectConfiguration {throw 'contained menu failure'}}
+    catch{$menuFailure=$_}
+    Assert-LiveOpsEqual $true ($menuFailure.Exception.Message -eq 'contained menu failure' -and $null -eq $failedMenuLease) 'Menu failure preserves its cause and cannot retain a native activity claim'
+    $nativeRaceResult=Invoke-IdleLauncherCoordinationFixture -Action {
+        $racingLease=$null
+        try {$racingLease=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath}
+        catch {$transitionProbe.Denied=$_.Exception.Message -like '*active MCP / Live Ops*'}
+        finally {if($racingLease){$racingLease.Dispose()}}
+        'exclusive-mcp-running'
+    }
+    Assert-LiveOpsEqual $true ($transitionProbe.Denied -and $nativeRaceResult.PostconditionPassed) 'Actual MCP operation ownership excludes a native deployment starting after process inspection'
 
     $controlResult = & {
         function Get-CimInstance {
@@ -442,9 +558,62 @@ param($Helper, $TestRoot)
     Assert-LiveOpsEqual 'temporary fixture value' $destructiveRequest.Owner.ExpectedLoss 'Journal records destructive expected loss'
     Assert-LiveOpsEqual 'rerun fixture setup' $destructiveRequest.Owner.RecoveryPath 'Journal records destructive recovery path'
 
-    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -File C:\memlabs\vmbuild\New-Lab.ps1') 'Active-process matcher detects New-Lab entry point'
-    Assert-LiveOpsEqual $false (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -NoExit -Command "./New-Lab.ps1"' -IsAncestor) 'NoExit parent shell does not conflict with its own foreground coordinator child'
-    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -NoExit -Command "./New-Lab.ps1"') 'Unrelated NoExit New-Lab shell remains a mutation conflict'
+    Assert-LiveOpsEqual $false (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -File C:\memlabs\vmbuild\New-Lab.ps1') 'A configuration-free New-Lab launcher is not evidence of an active deployment'
+    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -File C:\memlabs\vmbuild\New-Lab.ps1 -Configuration lab.json') 'An explicit legacy New-Lab deployment remains a process conflict'
+    Assert-LiveOpsEqual $false (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -NoExit -Command "./New-Lab.ps1"') 'A bare NoExit parent menu does not conflict with a foreground coordinator child'
+    Assert-LiveOpsEqual $false (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -NoExit -Command "./New-Lab.ps1"') 'An unrelated persistent New-Lab menu remains available without blocking other instances'
+    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -NoExit -Command "./New-Lab.ps1 -Configuration lab.json"') 'NoExit does not hide an explicitly configured legacy deployment'
+    $nativeTokens=$null;$nativeParseErrors=$null
+    $nativeAst=[Management.Automation.Language.Parser]::ParseFile($newLabPath,[ref]$nativeTokens,[ref]$nativeParseErrors)
+    if($nativeParseErrors.Count){throw 'Cannot parse native parameter-binding and lifetime contracts.'}
+    $nativeBinder=[scriptblock]::Create($nativeAst.ParamBlock.Extent.Text+"`n[pscustomobject]@{Bound=`$true}")
+    $bindingCases=0;$missedBindings=[Collections.Generic.List[string]]::new()
+    foreach($parameter in @('Configuration','Phase','StartPhase','StopPhase','SkipPhase','DownloadFilesOnly','Restore','Migrate')){
+        for($length=1;$length -le $parameter.Length;$length++){
+            $short=$parameter.Substring(0,$length)
+            $value=if($parameter -eq 'Configuration'){'Locale-CM-Standalone'}elseif($parameter -like '*Phase'){6}else{$true}
+            $bound=@{};$bound[$short]=$value
+            try{$null=& $nativeBinder @bound}catch [Management.Automation.ParameterBindingException]{continue}
+            $argument=if($value -is [bool]){"-$short"}else{"-$short $value"}
+            foreach($commandLine in @(
+                "pwsh -File C:\memlabs\vmbuild\New-Lab.ps1 $argument",
+                "pwsh -NoExit -Command `"& '.\New-Lab.ps1' $argument`"",
+                "pwsh -Command `"Write-Output 'New-Lab.ps1'; & .\New-Lab.ps1 $argument`""
+            )){
+                $bindingCases++
+                if(-not(Test-LiveOpsConflictingCommandLine -CommandLine $commandLine)){$missedBindings.Add($commandLine)}
+            }
+        }
+    }
+    Assert-LiveOpsEqual $true ($bindingCases -gt 100 -and $missedBindings.Count -eq 0) "All $bindingCases actually accepted named-prefix, NoExit and preceding-payload deployment forms remain conservative conflicts"
+    foreach($legacyLine in @(
+        'pwsh -File C:\memlabs\vmbuild\New-Lab.ps1 Locale-CM-Standalone',
+        'pwsh -File C:\memlabs\vmbuild\New-Lab.ps1 -Con Locale-CM-Standalone',
+        'pwsh -Command "Write-Output ''New-Lab.ps1''; & .\New-Lab.ps1 -Configuration Locale-CM-Standalone"'
+    )){
+        $legacyAdmissionError=$null;$coordinationProbe.Ran=$false
+        try{$null=Invoke-IdleLauncherCoordinationFixture -LegacyCommandLine $legacyLine -Action {$coordinationProbe.Ran=$true}}
+        catch{$legacyAdmissionError=$_}
+        Assert-LiveOpsEqual 'ActiveProcessConflict' ([string]$legacyAdmissionError.Exception.Data['FailureReason']) 'Actual process admission rejects an extensionless positional, abbreviated or later legacy invocation'
+        Assert-LiveOpsEqual $false $coordinationProbe.Ran 'No mutation callback executes for a configured legacy invocation'
+    }
+    $nativeLifetime=@($nativeAst.FindAll({param($n)
+        $n -is [Management.Automation.Language.TryStatementAst] -and $null -ne $n.Finally -and
+        $n.Finally.Extent.Text.Contains('if ($nativeDeploymentLease) { $nativeDeploymentLease.Dispose() }')
+    },$true))
+    Assert-LiveOpsEqual 1 $nativeLifetime.Count 'One native activity lifetime encloses startup, menus, phases and cleanup'
+    if($nativeLifetime.Count -eq 1){
+        Assert-LiveOpsEqual $true ($nativeLifetime[0].Body.Extent.Text.Contains('Initialize-NewLabHyperVPrerequisite') -and
+            $nativeLifetime[0].Body.Extent.Text.Contains('Remove-VirtualMachine -VmName') -and
+            $nativeLifetime[0].Body.Extent.Text.Contains('Invoke-HostMemoryReclaim')) 'Native activity remains owned through startup preparation and final deployment cleanup'
+        $releaseNative=[scriptblock]::Create($nativeLifetime[0].Finally.Extent.Text.TrimStart('{').TrimEnd('}'))
+        $nativeDeploymentLease=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+        try {throw 'native contained fixture failure'}
+        catch {}
+        finally {& $releaseNative}
+        $afterNativeFailure=Invoke-IdleLauncherCoordinationFixture -Action {'native-finally-released'}
+        Assert-LiveOpsEqual 'native-finally-released' $afterNativeFailure.Output[0] 'The actual native finally releases admission after a contained deployment failure'
+    }
     $ancestorConflicts = @(& {
             param($FunctionDefinition)
             function Get-CimInstance {
@@ -453,13 +622,14 @@ param($Helper, $TestRoot)
                     [pscustomobject]@{ Name = 'pwsh.exe'; ProcessId = 7002; ParentProcessId = 7001; CommandLine = 'pwsh -NoProfile' }
                     [pscustomobject]@{ Name = 'pwsh.exe'; ProcessId = 7001; ParentProcessId = 0; CommandLine = 'pwsh -NoExit -Command "./New-Lab.ps1"' }
                     [pscustomobject]@{ Name = 'pwsh.exe'; ProcessId = 8000; ParentProcessId = 0; CommandLine = 'pwsh -NoExit -Command "./New-Lab.ps1"' }
+                    [pscustomobject]@{ Name = 'pwsh.exe'; ProcessId = 9000; ParentProcessId = 0; CommandLine = 'pwsh -File C:\memlabs\vmbuild\New-Lab.ps1 -Configuration lab.json' }
                 )
             }
             . $FunctionDefinition
             Get-LiveOpsConflictingProcesses
         } $conflictingProcessesFunction)
-    Assert-LiveOpsEqual 1 $ancestorConflicts.Count 'Ancestor-chain process scan returns only the unrelated matching process'
-    Assert-LiveOpsEqual 8000 $ancestorConflicts[0].ProcessId 'Ancestor-chain process scan ignores the multi-hop NoExit parent'
+    Assert-LiveOpsEqual 1 $ancestorConflicts.Count 'Ancestor-chain process scan ignores idle launchers and returns only explicit legacy work'
+    Assert-LiveOpsEqual 9000 $ancestorConflicts[0].ProcessId 'Ancestor-chain process scan retains a positively configured unrelated deployment'
     Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -File C:\memlabs\vmbuild\tools\Invoke-MemLabsDeploymentChild.ps1 -Configuration x.json') 'Active-process matcher detects an uncoordinated deployment child'
     Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -Command "Start-Phase -Phase 3"') 'Active-process matcher detects direct Start-Phase command'
     Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -Command "Start-Phase; Write-Host done"') 'Active-process matcher detects semicolon-delimited Start-Phase command'
@@ -472,9 +642,9 @@ param($Helper, $TestRoot)
     Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'powershell.exe /EncodedCommand ZgBpAHgAdAB1AHIAZQA=') 'Slash-prefixed encoded commands remain conservatively blocked'
     Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -EncodedCom ZgBpAHgAdAB1AHIAZQA=') 'EncodedCommand mid-prefix abbreviation remains conservatively blocked'
     Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'powershell.exe "-EncodedCom" ZgBpAHgAdAB1AHIAZQA=') 'Quoted EncodedCommand mid-prefix remains conservatively blocked'
-    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -Command "& C:\memlabs\vmbuild\New-Lab.ps1; Write-Output Invoke-MemLabsLiveOperation.ps1"') 'Wrapper text in legacy command arguments cannot hide an unwrapped launcher'
-    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -Command "New-Lab.ps1 # -File C:\memlabs\vmbuild\tools\Invoke-MemLabsLiveOperation.ps1 "') 'Wrapper-like File text inside a Command payload cannot hide an unwrapped launcher'
-    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh "-Command" "New-Lab.ps1 # -File C:\memlabs\vmbuild\tools\Invoke-MemLabsLiveOperation.ps1 "') 'Quoted Command mode cannot hide an unwrapped launcher behind wrapper text'
+    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -Command "& C:\memlabs\vmbuild\New-Lab.ps1 -Configuration lab.json; Write-Output Invoke-MemLabsLiveOperation.ps1"') 'Wrapper text cannot hide an explicit unwrapped deployment'
+    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -Command "New-Lab.ps1 -Configuration lab.json # -File C:\memlabs\vmbuild\tools\Invoke-MemLabsLiveOperation.ps1 "') 'Wrapper-like File text inside a Command payload cannot hide explicit legacy work'
+    Assert-LiveOpsEqual $true (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh "-Command" "New-Lab.ps1 -Configuration lab.json # -File C:\memlabs\vmbuild\tools\Invoke-MemLabsLiveOperation.ps1 "') 'Quoted Command mode cannot hide an explicit unwrapped deployment'
     Assert-LiveOpsEqual $false (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh "-File" "C:\memlabs\vmbuild\tools\Invoke-MemLabsLiveOperation.ps1" -Mode Observe -Intent "Inspect New-Lab.ps1"') 'Quoted File mode still identifies the real wrapper entry point'
     Assert-LiveOpsEqual $false (Test-LiveOpsConflictingCommandLine -CommandLine 'pwsh -File C:\temp\Start-Phase-benign-fixture.ps1') 'Active-process matcher ignores longer benign command names'
 
@@ -493,6 +663,9 @@ param($Helper, $TestRoot)
     Assert-LiveOpsEqual 'journal failure evidence' (@($journalFailureError.Exception.Data['FailureDiagnostics']) -join ',') 'Failure journal errors do not mask diagnostic evidence'
     Assert-LiveOpsEqual $true (-not [string]::IsNullOrWhiteSpace([string]$journalFailureError.Exception.Data['FailureJournalErrorType'])) 'Failure journal error type is attached to correlation data'
     Assert-LiveOpsEqual $true (-not [string]::IsNullOrWhiteSpace([string]$journalFailureError.Exception.Data['LeaseReleaseJournalErrorType'])) 'Lease-release journal errors attach without masking the original operation failure'
+    $afterCoordinatorFailure=Enter-NewLabNativeActivity -LeasePath $nativeActivityPath
+    Assert-LiveOpsEqual $true $afterCoordinatorFailure.CanWrite 'Coordinator failure and journal failure release the exclusive native activity gate'
+    $afterCoordinatorFailure.Dispose()
 }
 finally {
     if ($heldStream) { $heldStream.Dispose() }

@@ -195,6 +195,256 @@ Assert-Equal $false $failedResult 'installer failure stops startup'
 Assert-Equal 3 $script:InstallCount 'installer failure was exercised'
 Assert-Equal $desktopReadsBefore $script:DesktopLookupCount 'failed new installation does not attempt desktop membership'
 Assert-Equal $true ([bool]($script:LogMessages | Where-Object { $_.Failure -and $_.Message -like '*simulated install failure*' })) 'installer failure is logged'
+$nonInteractiveFailure = $null
+$promptsBefore = $script:PromptCount
+try { Initialize-NewLabHyperVPrerequisite -NonInteractive }
+catch { $nonInteractiveFailure = $_ }
+Assert-Equal $true ($nonInteractiveFailure.Exception.Message -like '*requires Hyper-V*installed before deployment*') 'automated deployment explains missing Hyper-V prerequisites'
+Assert-Equal $promptsBefore $script:PromptCount 'automated deployment never waits for a prerequisite-install prompt'
+Assert-Equal 3 $script:InstallCount 'automated deployment does not install missing host features'
+& {
+    . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\Common.ps1') -Name 'Test-NoRRAS')
+    $routing = [pscustomobject]@{ Client = $false; Router = 1; Installed = $false; Mutations = 0 }
+    function Test-MemLabsUsesDhcpAppliance { $routing.Client }
+    function Get-ItemProperty { [CmdletBinding()]param([string]$LiteralPath) [pscustomobject]@{ IpEnableRouter = $routing.Router } }
+    function Get-Command { [CmdletBinding()]param([string]$Name) if ($Name -eq 'Get-WindowsFeature') { [pscustomobject]@{ Name = $Name } } }
+    function Get-WindowsFeature { [CmdletBinding()]param([string]$Name) [pscustomobject]@{ Installed = $routing.Installed } }
+    function Set-ItemProperty { $routing.Mutations++; throw 'Routing changes are forbidden.' }
+    function Uninstall-WindowsFeature { $routing.Mutations++; throw 'Feature removal is forbidden.' }
+    function Remove-VMSwitch2 { $routing.Mutations++; throw 'Switch removal is forbidden.' }
+    function Test-Networks { $routing.Mutations++; throw 'Host-wide network self-healing is forbidden.' }
+    function Read-YesOrNoWithTimeout { $routing.Mutations++; throw 'Interactive routing prompts are forbidden.' }
+    function Restart-Computer { $routing.Mutations++; throw 'Host restarts are forbidden.' }
+    foreach ($case in @('healthy', 'routing-installed', 'routing-disabled', 'windows-client')) {
+        $routing.Client = $false; $routing.Router = 1; $routing.Installed = $false
+        switch ($case) {
+            'routing-installed' { $routing.Installed = $true }
+            'routing-disabled' { $routing.Router = 0 }
+            'windows-client' { $routing.Client = $true; $routing.Router = 0; $routing.Installed = $true }
+        }
+        $failure = $null
+        try { Test-NoRRAS -ReadOnly }
+        catch { $failure = $_ }
+        Assert-Equal ($case -in @('routing-installed', 'routing-disabled')) ($null -ne $failure) "automation handles $case host routing without interactive remediation"
+    }
+    Assert-Equal 0 $routing.Mutations 'automation never changes host routing, features, forwarding or switches, prompts, or restarts the host'
+}
+& {
+    . (Import-TestFunction -Path $newLabPath -Name 'Assert-NewLabAutomationNetwork')
+    . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\Common.ps1') -Name 'Test-NetworkFastPath')
+    $tokens = $null; $parseErrors = $null
+    $newLabAst = [Management.Automation.Language.Parser]::ParseFile($newLabPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw $parseErrors[0] }
+    $networkGate = $newLabAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if ($Automation)') -and
+            $node.Extent.Text.Contains('Assert-NewLabAutomationNetwork -DeployConfig') -and
+            $node.Extent.Text.Contains('Reconciling authoritative DHCP appliance before Phase 1.')
+        }, $true)
+    if (-not $networkGate) { throw 'The complete shipped automation/interactive networking boundary was not found.' }
+    $networkState = [pscustomobject]@{ Appliance = $true; OwnerReady = $true; Service = 'Running'; Dns = '10.1.2.1'; DcNetwork = '10.1.2.0'; Mutations = 0; UnrelatedReads = 0 }
+    function Get-MemLabsRequestedDeploymentVMs { param($DeployConfig) $DeployConfig.virtualMachines | Where-Object { -not $_.hidden } }
+    function Test-MemLabsUsesDhcpAppliance { $networkState.Appliance }
+    function Test-MemLabsDhcpApplianceScopeReady { param([string]$ScopeId) $networkState.OwnerReady }
+    function Get-VmDomainNetworkFromSwitch { param([string]$VmName) if ($VmName -ne 'FIX-DC1') { throw 'Unexpected controller proof request.' }; $networkState.DcNetwork }
+    function Get-Service { [CmdletBinding()]param([string]$Name) [pscustomobject]@{ Status = $networkState.Service } }
+    function Get-DhcpServerv4OptionValue {
+        [CmdletBinding()]param([string]$ScopeId)
+        @([pscustomobject]@{ OptionID = 3; Value = @('10.1.2.200') }, [pscustomobject]@{ OptionID = 6; Value = @($networkState.Dns) })
+    }
+    function Write-GreenCheck {}
+    function Add-SwitchAndDhcp { $networkState.Mutations++; throw 'Switch/DHCP remediation is forbidden.' }
+    function Add-SwitchNoDhcp { $networkState.Mutations++; throw 'Cluster remediation is forbidden.' }
+    function Sync-MemLabsDhcpAppliance { $networkState.Mutations++; throw 'DHCP appliance reconciliation is forbidden.' }
+    function Start-Service { $networkState.Mutations++; throw 'Host service startup is forbidden.' }
+    function Get-VMSwitch { $networkState.UnrelatedReads++; throw 'Unrelated Internet/Cluster discovery is forbidden in this phase.' }
+    function Get-VM { $networkState.UnrelatedReads++; throw 'Host-wide VM inspection for legacy Cluster repair is forbidden.' }
+    $deployConfig = [pscustomobject]@{
+        vmOptions = [pscustomobject]@{ network = '10.1.2.0'; domainName = 'fixture.test' }
+        parameters = [pscustomobject]@{ ExistingDCName = 'FIX-DC1' }
+        virtualMachines = @([pscustomobject]@{ role = 'DomainMember'; vmName = 'FIX-NEW'; hidden = $false; network = '10.1.2.0' },
+            [pscustomobject]@{ role = 'DC'; vmName = 'FIX-DC1'; hidden = $true; network = '10.1.2.0' })
+    }
+    $Automation = $true; $AutomationProfile = 'DomainMember'; $DNSServer = '10.1.2.1'
+    $networkFailures = @{
+        'legacy-wrong-controller' = 'Unstamped network.+could not be tied'
+        'legacy-no-controller' = 'Unstamped network.+could not be tied'
+        'wrong-stamped-owner' = 'stamped for another domain'
+        'duplicate-switch' = 'does not identify one exact switch'
+        'missing-target' = 'does not identify one exact switch'
+        'forwarding-disabled' = 'Existing network.+is not ready'
+        'dhcp-appliance-unready' = 'DHCP appliance ownership/power state is not ready'
+        'native-dhcp-stopped' = 'DHCPServer service must already be Running'
+        'native-dns-wrong' = 'Existing network.+is not ready'
+        'observation-failed' = 'Existing domain networking could not be observed'
+    }
+    foreach ($case in @('healthy-with-unrelated-networks-missing', 'legacy-blank-owner-proven', 'legacy-wrong-controller', 'legacy-no-controller', 'wrong-stamped-owner', 'similar-switch-name', 'duplicate-switch', 'missing-target', 'forwarding-disabled', 'dhcp-appliance-unready', 'native-dhcp-stopped', 'native-dns-wrong', 'observation-failed')) {
+        $networkState.Appliance = $true; $networkState.OwnerReady = $true; $networkState.Service = 'Running'; $networkState.Dns = '10.1.2.1'; $networkState.DcNetwork = '10.1.2.0'
+        $deployConfig.parameters.ExistingDCName = 'FIX-DC1'
+        $_netCache = @{
+            Switches = @([pscustomobject]@{ Name = '10.1.2.0'; Notes = 'fixture.test' })
+            Adapters = @([pscustomobject]@{ Name = 'vEthernet (10.1.2.0)'; InterfaceAlias = 'vEthernet (10.1.2.0)'; InterfaceIndex = 7 })
+            IPs = @([pscustomobject]@{ InterfaceAlias = 'vEthernet (10.1.2.0)'; IPAddress = '10.1.2.200' })
+            Interfaces = @([pscustomobject]@{ InterfaceIndex = 7; Forwarding = 'Enabled' })
+            Nats = @([pscustomobject]@{ Name = '10.1.2.0' })
+            Scopes = @([pscustomobject]@{ ScopeId = [Net.IPAddress]::Parse('10.1.2.0') })
+        }
+        switch ($case) {
+            'legacy-blank-owner-proven' { $_netCache.Switches[0].Notes = '' }
+            'legacy-wrong-controller' { $_netCache.Switches[0].Notes = ''; $networkState.DcNetwork = '10.99.99.0' }
+            'legacy-no-controller' { $_netCache.Switches[0].Notes = ''; $deployConfig.parameters.ExistingDCName = '' }
+            'wrong-stamped-owner' { $_netCache.Switches[0].Notes = 'other.test' }
+            'similar-switch-name' { $_netCache.Switches = @([pscustomobject]@{ Name = 'old-10.1.2.0'; Notes = 'other.test' }) + $_netCache.Switches }
+            'duplicate-switch' { $_netCache.Switches += [pscustomobject]@{ Name = '10.1.2.0'; Notes = 'fixture.test' } }
+            'missing-target' { $_netCache.Switches = @() }
+            'forwarding-disabled' { $_netCache.Interfaces[0].Forwarding = 'Disabled' }
+            'dhcp-appliance-unready' { $networkState.OwnerReady = $false }
+            'native-dhcp-stopped' { $networkState.Appliance = $false; $networkState.Service = 'Stopped' }
+            'native-dns-wrong' { $networkState.Appliance = $false; $networkState.Dns = '10.99.99.1' }
+            'observation-failed' { $_netCache = $null }
+        }
+        $failure = $null
+        try { & ([scriptblock]::Create($networkGate.Extent.Text)) }
+        catch { $failure = $_ }
+        $detail = if ($failure) { $failure.Exception.Message } else { 'none' }
+        Assert-Equal ($networkFailures.ContainsKey($case)) ($null -ne $failure) "the whole automation network boundary handles $case without broad remediation; failure: $detail"
+        if ($networkFailures.ContainsKey($case)) {
+            Assert-Equal $true ($failure.Exception.Message -match $networkFailures[$case]) "$case reaches its intended network rejection rather than a fixture binding error"
+        }
+    }
+    Assert-Equal 0 $networkState.Mutations 'no automation network case creates/repairs switches, NAT, DHCP infrastructure, or services'
+    Assert-Equal 0 $networkState.UnrelatedReads 'automation never enters the unrelated Internet/legacy Cluster reconciliation branch'
+    $enhancedSessionGate = $newLabAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if (-not $Automation)') -and
+            $node.Extent.Text.Contains('Invoke-NewLabEnhancedSessionModeCheck -TimeoutSeconds')
+        }, $true)
+    if (-not $enhancedSessionGate) { throw 'The shipped enhanced-session automation guard was not found.' }
+    function Invoke-NewLabEnhancedSessionModeCheck { $networkState.Mutations++; throw 'Optional VMHost changes are forbidden.' }
+    & ([scriptblock]::Create($enhancedSessionGate.Extent.Text))
+    Assert-Equal 0 $networkState.Mutations 'automation skips optional enhanced-session VMHost changes entirely'
+}
+& {
+    $tokens = $null; $parseErrors = $null
+    $commonAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RootPath 'vmbuild\Common.ps1'), [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw $parseErrors[0] }
+    $hostPreparation = $commonAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if (-not $InJob.IsPresent)') -and
+            $node.Extent.Text.Contains('NetworkList\Profiles') -and $node.Extent.Text.Contains('LocalCACertSupported')
+        }, $true)
+    if (-not $hostPreparation) { throw 'The complete shipped Common host-preparation block was not found.' }
+    $hostState = [pscustomobject]@{ Mutations = 0; ProfileCategory = 0; BackgroundJobs = 0 }
+    function Start-DHCP { $hostState.Mutations++ }
+    function Set-ItemProperty {
+        param($Path, $Name, $Type, $Value)
+        $hostState.Mutations++
+        if ($Path -like '*NetworkList\Profiles*') { $hostState.ProfileCategory = $Value }
+    }
+    function Get-ChildItem { param($Path, [switch]$Force, [switch]$Recurse) [pscustomobject]@{ PSChildName = 'public-profile' } }
+    function New-ItemProperty { param($Path, $Name, $Value, $PropertyType, [switch]$Force, $ErrorAction) $hostState.Mutations++ }
+    function Start-VMIPRefreshJob { $hostState.BackgroundJobs++ }
+    function Set-BackgroundImage {}
+    function Write-Progress2 {}
+    $previousCommon = Get-Variable -Name Common -Scope Global -ErrorAction SilentlyContinue
+    try {
+        $global:Common = [pscustomobject]@{ CachePath = $null }
+        $InJob = [switch]$false; $i = 14
+        $effectiveSkipHostPreparation = $true; $SkipVmCacheRefresh = [switch]$true
+        & ([scriptblock]::Create($hostPreparation.Extent.Text))
+        Assert-Equal 0 $hostState.Mutations 'skip-host-preparation prevents the entire Common block from changing DHCP, accessibility, network profiles, and HGS registry'
+        Assert-Equal 0 $hostState.ProfileCategory 'automation preserves existing Public network profiles'
+        Assert-Equal 0 $hostState.BackgroundJobs 'automation does not start host-wide background VM-note refresh'
+        $effectiveSkipHostPreparation = $false; $SkipVmCacheRefresh = [switch]$false
+        & ([scriptblock]::Create($hostPreparation.Extent.Text))
+        Assert-Equal $true ($hostState.Mutations -gt 0 -and $hostState.ProfileCategory -eq 1 -and $hostState.BackgroundJobs -eq 1) 'interactive host preparation remains reachable and proves the mutation counters are effective'
+    }
+    finally {
+        if ($previousCommon) { Set-Variable -Name Common -Scope Global -Value $previousCommon.Value }
+        else { Remove-Variable -Name Common -Scope Global -ErrorAction Stop }
+    }
+}
+& {
+    . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\common\Common.StorageToken.ps1') -Name 'Update-FileList')
+    $catalogRoot = Join-Path ([IO.Path]::GetTempPath()) ('memlabs-approved-catalog-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($catalogRoot)
+    $script:fileListPath = Join-Path $catalogRoot '_fileList.json'
+    $Common = [pscustomobject]@{ AzureFileList = $null; OfflineMode = $false }
+    $previousAutomation = $env:MEMLABS_AUTOMATION
+    function Invoke-StorageRequest { throw 'Automation cannot replace an approved catalog with a storage response.' }
+    try {
+        $env:MEMLABS_AUTOMATION = '1'
+        [IO.File]::WriteAllText($script:fileListPath, '{"UpdateFromStorage":true,"Tools":[],"fixture":"approved"}')
+        $result = Update-FileList
+        Assert-Equal $true $result 'automation loads an approved local catalog even when it requests a storage refresh'
+        Assert-Equal 'approved' $Common.AzureFileList.fixture 'automation keeps the approved catalog instead of downloading a replacement'
+        Remove-Item -LiteralPath $script:fileListPath -ErrorAction Stop
+        $failure = $null
+        try { Update-FileList }
+        catch { $failure = $_ }
+        Assert-Equal $true ($failure.Exception.Message -like '*locally approved file catalog*') 'automation fails explicitly when the approved catalog is missing'
+    }
+    finally {
+        $env:MEMLABS_AUTOMATION = $previousAutomation
+        Remove-Item -LiteralPath $catalogRoot -Recurse -Force -ErrorAction Stop
+    }
+}
+& {
+    $commonAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RootPath 'vmbuild\Common.ps1'), [ref]$null, [ref]$null)
+    $toolLoop = $commonAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.ForEachStatementAst] -and
+            $node.Variable.VariablePath.UserPath -eq 'tool' -and $node.Extent.Text -like '*$fileTargetRelative = $tool.Target*'
+        }, $true)
+    $start = @($toolLoop.Body.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$fileTargetRelative' })[0].Extent.StartOffset
+    $end = @($toolLoop.Body.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$fileName' })[0].Extent.StartOffset
+    $guard = [scriptblock]::Create((@($toolLoop.Body.Statements | Where-Object { $_.Extent.StartOffset -ge $start -and $_.Extent.StartOffset -lt $end } | ForEach-Object { $_.Extent.Text }) -join "`n"))
+    $Common = [pscustomobject]@{ StagingInjectPath = 'C:\fixture\inject' }; $name = 'fixture'
+    foreach ($target in @('tools', 'tools\sysinternals', '..\outside\helper.ps1', 'C:\Windows\helper.ps1', '..\inject-other\helper.ps1')) {
+        $tool = [pscustomobject]@{ Target = $target }
+        $failure = $null
+        try { & $guard }
+        catch { $failure = $_ }
+        Assert-Equal ($target -notlike 'tools*') ($null -ne $failure) "tool staging canonicalizes and contains catalog target '$target'"
+    }
+}
+& {
+    . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\common\Common.Colors.ps1') -Name 'Set-BackgroundImage')
+    $previousAutomation = $env:MEMLABS_AUTOMATION
+    function Test-Path { throw 'Automation must not inspect or alter terminal background settings.' }
+    try {
+        $env:MEMLABS_AUTOMATION = '1'
+        $output = @(Set-BackgroundImage -file 'C:\fixture\background.png' -alignment center -opacityPercent 100 -stretchMode fill)
+        Assert-Equal 0 $output.Count 'automated deployment skips terminal background configuration before any filesystem or UI access'
+    }
+    finally { $env:MEMLABS_AUTOMATION = $previousAutomation }
+}
+& {
+    $newLabAst = [Management.Automation.Language.Parser]::ParseFile($newLabPath, [ref]$null, [ref]$null)
+    $cleanupLoop = $newLabAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.ForEachStatementAst] -and
+            $node.Variable.VariablePath.UserPath -eq 'cacheVm' -and $node.Extent.Text -like '*Dismount-MemlabsCacheIsoFromVm*'
+        }, $true)
+    $deployConfig = [pscustomobject]@{ virtualMachines = @(
+            [pscustomobject]@{ vmName = 'FIX-NEW'; hidden = $false },
+            [pscustomobject]@{ vmName = 'FIX-DC1'; hidden = $true }
+        ) }
+    $NewLabsuccess = $false
+    $dismounted = [Collections.Generic.List[string]]::new()
+    function Dismount-MemlabsCacheIsoFromVm { param([string]$VmName) $dismounted.Add($VmName) }
+    function Dismount-MemlabsDscIsoFromVm { param([string]$VmName) $dismounted.Add($VmName) }
+    function Dismount-MemlabsToolsIsoFromVm { param([string]$VmName) $dismounted.Add($VmName) }
+    $Automation = $true
+    & ([scriptblock]::Create($cleanupLoop.Extent.Text))
+    Assert-Equal 'FIX-NEW,FIX-NEW,FIX-NEW' ($dismounted -join ',') 'automation cleanup ejects only the new target VM media and preserves hidden infrastructure'
+    $dismounted.Clear(); $Automation = $false
+    & ([scriptblock]::Create($cleanupLoop.Extent.Text))
+    Assert-Equal 6 $dismounted.Count 'interactive deployment retains its existing media-cleanup behavior'
+}
 
 $script:MembershipElevated = $false
 $desktopReadsBefore = $script:DesktopLookupCount
@@ -227,6 +477,10 @@ $script:InstallFailure = $null
 $script:VmmsPresent = $true
 $script:HyperVCmdletsPresent = $true
 $script:HyperVGroupMembers = @()
+$automationBefore = @($script:DesktopLookupCount, $script:GroupReadCount, $script:GroupAddCount, $script:InstallCount, $script:PromptCount)
+$automationResult = Initialize-NewLabHyperVPrerequisite -NonInteractive
+Assert-Equal $true $automationResult 'installed Hyper-V satisfies read-only automation readiness'
+Assert-Equal ($automationBefore -join ',') (@($script:DesktopLookupCount, $script:GroupReadCount, $script:GroupAddCount, $script:InstallCount, $script:PromptCount) -join ',') 'automation never prepares the desktop account, installs features, or prompts when membership is absent'
 $groupAddsBefore = $script:GroupAddCount
 $wrapperWhatIfResult = Initialize-NewLabHyperVPrerequisite -WhatIf
 Assert-Equal $true $wrapperWhatIfResult 'startup prerequisite forwards WhatIf without failing readiness'

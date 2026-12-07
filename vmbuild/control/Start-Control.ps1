@@ -1,6 +1,6 @@
 #requires -Version 7.4
 [CmdletBinding()]
-param([ValidateSet('Start', 'Stop', 'Status', 'Diagnostics')][string]$Action = 'Start')
+param([ValidateSet('Start', 'Stop', 'Status', 'Diagnostics')][string]$Action = 'Start', [switch]$NoElevation)
 
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess -or -not $IsWindows) { throw 'Copilot Control requires 64-bit PowerShell 7.4+ on Windows.' }
@@ -38,20 +38,25 @@ if ($Action -ne 'Start') {
     throw 'The stop request was accepted, but worker shutdown has not yet been verified.'
 }
 
-$package = Get-MemLabsControlPackage
 $runtime = Get-MemLabsControlRuntime
 $alreadyRunning = $false
 if ($null -ne $runtime) {
-    $existing = Get-Process -Id $runtime.pid -ErrorAction SilentlyContinue
-    if ($existing -and $existing.StartTime.ToUniversalTime().ToFileTimeUtc().ToString() -eq $runtime.startFileTime) {
-        $status = Invoke-MemLabsControlRequest -Method status
-        if ($status.packageHash -cne $package.Hash) { throw 'A different control version is active. Stop it before starting the updated version.' }
-        $alreadyRunning = $true
+    $status = Invoke-MemLabsControlRequest -Method status
+    if ($status.state -cnotin @('Ready', 'Busy') -or $status.packageHash -cne $runtime.packageHash) {
+        throw 'The previously verified worker changed. Inspect Status; no replacement worker was started.'
     }
+    $alreadyRunning = $true
 }
 if (-not $alreadyRunning) {
+    if ($NoElevation) { throw 'Copilot Control is stopped. NoElevation forbids starting an administrator process; arrange explicit controller startup separately.' }
+    Write-Host 'Preparing approved deployment code and cached media fingerprints. Large base images can take a moment...'
+    $package = Get-MemLabsControlPackage
     $attempt = [guid]::NewGuid()
-    $loader = New-MemLabsControlBootstrap -Package $package -ClientSid $paths.ClientSid -AttemptId $attempt
+    . (Join-Path $PSScriptRoot 'Common.ControlDeployment.ps1')
+    $archivePath = Join-Path ([IO.Path]::GetTempPath()) ('memlabs-deployment-' + $attempt.ToString('N') + '.zip')
+    $archive = New-MemLabsControlDeploymentArchive -Source $package.Deployment -Path $archivePath
+    try {
+    $loader = New-MemLabsControlBootstrap -Package $package -ClientSid $paths.ClientSid -AttemptId $attempt -DeploymentArchive $archive
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $elevated = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
     finally { $identity.Dispose() }
@@ -78,6 +83,8 @@ if (-not $alreadyRunning) {
         $installer.WaitForExit()
         $exitCode = $installer.ExitCode
     }
+    }
+    finally { if ([IO.File]::Exists($archivePath)) { [IO.File]::Delete($archivePath) } }
     $attemptPath = Join-Path $paths.RuntimeRoot ("install-" + $attempt.ToString('D') + '.json')
     if (-not (Test-Path -LiteralPath $attemptPath)) {
         throw 'The installer did not publish its protected attempt result. Elevation was cancelled or protected-state setup failed; no worker success is assumed.'
@@ -103,7 +110,11 @@ catch { throw "The control worker is $($status.state), but automatic MCP registr
 [pscustomobject]@{
     state = $status.state
     alreadyRunning = $alreadyRunning
-    packageHash = $package.Hash
+    packageHash = $status.packageHash
     mcpConfiguration = $registration
-    message = 'MCP is registered without changing VS Code trust or tool approvals. Keep VS Code unelevated.'
+    message = $(if ($alreadyRunning) {
+        'The existing approved worker was reused without elevation or checkout/media hashing. Checkout changes were not installed. Reconnect only the MCP adapter for client updates; keep VS Code unelevated.'
+    } else {
+        'MCP is registered without changing VS Code trust or tool approvals. Keep VS Code unelevated.'
+    })
 }

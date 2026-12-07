@@ -483,6 +483,15 @@ function Update-StorageConfigFile {
 # ---- 3: Download updated file list from Azure ----
 function Update-FileList {
 
+    if ($env:MEMLABS_AUTOMATION -eq '1') {
+        if (-not (Test-Path -LiteralPath $script:fileListPath -PathType Leaf)) {
+            throw 'Automation requires a locally approved file catalog. Stop/Start Copilot Control after preparing the cached media.'
+        }
+        $Common.AzureFileList = Get-Content -LiteralPath $script:fileListPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        Write-Log 'Automation: loaded the approved local file catalog without refreshing it from storage.' -LogOnly
+        return $true
+    }
+
     # In offline mode, try to load from local cache only
     if ($Common.OfflineMode) {
         if (Test-Path $script:fileListPath) {

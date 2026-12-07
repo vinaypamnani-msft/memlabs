@@ -1,11 +1,12 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('start_vm', 'stop_vm')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('start_vm', 'stop_vm', 'delete_vm')][string]$Action,
     [Parameter(Mandatory)][guid]$VmId,
     [Parameter(Mandatory)][guid]$RequestId,
     [Parameter(Mandatory)][string]$ClientSid,
-    [Parameter(Mandatory)][string]$PackageHash
+    [Parameter(Mandatory)][string]$PackageHash,
+    [guid]$CreationOperationId = [guid]::Empty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,12 @@ $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules') + ';' +
 . (Join-Path $PSScriptRoot 'Common.Control.ps1')
 Assert-MemLabsControlPackage -Path $PSScriptRoot -Hash $PackageHash
 Import-MemLabsControlHyperV
+if ($Action -ceq 'delete_vm') {
+    . (Join-Path $PSScriptRoot 'Common.ControlDeployment.ps1')
+    Invoke-MemLabsControlDeleteVm -ClientSid $ClientSid -VmId $VmId -CreationOperationId $CreationOperationId `
+        -RequestId $RequestId -PackagePath $PSScriptRoot
+    return
+}
 $context = [pscustomobject]@{ Failure = $null; Observed = $null; Desired = $(if ($Action -eq 'start_vm') { 'Running' } else { 'Off' }) }
 $vm = Get-VM -Id $VmId -ErrorAction Stop
 $operation = {

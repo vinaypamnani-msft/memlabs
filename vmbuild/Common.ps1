@@ -2653,7 +2653,8 @@ function Test-NetworkFastPath {
         [Parameter(Mandatory = $false, HelpMessage = "Owning domain. Omit for switches shared across domains (Internet/Cluster/ClusterV2/External).")]
         [string]$DomainName,
         [Parameter(Mandatory = $false, HelpMessage = "Expected DHCP scope DNS server (option 6). Omit for scopes with no DNS option (Internet/Cluster).")]
-        [string]$DNSServer
+        [string]$DNSServer,
+        [switch]$SkipDhcpScopeValidation
     )
 
     if (-not $Cache) { return $false }
@@ -2712,7 +2713,7 @@ function Test-NetworkFastPath {
     }
 
     # 4. DHCP scope exists? (skip for switches that intentionally have no DHCP)
-    if ($NetworkName -ne 'ClusterV2') {
+    if ($NetworkName -ne 'ClusterV2' -and -not $SkipDhcpScopeValidation) {
         $hasScope = $Cache.Scopes | Where-Object { $_.ScopeId.IPAddressToString -eq $NetworkSubnet }
         if (-not $hasScope) {
             Write-Log "  Fast-path miss: DHCP scope '$NetworkSubnet' not in cache." -LogOnly
@@ -2743,9 +2744,10 @@ function Test-NetworkFastPath {
     }
 
     # All checks passed — emit the same log lines the full path would.
-    Write-Log "  Fast-path hit for '$NetworkName': switch/IP/forwarding/NAT/scope/notes/DNS verified from cache." -LogOnly
+    $scopeEvidence = if ($SkipDhcpScopeValidation) { 'DHCP appliance checked separately' } else { 'scope/DNS verified' }
+    Write-Log "  Fast-path hit for '$NetworkName': switch/IP/forwarding/NAT/notes verified; $scopeEvidence." -LogOnly
     Write-Log "HyperV Network switch for '$NetworkName' already exists."
-    if ($NetworkName -ne 'ClusterV2') {
+    if ($NetworkName -ne 'ClusterV2' -and -not $SkipDhcpScopeValidation) {
         Write-GreenCheck "'$NetworkSubnet ($NetworkName)' scope is already present in DHCP."
     }
     return $true
@@ -3120,6 +3122,22 @@ function Test-NetworkSwitch {
 }
 
 function Test-NoRRAS {
+    param([switch]$ReadOnly)
+
+    if ($ReadOnly) {
+        if (-not (Test-MemLabsUsesDhcpAppliance)) {
+            $router = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction Stop).IpEnableRouter
+            $routingInstalled = $false
+            if (Get-Command -Name Get-WindowsFeature -ErrorAction SilentlyContinue) {
+                $routingInstalled = [bool](Get-WindowsFeature -Name Routing -ErrorAction Stop).Installed
+            }
+            if ($routingInstalled -or $router -ne 1) {
+                throw 'Automated deployment requires host routing to be prepared first. Run interactive MemLabs host preparation and resolve its restart requirements; no routing, Windows feature, or switch changes were made.'
+            }
+        }
+        Write-Log 'Automation: existing-host routing prerequisites checked read-only; host-wide network remediation was not run.' -LogOnly
+        return
+    }
 
     $skiprrastxt = Join-Path $Common.ConfigPath "skipnoRRAS.txt"
     if (test-path $skiprrastxt) {
@@ -7274,9 +7292,35 @@ function Get-AvailableMemoryGB {
 
     # The caller's total includes its already-running VMs. Credit their current
     # assigned memory back so rerun validation does not count it twice.
-    $runningVMs = Get-VM | Where-Object { $_.State -eq "Running" }
-    if ($ExcludeVMs) {
-        $excludedRunningMemory = ($runningVMs | Where-Object { $_.Name -in $ExcludeVMs } | Measure-Object -Property MemoryAssigned -Sum).Sum
+    $commonState = $ExecutionContext.SessionState.PSVariable.GetValue('Common')
+    $projection = if ($commonState -is [Collections.IDictionary]) { $commonState['ReadOnlyValidationInventory'] }
+    elseif ($commonState -and $commonState.PSObject.Properties['ReadOnlyValidationInventory']) { $commonState.ReadOnlyValidationInventory }
+    else { $null }
+    $retiringIds = [Collections.Generic.HashSet[guid]]::new()
+    if ($null -ne $projection) {
+        if ($projection -isnot [Collections.IDictionary] -or -not $projection.Contains('VMs') -or $projection.VMs -isnot [array]) {
+            throw 'Memory projection requires an explicit read-only VM inventory.'
+        }
+        if ($projection.Contains('RetiringVmIds')) {
+            foreach ($value in $projection.RetiringVmIds) {
+                $id = [guid]::Empty
+                if (-not [guid]::TryParseExact([string]$value,'D',[ref]$id) -or $id -eq [guid]::Empty -or -not $retiringIds.Add($id)) {
+                    throw 'Memory projection retirement IDs must be unique, canonical and nonempty.'
+                }
+            }
+        }
+    }
+    $liveVMs = @(Get-VM -ErrorAction Stop)
+    if ($retiringIds.Count -gt 0 -and @($liveVMs | Where-Object { $retiringIds.Contains([guid]$_.Id) }).Count -ne $retiringIds.Count) {
+        throw 'Memory projection cannot prove every exact retiring VM identity.'
+    }
+    $runningVMs = @($liveVMs | Where-Object { $_.State -eq "Running" })
+    if ($ExcludeVMs -or $retiringIds.Count -gt 0) {
+        $credited = @($runningVMs | Where-Object { $_.Name -in $ExcludeVMs -or ($retiringIds.Count -gt 0 -and $retiringIds.Contains([guid]$_.Id)) })
+        if (@($credited | Where-Object { $null -eq $_.MemoryAssigned -or $_.MemoryAssigned -lt 0 }).Count) {
+            throw 'Memory projection requires valid live assigned-memory measurements.'
+        }
+        $excludedRunningMemory = ($credited | Measure-Object -Property MemoryAssigned -Sum).Sum
     }
     if (-not $excludedRunningMemory) { $excludedRunningMemory = 0 }
 
@@ -11384,6 +11428,14 @@ function Get-Tools {
         $name = $tool.Name
         $url = $tool.URL
         $fileTargetRelative = $tool.Target
+        if ($fileTargetRelative -isnot [string] -or [string]::IsNullOrWhiteSpace($fileTargetRelative) -or [IO.Path]::IsPathRooted($fileTargetRelative)) {
+            throw "Tool catalog target for '$name' must be a relative path inside the injection staging directory."
+        }
+        $stagingRoot = [IO.Path]::GetFullPath($Common.StagingInjectPath).TrimEnd('\')
+        $stagingDestination = [IO.Path]::GetFullPath((Join-Path $stagingRoot $fileTargetRelative))
+        if (-not $stagingDestination.StartsWith($stagingRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Tool catalog target for '$name' escapes the injection staging directory."
+        }
         $fileName = Split-Path $url -Leaf
         if ($fileName.Contains("?")) {
             $fileName = $fileName.Split("?")[0]
@@ -11925,6 +11977,37 @@ function Get-VMListEntryWithLiveState {
     return $vm
 }
 
+function Copy-ToolBundleEntryToStaging {
+    param(
+        [Parameter(Mandatory)]$Entry,
+        [Parameter(Mandatory)][string]$StagingDirectory
+    )
+
+    $root = [IO.Path]::GetFullPath($StagingDirectory).TrimEnd('\')
+    if ([IO.Path]::IsPathRooted($Entry.TargetRelative)) { throw 'A tool bundle target must be relative to its staging directory.' }
+    $destination = [IO.Path]::GetFullPath((Join-Path $root $Entry.TargetRelative))
+    if (-not $destination.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'A tool bundle target escapes its staging directory.' }
+    $source = Get-Item -LiteralPath $Entry.SourcePath -Force -ErrorAction Stop
+    if ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'A tool bundle source cannot be a reparse point.' }
+    if (-not $source.PSIsContainer) {
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+        Copy-Item -LiteralPath $source.FullName -Destination $destination -Force -ErrorAction Stop
+        return
+    }
+
+    $null = [IO.Directory]::CreateDirectory($destination)
+    foreach ($item in Get-ChildItem -LiteralPath $source.FullName -Recurse -Force -ErrorAction Stop) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'A tool bundle source tree cannot contain a reparse point.' }
+        $relative = $item.FullName.Substring($source.FullName.Length).TrimStart('\')
+        $target = Join-Path $destination $relative
+        if ($item.PSIsContainer) { $null = [IO.Directory]::CreateDirectory($target) }
+        else {
+            $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+            Copy-Item -LiteralPath $item.FullName -Destination $target -Force -ErrorAction Stop
+        }
+    }
+}
+
 function Get-ToolSetFingerprint {
     <#
     .SYNOPSIS
@@ -11959,7 +12042,7 @@ function Get-ToolSetFingerprint {
     $memo = $null
     $setKey = $null
     try {
-        $keySource = "tool-ownership-v1`n" + (($sorted | ForEach-Object { "$($_.TargetRelative)|$($_.SourcePath)" }) -join "`n")
+        $keySource = "tool-ownership-v1-layout-v2`n" + (($sorted | ForEach-Object { "$($_.TargetRelative)|$($_.SourcePath)" }) -join "`n")
         $keyStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes($keySource))
         $setKey = (Get-FileHash -InputStream $keyStream -Algorithm MD5).Hash
         $keyStream.Dispose()
@@ -11987,7 +12070,7 @@ function Get-ToolSetFingerprint {
             "$($entry.TargetRelative)|$($item.Length)"
         }
     }
-    $str = "tool-ownership-v1`n" + ($parts -join "`n")
+    $str = "tool-ownership-v1-layout-v2`n" + ($parts -join "`n")
     $stream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes($str))
     $hash = (Get-FileHash -InputStream $stream -Algorithm MD5).Hash
     $stream.Dispose()
@@ -12105,17 +12188,7 @@ function Build-ToolZipsForPhase2 {
         New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
 
         foreach ($entry in $entries) {
-            $dest = Join-Path $stagingDir $entry.TargetRelative
-            $destDir = Split-Path $dest -Parent
-            if (-not (Test-Path $destDir)) {
-                New-Item -Path $destDir -ItemType Directory -Force | Out-Null
-            }
-            if ((Get-Item $entry.SourcePath) -is [System.IO.DirectoryInfo]) {
-                Copy-Item -Path $entry.SourcePath -Destination $dest -Recurse -Force
-            }
-            else {
-                Copy-Item -Path $entry.SourcePath -Destination $dest -Force
-            }
+            Copy-ToolBundleEntryToStaging -Entry $entry -StagingDirectory $stagingDir
         }
 
         Write-Log "Build-ToolZipsForPhase2: Creating $label zip ($($entries.Count) items)..." -LogOnly
@@ -12410,17 +12483,7 @@ function Copy-ToolToVM {
             New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
 
             foreach ($entry in $entries) {
-                $dest = Join-Path $stagingDir $entry.TargetRelative
-                $destDir = Split-Path $dest -Parent
-                if (-not (Test-Path $destDir)) {
-                    New-Item -Path $destDir -ItemType Directory -Force | Out-Null
-                }
-                if ((Get-Item $entry.SourcePath) -is [System.IO.DirectoryInfo]) {
-                    Copy-Item -Path $entry.SourcePath -Destination $dest -Recurse -Force
-                }
-                else {
-                    Copy-Item -Path $entry.SourcePath -Destination $dest -Force
-                }
+                Copy-ToolBundleEntryToStaging -Entry $entry -StagingDirectory $stagingDir
             }
 
             Write-Log "$vmName`: Creating $label bundle ($($entries.Count) items)..." -LogOnly
@@ -13934,6 +13997,8 @@ Function Set-TitleBar {
         $Text
     )
 
+    if ($env:MEMLABS_AUTOMATION -eq '1') { return }
+
     $VersionString = "MemLabs $($global:Common.MemLabsVersion)"
     if ($devBranch) {
         $VersionString = "DevLabs $($global:Common.MemLabsVersion)"
@@ -14523,17 +14588,20 @@ if (-not $Common.Initialized -or $initUpgradeReason) {
             $breakPrefix = "-----"
         }
 
-        # Load sticky mouse preference from cache (default: enabled)
+        # Load the persistent mouse preference (default: enabled).
         $mouseEnabled = $true
         $mousePrefFile = Join-Path $startupCachePath "mouse-preference.json"
         if (Test-Path $mousePrefFile) {
             try {
-                $mousePref = Get-Content $mousePrefFile -ErrorAction SilentlyContinue | ConvertFrom-Json
-                if ($null -ne $mousePref.MouseEnabled) {
-                    $mouseEnabled = [bool]$mousePref.MouseEnabled
+                $mousePref = Get-Content $mousePrefFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                if ($mousePref.MouseEnabled -isnot [bool]) {
+                    throw "MouseEnabled must be a JSON boolean."
                 }
+                $mouseEnabled = $mousePref.MouseEnabled
             }
-            catch {}
+            catch {
+                Write-Log "Could not read mouse preference '$mousePrefFile'; mouse support defaults to ON for this session. $($_.Exception.Message)" -Warning
+            }
         }
 
         # Version lives in version.json so bumping a release no longer rewrites this 11k-line
@@ -14769,15 +14837,18 @@ if (-not $Common.Initialized -or $initUpgradeReason) {
             try {
                 if ($global:common.CachePath) {
                     $threshold = 2
-                    Get-ChildItem -Path $global:common.CachePath -File -Filter "*.json" | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$threshold) } | Remove-Item -Force -ProgressAction SilentlyContinue | out-null
+                    # The mouse preference is user state, not an expiring cache entry.
+                    Get-ChildItem -Path $global:common.CachePath -File -Filter "*.json" | Where-Object { $_.Name -ne "mouse-preference.json" -and $_.LastWriteTime -lt (Get-Date).AddDays(-$threshold) } | Remove-Item -Force | out-null
                 }
             }
             catch {}
 
+            if (-not $effectiveSkipHostPreparation) {
             try {
                 Get-ChildItem -Force 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles' -Recurse | ForEach-Object { $_.PSChildName } | ForEach-Object { Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles\$($_)" -Name "Category" -Value 1 }
             }
             catch {}
+            }
 
             # Retrieve VM List, and cache results
             Set-BackgroundImage $image "right" (50 - $i) "uniform" -InJob:$InJob
@@ -14799,10 +14870,12 @@ if (-not $Common.Initialized -or $initUpgradeReason) {
                 # Start a background ThreadJob to refresh LastKnownIP for running
                 # VMs. This runs after init so it doesn't contend with the
                 # foreground's first Get-List call.
-                Start-VMIPRefreshJob
+                if (-not $SkipVmCacheRefresh) { Start-VMIPRefreshJob }
 
                 # Add HGS Registry key to allow local CA Cert
-                New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\HgsClient" -Name "LocalCACertSupported" -Value 1 -PropertyType DWORD -Force -ErrorAction SilentlyContinue | Out-Null
+                if (-not $effectiveSkipHostPreparation) {
+                    New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\HgsClient" -Name "LocalCACertSupported" -Value 1 -PropertyType DWORD -Force -ErrorAction SilentlyContinue | Out-Null
+                }
             }
 
 

@@ -35,12 +35,13 @@ function Invoke-MemLabsMonitorSequenceFixture {
         [Parameter(Mandatory)][string] $FixtureRoot,
         [switch] $NoSnapshot,
         [switch] $Restore,
+        [switch] $Automation,
         [ValidateSet('Fresh', 'StartPhase', 'Phase', 'Restore')]
         [string] $InvocationMode = 'StartPhase',
         [switch] $PolicyOnly
     )
 
-    $caseName = ($Sequence -replace '[,:]', '-') + "-$($InvocationMode.ToLowerInvariant())" + $(if ($NoSnapshot) { '-nosnapshot' } else { '-snapshot' }) + $(if ($Restore) { '-restore' } else { '' }) + $(if ($PolicyOnly) { '-policy' } else { '' })
+    $caseName = ($Sequence -replace '[,:]', '-') + "-$($InvocationMode.ToLowerInvariant())" + $(if ($NoSnapshot) { '-nosnapshot' } else { '-snapshot' }) + $(if ($Restore) { '-restore' } else { '' }) + $(if ($Automation) { '-automation' } else { '' }) + $(if ($PolicyOnly) { '-policy' } else { '' })
     $caseRoot = Join-Path $FixtureRoot $caseName
     $toolsRoot = Join-Path $caseRoot 'tools'
     $logsRoot = Join-Path $caseRoot 'logs'
@@ -119,7 +120,8 @@ param(
     [int] $StartPhase,
     [int[]] $Phase,
     [int] $StopPhase,
-    [switch] $KeepFailedVMs
+    [switch] $KeepFailedVMs,
+    [switch] $Automation
 )
 $attempt = if (Test-Path -LiteralPath $env:MEMLABS_TEST_COUNTER_PATH) {
     [int](Get-Content -LiteralPath $env:MEMLABS_TEST_COUNTER_PATH -Raw) + 1
@@ -129,6 +131,7 @@ Set-Content -LiteralPath $env:MEMLABS_TEST_COUNTER_PATH -Value $attempt
 Write-Output "attempt=$attempt pid=$PID operation=$env:MEMLABS_LIVEOPS_OPERATION_ID"
 Write-Output "nosnapshot=$($NoSnapshot.IsPresent)"
 Write-Output "restore=$($Restore.IsPresent)"
+Write-Output "automation=$($Automation.IsPresent)"
 $actions = @($env:MEMLABS_TEST_EXIT_SEQUENCE -split ',')
 $action = $actions[$attempt - 1]
 if ($action -eq 'normal55') {
@@ -175,6 +178,7 @@ exit $exitCode
     }
     if ($NoSnapshot) { $processInfo.ArgumentList.Add('-NoSnapshot') }
     if ($Restore) { $processInfo.ArgumentList.Add('-Restore') }
+    if ($Automation) { $processInfo.ArgumentList.Add('-Automation') }
     $allowMissingCapturePath = Join-Path $caseRoot 'allow-missing.json'
     if ($PolicyOnly) { $processInfo.Environment['MEMLABS_TEST_ALLOW_MISSING_CAPTURE'] = $allowMissingCapturePath }
     $processInfo.Environment['MEMLABS_TEST_EXIT_SEQUENCE'] = $Sequence
@@ -242,6 +246,121 @@ try {
 }
 finally {
     Remove-Item -LiteralPath $pathFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+& {
+    $guardRoot = Join-Path ([IO.Path]::GetTempPath()) ('memlabs-new-target-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $guardRoot 'fixture.test\FIX-VM1'))
+    $existingNames = @()
+    function Get-VM { [CmdletBinding()]param() foreach ($name in $existingNames) { [pscustomobject]@{ Name = $name } } }
+    try {
+        $collision = $null
+        try { Assert-MemLabsNewDeploymentTargets -Names 'FIX-VM1' -BasePath $guardRoot -DomainName 'fixture.test' }
+        catch { $collision = $_ }
+        Assert-Equal $true ($collision.Exception.Message -like '*existing target storage*') 'lease-held new-only guard rejects a target-directory collision even before a VM registration exists'
+        $existingNames = @('FIX-VM2')
+        $collision = $null
+        try { Assert-MemLabsNewDeploymentTargets -Names 'FIX-VM2' -BasePath $guardRoot -DomainName 'fixture.test' }
+        catch { $collision = $_ }
+        Assert-Equal $true ($collision.Exception.Message -like '*refuses to rebuild existing VM*') 'lease-held new-only guard rejects a VM registered after deployment was planned'
+        $existingNames = @()
+        $guardOutput = @(Assert-MemLabsNewDeploymentTargets -Names 'FIX-VM3' -BasePath $guardRoot -DomainName 'fixture.test')
+        Assert-Equal 0 $guardOutput.Count 'a genuinely absent VM and target directory pass the new-only guard without emitting success-shaped output'
+    }
+    finally { Remove-Item -LiteralPath $guardRoot -Recurse -Force -ErrorAction Stop }
+}
+& {
+    $retainedId = [guid]::NewGuid()
+    $retained = [pscustomobject]@{
+        Name = 'FIX-MCPTEST1'; Id = $retainedId
+        Notes = '{"domain":"fixture.test","role":"DomainMember","operatingSystem":"Server 2025","inProgress":false,"lastPhaseComplete":2}'
+    }
+    $targets = @($retained)
+    function Get-VM { [CmdletBinding()]param([string]$Name) $targets }
+    $accepted = @(Assert-MemLabsResumedDeploymentTarget -Name 'FIX-MCPTEST1' -Id $retainedId -DomainName 'fixture.test')
+    Assert-Equal 0 $accepted.Count 'the exact retained domain-member identity passes its lease-held recheck without output pollution'
+    foreach ($case in @('replacement', 'duplicate-name', 'wrong-domain', 'wrong-role', 'active', 'incomplete-phase1')) {
+        $retained.Id = $retainedId
+        $note = @{ domain = 'fixture.test'; role = 'DomainMember'; operatingSystem = 'Server 2025'; inProgress = $false; lastPhaseComplete = 2 }
+        $targets = @($retained)
+        switch ($case) {
+            'replacement' { $retained.Id = [guid]::NewGuid() }
+            'duplicate-name' { $targets = @($retained, $retained) }
+            'wrong-domain' { $note.domain = 'other.test' }
+            'wrong-role' { $note.role = 'DC' }
+            'active' { $note.inProgress = $true }
+            'incomplete-phase1' { $note.lastPhaseComplete = 0 }
+        }
+        $retained.Notes = $note | ConvertTo-Json -Compress
+        $failure = $null
+        try { Assert-MemLabsResumedDeploymentTarget -Name 'FIX-MCPTEST1' -Id $retainedId -DomainName 'fixture.test' }
+        catch { $failure = $_ }
+        Assert-Equal $true ($null -ne $failure) "lease-held retained-target verification rejects $case before child launch"
+    }
+    $monitorAst = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $RootPath 'tools\Invoke-MemLabsMonitoredDeployment.ps1'), [ref]$null, [ref]$null)
+    $operationAssignment = $monitorAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$operation'
+        }, $true)
+    . ([scriptblock]::Create($operationAssignment.Extent.Text))
+    $MaxHours = 1; $configurationPath = 'C:\fixture\retained.json'; $outputPath = 'C:\fixture\output.txt'; $childCrashPath = 'C:\fixture\crash.txt'
+    $RequireNewVMs = $false; $ExpectedVmId = $retainedId; $vmNames = @('FIX-MCPTEST1'); $domainName = 'fixture.test'
+    $targets = @([pscustomobject]@{ Name = 'FIX-MCPTEST1'; Id = [guid]::NewGuid(); Notes = $retained.Notes })
+    $dispatch = [pscustomobject]@{ Calls = 0 }
+    function New-MemLabsDeploymentProcess { $dispatch.Calls++; throw 'Unexpected child launch.' }
+    $failure = $null
+    try { & $operation }
+    catch { $failure = $_ }
+    Assert-Equal $true ($failure.Exception.Message -like '*identity changed before lease-held resumption*' -and $dispatch.Calls -eq 0) `
+        'a GUID swap after planning is rejected by the shipped operation callback before any child dispatch'
+}
+& {
+    $monitorAst = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $RootPath 'tools\Invoke-MemLabsMonitoredDeployment.ps1'), [ref]$null, [ref]$null)
+    $assignment = $monitorAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+            $node.Left.VariablePath.UserPath -eq 'postcondition'
+        }, $true)
+    . ([scriptblock]::Create($assignment.Extent.Text))
+    $vmNames = @('FIX-VM1'); $domainName = 'fixture.test'; $ExpectedCompletedPhase = 11
+    $Automation = $true; $RequireNewVMs = $true
+    $postconditionId = [guid]::NewGuid(); $actualId = $postconditionId
+    $guest = [pscustomobject]@{ Name = 'FIX-VM1'; Domain = 'fixture.test'; PartOfDomain = $true }
+    $envelope = [pscustomobject]@{ CommandResult = $true; ScriptBlockFailed = $false; ScriptBlockOutput = $guest }
+    function Get-VM {
+        [CmdletBinding()]param([string]$Name)
+        [pscustomobject]@{ Name = $Name; Id = $actualId; State = 'Running'; Notes = '{"inProgress":false,"lastPhaseComplete":11}' }
+    }
+    function Invoke-VmCommand {
+        param($VmName, $VmDomainName, [switch]$SuppressLog, [switch]$AsJob, [switch]$FailOnRemoteError, $TimeoutSeconds, $SessionMaxRetries, $DisplayName, $ScriptBlock)
+        if (-not $AsJob -or -not $FailOnRemoteError -or $TimeoutSeconds -ne 60 -or $SessionMaxRetries -ne 1) { throw 'Guest verification must be bounded and report remote errors.' }
+        return $envelope
+    }
+    Assert-Equal $true (& $postcondition) 'new automated deployment accepts the real Invoke-VmCommand success envelope and independently observed guest domain membership'
+    foreach ($case in @('failed-envelope', 'not-domain-joined', 'wrong-domain', 'wrong-computer', 'ambiguous-output')) {
+        $guest.Name = 'FIX-VM1'; $guest.Domain = 'fixture.test'; $guest.PartOfDomain = $true
+        $envelope.CommandResult = $true; $envelope.ScriptBlockFailed = $false; $envelope.ScriptBlockOutput = $guest
+        switch ($case) {
+            'failed-envelope' { $envelope.CommandResult = $false; $envelope.ScriptBlockFailed = $true }
+            'not-domain-joined' { $guest.PartOfDomain = $false }
+            'wrong-domain' { $guest.Domain = 'other.test' }
+            'wrong-computer' { $guest.Name = 'FIX-OTHER' }
+            'ambiguous-output' { $envelope.ScriptBlockOutput = @($guest, $guest) }
+        }
+        Assert-Equal $false (& $postcondition) "Phase 11 notes and Running are insufficient when guest verification reports $case"
+    }
+    $ExpectedVmId = $postconditionId; $RequireNewVMs = $false
+    $guest.Name = 'FIX-VM1'; $guest.Domain = 'fixture.test'; $guest.PartOfDomain = $true
+    $envelope.CommandResult = $true; $envelope.ScriptBlockFailed = $false; $envelope.ScriptBlockOutput = $guest
+    Assert-Equal $true (& $postcondition) 'retained-VM completion verifies its unchanged ID plus actual guest membership'
+    $actualId = [guid]::NewGuid()
+    Assert-Equal $false (& $postcondition) 'a replacement VM cannot satisfy the resumed operation completion condition'
+    $actualId = $postconditionId; $guest.PartOfDomain = $false
+    Assert-Equal $false (& $postcondition) 'retained-VM Phase 11 metadata cannot substitute for real guest domain membership'
+    $guest.PartOfDomain = $true
+    Assert-Equal $true (& $postcondition) 'retained-VM completion recovers only after the actual domain membership observation succeeds'
 }
 $timeoutBlockStart = $monitorSource.IndexOf('if ($reason) {')
 $timeoutBlockEnd = $monitorSource.IndexOf('throw "Monitored deployment stopped:', $timeoutBlockStart)
@@ -618,8 +737,9 @@ try {
     Assert-Equal '0,0,0,0' (@($freshPolicy, $startPhasePolicy, $phasePolicy, $restorePolicy).ExitCode -join ',') 'fresh-target policy binding fixtures all complete successfully'
     Assert-Equal 0 @($freshPolicy, $startPhasePolicy, $phasePolicy, $restorePolicy | ForEach-Object TemporaryFiles).Count 'fresh-target policy binding fixtures leave no temporary files'
 
-    $normalSuccess = Invoke-MemLabsMonitorSequenceFixture -SourceRoot $RootPath -Sequence 'normal55' -FixtureRoot $sequenceFixtureRoot
+    $normalSuccess = Invoke-MemLabsMonitorSequenceFixture -SourceRoot $RootPath -Sequence 'normal55' -FixtureRoot $sequenceFixtureRoot -Automation
     Assert-Equal 0 $normalSuccess.ExitCode 'normal New-Lab return ignores a stale native exit code 55'
+    Assert-Equal $true ($normalSuccess.Output -match 'automation=True\b') 'Automation reaches the actual New-Lab child through both process boundaries'
     Assert-Equal 1 $normalSuccess.Attempts 'normal return after native exit 55 does not relaunch the child'
     Assert-Equal 0 @($normalSuccess.Monitor | Where-Object Event -eq 'ChildRestartRequested').Count 'stale native exit 55 records no restart event'
     Assert-Equal 1 $normalSuccess.ChildPids.Count 'normal return output identifies its child process'

@@ -20,6 +20,8 @@ try {
 }
 finally { $identity.Dispose() }
 Assert-MemLabsControlPackage -Path $PSScriptRoot -Hash $PackageHash
+. (Join-Path $PSScriptRoot 'Common.ControlDeployment.ps1')
+. (Join-Path $PSScriptRoot 'Common.ControlDpExperiment.ps1')
 $paths = Get-MemLabsControlPaths -ClientSid $ClientSid
 Assert-MemLabsControlProtectedPath -Path $paths.RuntimeRoot -Boundary $paths.DataRoot
 Set-Location -LiteralPath $PSScriptRoot
@@ -29,6 +31,7 @@ Initialize-MemLabsControlTransport
 $process = Get-Process -Id $PID -ErrorAction Stop
 $runtime = [ordered]@{
     version = 1
+    protocolFeatures = @('clientType')
     ownerSid = $ClientSid
     pid = $PID
     startFileTime = $process.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()
@@ -37,6 +40,12 @@ $runtime = [ordered]@{
     packageHash = $PackageHash
     state = 'Starting'
     activeOperation = $null
+    requestCount = 0L
+    lastMcpActivity = $null
+    deploymentSupported = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'deployment\source-manifest.json')
+    dpExperimentSupported = $true
+    guestCommandsSupported = $true
+    checkpointSetsSupported = $true
 }
 $listener = $null
 $serverLock = $null
@@ -76,7 +85,7 @@ try {
         try {
             $request = $listener.ReadRequest() | ConvertFrom-Json -AsHashtable -Depth 12 -ErrorAction Stop
             if ($request -isnot [Collections.IDictionary]) { throw 'Control request must be an object.' }
-            Assert-MemLabsControlKeys -Object $request -Allowed @('version', 'id', 'method', 'arguments') -Required @('version', 'id', 'method', 'arguments')
+            Assert-MemLabsControlKeys -Object $request -Allowed @('version', 'id', 'method', 'arguments', 'clientType') -Required @('version', 'id', 'method', 'arguments')
             $parsedId = [guid]::Empty
             if ($request.version -isnot [long] -or $request.version -ne 1 -or $request.id -isnot [string] -or
                 -not [guid]::TryParseExact($request.id, 'D', [ref]$parsedId) -or $parsedId -eq [guid]::Empty -or
@@ -84,11 +93,18 @@ try {
                 throw 'Invalid control request envelope.'
             }
             $requestId = $request.id
+            if ($request.Contains('clientType') -and $request.clientType -cnotin @('Local', 'MCP')) { throw 'Invalid client telemetry classification.' }
+            $runtime.requestCount++
+            if ($request.Contains('clientType') -and $request.clientType -ceq 'MCP') {
+                $runtime.lastMcpActivity = [pscustomobject]@{
+                    timeUtc = [datetime]::UtcNow.ToString('o'); method = $request.method; processId = $listener.ClientProcessId
+                }
+            }
             Assert-MemLabsControlArguments -Method $request.method -Arguments $request.arguments
             $answer = Invoke-MemLabsControlDispatch -State $state -Method $request.method -Arguments $request.arguments
-            if ($request.method -cin @('start_vm', 'stop_vm')) {
+            if ($request.method -cin @('start_vm', 'stop_vm', 'deploy_domain_member', 'delete_vm', 'prepare_lab_replacement', 'replace_lab', 'verify_lab', 'dp_staging_experiment', 'run_vm_command', 'vm_checkpoint_set')) {
                 Save-ControlRuntime
-                Write-ControlAudit -EventName 'OperationAccepted' -Message "$($answer.operationId) $($request.method) $($request.arguments.vmId) clientPID=$($listener.ClientProcessId)"
+                Write-ControlAudit -EventName 'OperationAccepted' -Message "$($answer.operationId) $($request.method) clientPID=$($listener.ClientProcessId)"
             }
             $response = @{ version = 1; id = $requestId; ok = $true; result = $answer }
         }

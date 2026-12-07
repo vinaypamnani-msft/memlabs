@@ -12,7 +12,9 @@ param (
     [int] $StopPhase = 0,
     [switch] $KeepFailedVMs,
     [switch] $NoSnapshot,
-    [switch] $Restore
+    [switch] $Restore,
+    [switch] $Automation,
+    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')][string] $AutomationProfile = 'DomainMember'
 )
 
 function Assert-MemLabsDeploymentLease {
@@ -80,6 +82,8 @@ try {
     if ($KeepFailedVMs) { $arguments.KeepFailedVMs = $true }
     if ($NoSnapshot) { $arguments.NoSnapshot = $true }
     if ($Restore) { $arguments.Restore = $true }
+    if ($Automation) { $arguments.Automation = $true; $arguments.AutomationProfile = $AutomationProfile }
+    elseif ($AutomationProfile -ne 'DomainMember') { throw 'A standalone automation profile requires Automation.' }
 
     $global:LASTEXITCODE = 0
     & (Join-Path (Split-Path -Parent $PSScriptRoot) 'New-Lab.ps1') @arguments *>> $OutputPath

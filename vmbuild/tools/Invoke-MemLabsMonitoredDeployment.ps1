@@ -25,7 +25,14 @@ param (
     [int] $ExpectedCompletedPhase = 11,
     [switch] $KeepFailedVMs,
     [switch] $NoSnapshot,
-    [switch] $Restore
+    [switch] $Restore,
+    [switch] $Automation,
+    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')][string] $AutomationProfile = 'DomainMember',
+    [switch] $RequireNewVMs,
+    [guid] $ExpectedVmId = [guid]::Empty,
+    [string] $OwnershipReceiptPath = '',
+    [string] $OwnershipReceiptDirectory = '',
+    [guid] $McpOperationId = [guid]::Empty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -130,6 +137,67 @@ function Get-MemLabsDeploymentProgressRecords {
         $records.Add([pscustomobject]@{ TimeUtc = $time; Signature = $signature; Message = $message })
     }
     return @($records)
+}
+
+function Assert-MemLabsNewDeploymentTargets {
+    param([Parameter(Mandatory)][string[]]$Names, [Parameter(Mandatory)][string]$BasePath, [Parameter(Mandatory)][string]$DomainName)
+
+    $existing = @(Get-VM -ErrorAction Stop | Where-Object Name -in $Names)
+    if ($existing.Count -gt 0) { throw "New-VM-only deployment refuses to rebuild existing VM(s): $($existing.Name -join ', ')." }
+    foreach ($name in $Names) {
+        $path = Join-Path (Join-Path $BasePath $DomainName) $name
+        if (Test-Path -LiteralPath $path) { throw "New-VM-only deployment refuses to replace existing target storage: '$path'." }
+    }
+}
+
+function Assert-MemLabsResumedDeploymentTarget {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][guid]$Id, [Parameter(Mandatory)][string]$DomainName)
+
+    $targets = @(Get-VM -Name $Name -ErrorAction Stop)
+    if ($Id -eq [guid]::Empty -or $targets.Count -ne 1 -or $targets[0].Id -ne $Id) {
+        throw 'Retained deployment target identity changed before lease-held resumption; no VM was modified.'
+    }
+    $note = $targets[0].Notes | ConvertFrom-Json -ErrorAction Stop
+    if ($note.domain -ine $DomainName -or $note.role -ne 'DomainMember' -or $note.operatingSystem -ne 'Server 2025' -or
+        $note.inProgress -eq $true -or [int]$note.lastPhaseComplete -lt 1) {
+        throw 'Retained deployment target no longer matches the authorized domain-member profile.'
+    }
+}
+
+function Write-MemLabsCreatedDeploymentReceipt {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ConfigurationPath,
+        [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$DomainName,
+        [Parameter(Mandatory)][guid]$OperationId, [Parameter(Mandatory)][datetime]$StartedUtc)
+
+    $targets = @(Get-VM -ErrorAction Stop | Where-Object Name -ieq $Name)
+    if ($targets.Count -eq 0) { Write-Log "No created VM ownership receipt was written for absent target '$Name'." -LogOnly; return }
+    if ($targets.Count -ne 1 -or $OperationId -eq [guid]::Empty -or $targets[0].CreationTime.ToUniversalTime() -lt $StartedUtc.ToUniversalTime().AddSeconds(-5)) {
+        throw 'A created VM ownership receipt requires one new VM from this lease-held operation.'
+    }
+    $note = $targets[0].Notes | ConvertFrom-Json -ErrorAction Stop
+    if ($note.domain -ine $DomainName -or $note.role -ne 'DomainMember' -or $note.operatingSystem -ne 'Server 2025') {
+        throw 'The created VM does not match the fixed MCP domain-member profile; no ownership was certified.'
+    }
+    $record = @{
+        SchemaVersion = 1; OperationId = $OperationId.ToString('D'); Name = $Name; Domain = $DomainName
+        VmId = $targets[0].Id.ToString('D'); ConfigurationHash = (Get-FileHash -LiteralPath $ConfigurationPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        ApprovalMode = 'CreatedUnderLease'; InitialTargetAbsent = $true; ApprovedUtc = [datetime]::UtcNow.ToString('o')
+    }
+    if (Test-Path -LiteralPath $Path) {
+        $existing = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($existing.SchemaVersion -ne 1 -or $existing.VmId -cne $record.VmId -or $existing.OperationId -cne $record.OperationId -or
+            $existing.ConfigurationHash -cne $record.ConfigurationHash -or $existing.Name -ine $Name -or $existing.Domain -ine $DomainName -or
+            $existing.ApprovalMode -cne 'CreatedUnderLease' -or $existing.InitialTargetAbsent -ne $true) {
+            throw 'An existing private ownership receipt cannot be reassigned to another VM or configuration.'
+        }
+        return
+    }
+    $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 5 -Compress), [Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($temporary, $Path)
+    }
+    finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
 }
 
 function Write-MemLabsMonitorRecord {
@@ -279,6 +347,10 @@ function Save-MemLabsDeploymentFailure {
         [Parameter(Mandatory)][string] $MonitorPath,
         [Parameter(Mandatory)][AllowEmptyString()][string] $DiagnosticsPath,
         [AllowEmptyString()][string] $DiagnosticsCaptureError = '',
+        [AllowEmptyString()][string] $FailureReason = '',
+        [AllowEmptyString()][string] $SafeMessage = '',
+        [AllowEmptyString()][string] $Remediation = '',
+        [int[]] $ConflictingProcessIds = @(),
         [AllowEmptyString()][string] $CrashSourcePath = '',
         [AllowEmptyString()][string] $CrashExportPath = ''
     )
@@ -322,6 +394,10 @@ function Save-MemLabsDeploymentFailure {
         CapturedUtc = [datetime]::UtcNow.ToString('o')
         Stage       = $Stage
         Error       = $ErrorMessage
+        FailureReason = $FailureReason
+        SafeMessage = $SafeMessage
+        Remediation = $Remediation
+        ConflictingProcessIds = @($ConflictingProcessIds)
         OperationId = $OperationId
         Journal     = $JournalPath
         ActiveOwner = $ActiveOwnerMetadata
@@ -482,6 +558,18 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 if ([string]::IsNullOrWhiteSpace($Configuration)) { throw '-Configuration is required.' }
 if ($StartPhase -and $Phase) { throw 'Specify either -StartPhase or -Phase, not both.' }
 if ($StopPhase -and ($StartPhase -or $Phase)) { throw 'Specify -StopPhase only for a fresh sequential deployment.' }
+if ($ExpectedVmId -ne [guid]::Empty -and (-not $Automation -or $RequireNewVMs -or $StartPhase -ne 2 -or $Phase -or $Restore -or $StopPhase)) {
+    throw 'An exact retained VM identity requires non-rebuild automation resumption from Phase 2.'
+}
+if ($OwnershipReceiptPath -and $OwnershipReceiptDirectory) { throw 'Specify a single-member receipt or fixture receipt directory, not both.' }
+if (($OwnershipReceiptPath -or $OwnershipReceiptDirectory -or $McpOperationId -ne [guid]::Empty) -and
+    ((-not $OwnershipReceiptPath -and -not $OwnershipReceiptDirectory) -or $McpOperationId -eq [guid]::Empty -or -not $Automation -or -not $RequireNewVMs -or $ExpectedVmId -ne [guid]::Empty)) {
+    throw 'Private creation receipts require a fresh, new-only automated MCP operation.'
+}
+if ($OwnershipReceiptDirectory -and $AutomationProfile -cne 'DpStaging2509Http') { throw 'Fixture receipt directories require the fixed DP staging profile.' }
+if ($AutomationProfile -cne 'DomainMember' -and (-not $Automation -or -not $RequireNewVMs -or $StartPhase -or $Phase -or $Restore -or $StopPhase -or $OwnershipReceiptPath)) {
+    throw 'Standalone PKI automation requires a fresh, complete new-only deployment without single-member receipts or restore.'
+}
 $ExpectedCompletedPhase = Resolve-MemLabsExpectedCompletedPhase -Phase $Phase -StopPhase $StopPhase `
     -ExpectedCompletedPhase $ExpectedCompletedPhase -ExpectedPhaseWasBound $PSBoundParameters.ContainsKey('ExpectedCompletedPhase')
 
@@ -494,6 +582,8 @@ $prefix = [string]$config.vmOptions.prefix
 $vmNames = @($config.virtualMachines | Where-Object { -not $_.hidden } | ForEach-Object { "$prefix$($_.vmName)" })
 $diagnosticVmNames = @($config.virtualMachines | ForEach-Object { "$prefix$($_.vmName)" } | Sort-Object -Unique)
 if (-not $domainName -or $vmNames.Count -eq 0) { throw 'Configuration must define a domain and at least one visible VM.' }
+if ($ExpectedVmId -ne [guid]::Empty -and $vmNames.Count -ne 1) { throw 'Retained deployment resumption must target exactly one VM.' }
+if ($OwnershipReceiptPath -and $vmNames.Count -ne 1) { throw 'Private creation receipts require exactly one new target.' }
 
 $stamp = New-MemLabsDeploymentStamp
 $domainLogPath = Join-Path $vmbuildRoot "logs\VMBuild.$domainName.jsonl"
@@ -507,7 +597,8 @@ $launcherPath = Join-Path $PSScriptRoot 'Invoke-MemLabsDeploymentChild.ps1'
 $liveOpsPath = Join-Path $PSScriptRoot 'Invoke-MemLabsLiveOperation.ps1'
 
 Set-Location $vmbuildRoot
-. (Join-Path $vmbuildRoot 'Common.ps1') -SkipMaintenanceRefresh -SkipVmCacheRefresh -SkipEnvironmentDetection -SkipHostPreparation
+. (Join-Path $vmbuildRoot 'Common.ps1') -SkipMaintenanceRefresh -SkipVmCacheRefresh -SkipEnvironmentDetection -SkipHostPreparation `
+    -DevBranch:($AutomationProfile -cne 'DomainMember')
 if (-not (Get-LocalAdminCredential)) { throw 'Local administrator credential initialization failed.' }
 
 $operation = {
@@ -517,12 +608,15 @@ $operation = {
     $lastSignature = ''
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $arguments = @{ Configuration = $configurationPath; OutputPath = $outputPath; CrashPath = $childCrashPath }
+    if ($RequireNewVMs) { Assert-MemLabsNewDeploymentTargets -Names $vmNames -BasePath $config.vmOptions.basePath -DomainName $domainName }
+    if ($ExpectedVmId -ne [guid]::Empty) { Assert-MemLabsResumedDeploymentTarget -Name $vmNames[0] -Id $ExpectedVmId -DomainName $domainName }
     if ($StartPhase) { $arguments.StartPhase = $StartPhase }
     if ($Phase) { $arguments.Phase = $Phase }
     if ($StopPhase) { $arguments.StopPhase = $StopPhase }
     if ($KeepFailedVMs) { $arguments.KeepFailedVMs = $true }
     if ($NoSnapshot) { $arguments.NoSnapshot = $true }
     if ($Restore) { $arguments.Restore = $true }
+    if ($Automation) { $arguments.Automation = $true; $arguments.AutomationProfile = $AutomationProfile }
     $jobHandle = [MemLabsNativeJob]::CreateKillOnClose()
     $process = $null
     $acceptedRestartIdentities = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -633,6 +727,17 @@ $operation = {
             }
             $process.Dispose()
         }
+        if ($OwnershipReceiptPath) {
+            Write-MemLabsCreatedDeploymentReceipt -Path $OwnershipReceiptPath -ConfigurationPath $configurationPath `
+                -Name $vmNames[0] -DomainName $domainName -OperationId $McpOperationId -StartedUtc $startedUtc
+        }
+        if ($OwnershipReceiptDirectory) {
+            foreach ($fixture in @($config.virtualMachines | Where-Object { -not $_.hidden -and $_.role -ceq 'DomainMember' -and $_.operatingSystem -ceq 'Server 2025' })) {
+                $fixtureName=$prefix+$fixture.vmName
+                Write-MemLabsCreatedDeploymentReceipt -Path (Join-Path $OwnershipReceiptDirectory ($fixtureName+'.json')) `
+                    -ConfigurationPath $configurationPath -Name $fixtureName -DomainName $domainName -OperationId $McpOperationId -StartedUtc $startedUtc
+            }
+        }
     }
 
     [pscustomobject]@{ MonitorLog = $monitorLogPath; Output = $outputPath; Diagnostics = $diagnosticsPath }
@@ -643,9 +748,23 @@ $postcondition = {
     foreach ($name in $vmNames) {
         $vm = Get-VM -Name $name -ErrorAction SilentlyContinue
         if (-not $vm -or $vm.State -ne 'Running') { return $false }
+        if ($ExpectedVmId -ne [guid]::Empty -and $vm.Id -ne $ExpectedVmId) { return $false }
         try { $note = $vm.Notes | ConvertFrom-Json -ErrorAction Stop }
         catch { return $false }
         if ([bool]$note.inProgress -or [int]$note.lastPhaseComplete -lt $ExpectedCompletedPhase) { return $false }
+        if ($Automation -and ($RequireNewVMs -or $ExpectedVmId -ne [guid]::Empty)) {
+            $membershipResult = Invoke-VmCommand -VmName $name -VmDomainName $domainName -SuppressLog -AsJob -FailOnRemoteError `
+                -TimeoutSeconds 60 -SessionMaxRetries 1 -DisplayName 'Verify new domain membership' -ScriptBlock {
+                    $system = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+                    [pscustomobject]@{ Name = $system.Name; Domain = $system.Domain; PartOfDomain = $system.PartOfDomain }
+                }
+            $membership = @($membershipResult.ScriptBlockOutput)
+            if ($membershipResult.CommandResult -ne $true -or $membershipResult.ScriptBlockFailed -ne $false -or
+                $membership.Count -ne 1 -or $membership[0].PartOfDomain -ne $true -or
+                $membership[0].Domain -ine $domainName -or $membership[0].Name -ine $name) {
+                return $false
+            }
+        }
     }
     return $true
 }
@@ -680,7 +799,9 @@ catch {
             -JournalPath ([string]$liveFailure.Exception.Data['JournalPath']) -ActiveOwnerMetadata $liveFailure.Exception.Data['ActiveOwnerMetadata'] `
             -FailureDiagnostics @($liveFailure.Exception.Data['FailureDiagnostics']) -ExistingRecord $existingFailure `
             -OutputPath $outputPath -MonitorPath $monitorLogPath -DiagnosticsPath $diagnosticResult.Path `
-            -DiagnosticsCaptureError $diagnosticResult.Error -CrashExportPath $crashExportPath
+            -DiagnosticsCaptureError $diagnosticResult.Error -CrashExportPath $crashExportPath `
+            -FailureReason ([string]$liveFailure.Exception.Data['FailureReason']) -SafeMessage ([string]$liveFailure.Exception.Data['SafeMessage']) `
+            -Remediation ([string]$liveFailure.Exception.Data['Remediation']) -ConflictingProcessIds @($liveFailure.Exception.Data['ConflictingProcessIds'] | Where-Object { $null -ne $_ })
     }
     catch { $failureArtifactWriteError = $_.Exception.Message }
     $crashEvidence = if (Test-Path -LiteralPath $crashExportPath -PathType Leaf) { $crashExportPath } elseif (Test-Path -LiteralPath $childCrashPath -PathType Leaf) { $childCrashPath } else { '<none>' }

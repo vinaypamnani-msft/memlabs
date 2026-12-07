@@ -107,12 +107,16 @@ the user before exceeding two Test calls, two Review calls, or one full matrix.
   resource pressure, critical paths, and performance-regression analysis to
   **MemLabs Performance**. Give it raw artifact paths and provenance rather than
   relying on pasted excerpts when those artifacts are available.
-- Use the manually selected **MemLabs Live Ops** agent for live Hyper-V, VM,
-  PowerShell Direct, deployment, DSC, ConfigMgr, SQL, network, checkpoint, VHD,
-  or other lab-state operations. Other agents may perform read-only host and VM
-  inspection under the standing authorization, but every state change must run
-  synchronously through `vmbuild/tools/Invoke-MemLabsLiveOperation.ps1` and own
-  its host-wide mutation lease for the full operation and postcondition check.
+- Any agent may perform authorized lab work on this dedicated Hyper-V host;
+  switching to **MemLabs Live Ops** is optional, not a prerequisite.
+  Keep VS Code and agent shells unelevated. Use the existing MemLabs MCP worker
+  for privileged operations, including `memlabs_run_vm_command` for general
+  PowerShell/SQL/file/service/DSC work inside an exact running VM.
+  The worker must hold `vmbuild/tools/Invoke-MemLabsLiveOperation.ps1`'s host-wide
+  mutation lease through execution, independent postconditions and cleanup.
+  Do not fall back to `RunAs`, weaken filesystem ACLs or run submitted guest code
+  on the host. A missing capability requires an explicit worker upgrade, not
+  a special agent switch or an automatic UAC prompt.
   Never break another session's lease or kill its owner to proceed.
 
 ## Evidence And Safety
@@ -124,6 +128,6 @@ the user before exceeding two Test calls, two Review calls, or one full matrix.
 - The user has granted standing authorization for live operations against all
   Hyper-V VMs on this host. Always name the target and classify the operation as
   Observe, Mutate, or Destructive. Observation may run concurrently. Mutation
-  and destructive work must follow the **MemLabs Live Ops** lease protocol;
+  and destructive work must follow the shared host-wide lease protocol;
   destructive work must record the exact action, expected loss, and recovery
   path before execution.

@@ -2,13 +2,6 @@
 
 ARM Template and DSC configurations for deploying an Azure VM with Hyper-V, and for deploying ConfigMgr lab virtual machines on this Hyper-V host.
 
-## Develop release notes
-
-See the [consolidated develop release notes and email draft](docs/MemLabs-Develop-Release-Notes.md)
-for new features, usage guidance, performance changes, security/maintenance
-behavior, and the remaining release checks. The announcement is a working draft,
-not confirmation that develop has been released to main.
-
 ## Diagnostic configuration exports
 
 [`New-Lab.ps1`](vmbuild/New-Lab.ps1) writes a redacted
@@ -399,6 +392,10 @@ which observes the current Windows session and mocks all group changes.
 In GenConfig's **Tools** menu, select **[M] Start Copilot / MCP Control**.
 Approve the UAC prompt once; keep VS Code and Copilot unelevated.
 **[S]** reports Ready/Busy/Stopped and **[X]** stops an idle worker.
+The control page shows host, worker PID/version, uptime, request count, last
+observed MCP tool activity, current target/phase, and the last operation/error.
+Press **[S]** to refresh; this is not an automatic refresh timer. Ready describes
+the worker, not proof that Copilot is connected.
 Starting from the UI enters a status/stop-only control page until the worker is
 stopped, so that same launcher cannot start an uncoordinated deployment.
 This interlock remains active if registration or control-page rendering fails:
@@ -427,13 +424,126 @@ VS Code may still require its normal trust prompt or **MCP: List Servers**
 to start/restart the adapter. Moving the checkout requires explicitly updating
 its existing adapter path; Start will not silently replace a different entry.
 
-The adapter exposes status, paged VM inventory, start, graceful stop, and
-operation-result tools. Mutations address one exact VM GUID; stop requires
+See the [Copilot / MCP operator guide](docs/Copilot-MCP.md) for privileges,
+tool arguments, deployment/deletion examples, diagnostics and upgrade recovery.
+
+The adapter exposes status, paged VM inventory, start, graceful stop,
+new-domain-member deployment, guarded deletion, read-only redacted diagnostics,
+prepared whole-lab replacement, and operation-result tools. Power changes address
+one exact VM GUID; stop requires
 `confirm: true` and never force-powers off. Start/stop return an operation ID:
 poll `memlabs_get_operation` for success/failure and the verified final state.
 The last 32 completed operations remain available until worker exit. Busy
 workers reject another mutation or shutdown rather than silently interrupting
-work. This is host-wide Hyper-V access, not per-domain isolation.
+work. Inventory and power controls are host-wide Hyper-V access, not per-domain
+isolation; deployment and deletion have additional ownership restrictions.
+
+`memlabs_deploy_domain_member` requires an existing DNS `domain`, a new
+unprefixed `computerName`, and `confirm: true`. Its fixed profile is a fully
+provisioned **Server 2025 DomainMember**, 4 GiB startup RAM, 2 CPUs and TPM,
+using the existing domain prefix, network and storage root. Existing VM names
+or target directories are rejected again after acquiring the host lease.
+Poll `memlabs_get_operation` for preparation/provisioning stage and phase.
+Success requires Phase 11 completion and an independent guest domain-membership
+read; merely creating or starting a VM is not success. Failed new VMs and
+protected diagnostics are retained, never silently rebuilt or deleted.
+To retry a failed MCP-created domain member, provide its original
+`resumeOperationId` with the same domain/name and explicit confirmation.
+The protected configuration and administrator-private creation receipt must
+prove that operation created the exact retained VM ID from an absent target.
+Shared host journals are diagnostic evidence, not ownership authority.
+Resume rechecks that identity
+inside the mutation lease and continues at Phase 2 without rebuilding.
+Unrelated existing VMs, replaced VM identities, and unproven operations cannot
+use this recovery path.
+Older failures without a private receipt require a separate, explicitly elevated
+administrator approval of the exact retained VM ID; MCP cannot grant that
+approval or adopt arbitrary existing VMs.
+
+`memlabs_delete_vm` requires an **Off** domain member, its exact `vmId`,
+original `creationOperationId`, and `confirm: true` for permanent VM/private
+disk/checkpoint loss. A private receipt and original configuration must prove
+ownership; completed original deployments are eligible without broadening the
+failed-only resume path. Role, state, dedicated directory, reparse points and
+all registered VM/checkpoint VHD parent and ISO/floppy references are rechecked under the
+destructive host lease. Other VMs must retain their identities, power states
+and uptime. No force-off, process termination, DC/domain deletion, arbitrary
+paths, backup, directory-service cleanup or shared-infrastructure changes are
+performed. Partial deletion remains an explicit failure. A final-result retention
+failure also remains explicit while preserving the physical outcome and journal
+correlation; it never authorizes replay.
+
+`memlabs_get_diagnostics` reads this account's fixed operation paths without
+elevation, including retained deployment jobs and new private deletion results.
+It exposes at most 20 redacted structured warning/error records from bounded
+log tails, never arbitrary files, raw logs or credentials. Approved shared
+redactors and usable historical guest/storage secret material are required;
+the sealed per-job input inventory must prove every original file is unchanged.
+Missing or empty material, including any one of multiple original storage
+configurations, withholds private summaries, notices and log messages
+explicitly instead of falling back to rotated credentials. Retained historical diagnostics do
+not invent a verified operation result after worker memory has been lost.
+Older jobs without that inventory expose safe metadata only.
+
+For a complete replacement, `memlabs_prepare_lab_replacement` first validates
+the exact retirement GUIDs and a fixed three-VM **ConfigMgr 2609 + PKI**
+configuration without stopping/deleting VMs. It requires the complete old domain
+and all other non-DHCP VMs to be explicitly selected; the single Running DHCP
+appliance is preserved. The new profile is Server 2025 DC/enterprise CA,
+Server 2025 Primary with local SQL 2022/HTTPS MP/DP, and Windows 11 25H2 client.
+Approved private media/source hashes, complete configuration validation, signed
+setup build and storage dependencies are checked before returning an expiring,
+single-use plan. `memlabs_replace_lab` requires that plan and `confirm: true`
+for permanent VM/disk/checkpoint loss. It gracefully shuts down all targets,
+retires the whole old domain under the destructive lease, then provisions the
+new domain under the monitored deployment lease. The existing domain network is
+reused without rebuilding/restarting shared DHCP. Partial failures retain
+evidence; they never roll back old guest contents or replay a consumed plan.
+Actual site build, HTTPS bindings/certificates, CA and client PKI registration
+are independently checked; Running alone is not success. See the operator guide
+for exact limitations and confirmation/recovery steps.
+
+The optional `DpStaging2509Http` preparation profile instead creates a
+customer-aligned 9141-family HTTP primary/SQL 2022 with its normal local DP,
+DC, and three **clean remote-DP fixtures** with dedicated 2-GiB F: / 8-GiB G:
+data disks. Their creation
+receipts are written under the deployment lease and their exact non-OS disk
+identities are read back before any experiment. Remote DP roles and disk pressure are
+not applied by domain provisioning, and provisioning success never claims the
+staging issue was reproduced. This isolates initial drive placement from
+runtime behavior without touching customer systems or filling a host/SQL/OS
+volume. See the [operator guide](docs/Copilot-MCP.md) for profile boundaries,
+baseline-version caveats and evidence requirements.
+
+If native DP fixture provisioning completed but its final observation failed,
+`memlabs_verify_lab` can re-verify the existing privately proven lab without
+rebuilding it. It verifies the actual domain-authenticated guest principal
+before provider access and preserves the original operation history. Empty
+provider rows or an authenticated local account are not treated as a media
+mismatch or accepted as site-health proof.
+
+Start also pins the tracked MemLabs deployment sources and SHA-256 identities
+of available cached images, tools and catalogs into a verified
+administrator/SYSTEM-only release. Media bytes are locked, copied and verified
+against that approved manifest for each private deployment job; mutable cache
+hash markers and initialization caches are never imported. A changed input
+requires explicit Stop/Start approval, and tool staging rejects catalog paths
+outside its private staging root. The guest credential is sealed separately
+at elevated Start together with private storage authentication, not placed in the source archive or read from a writable
+checkout after approval. Deployment never loads live writable scripts.
+Credentials and raw deployment logs are not returned over
+MCP. Headless execution skips unrelated host maintenance, launcher/terminal
+appearance and connection-file preparation. Routing prerequisites are checked
+read-only, without host-wide network remediation or restart prompts.
+Existing Public profiles, VMHost appearance/session settings, and shared
+Internet/Cluster/DHCP infrastructure are not reconfigured or rebuilt.
+Required domain networking and DHCP ownership/power state must already be
+prepared; guest service/domain-join behavior is verified by provisioning.
+Legacy switches with blank ownership notes are accepted only when the existing
+DC is attached to that exact switch; their metadata remains unchanged.
+Existing domain infrastructure is
+context, not a rebuild or media-cleanup target. Source changes require an
+explicit Stop/Start; restart the VS Code MCP adapter to discover new tools.
 
 Elevation uses a frozen in-memory bootstrap rather than reopening scripts from
 the checkout after the UAC prompt. Approved package bytes are verified before
@@ -467,7 +577,9 @@ pwsh -NoProfile -File .\vmbuild\control\Start-Control.ps1 -Action Diagnostics
 The unelevated adapter records bounded protocol method names and numeric request
 IDs, never request arguments, under
 `%LocalAppData%\MemLabs\CopilotControl\adapter.jsonl`. Diagnostics includes that
-location. Older-protocol fallback responds exactly once to an unsupported
+location. Concurrent adapters serialize account-scoped trace writes and retry
+brief file-sharing contention without changing mutation retry rules.
+Older-protocol fallback responds exactly once to an unsupported
 discovery request before accepting the normal MCP initialization handshake.
 
 Packages are built in protected staging and published only after verification;
@@ -477,23 +589,60 @@ under `%ProgramFiles%\MemLabs\CopilotControl\Packages`, not scripts dynamically
 loaded from the writable checkout. Each authorized account has a local named
 pipe restricted by Windows SID; remote pipe clients are rejected. The adapter
 checks the server PID, creation time, executable, and protected runtime record.
-Only fixed, schema-checked operations are accepted: no arbitrary commands,
-scripts, executable paths, credentials, deployment, deletion, or domain removal.
+Only fixed, schema-checked host operations are accepted: no arbitrary host commands,
+host scripts, executable paths, credentials, arbitrary rebuild or standalone domain
+removal. Guarded
+deletion is restricted to privately proven, quiescent domain members and their
+verified exclusive storage.
 Guest notes and passwords are not returned in inventory.
 
 Worker startup/shutdown use a dedicated `ControlLifecycle` classification:
 other PowerShell scripts or idle MemLabs windows do not block starting control.
+A configuration-free `New-Lab.ps1` menu, including another instance's persistent
+`-NoExit` launcher, is not an active-deployment signal and does not block
+lease-coordinated VM work either. Explicit legacy configuration/phase/child
+invocations and opaque encoded commands retain their conservative activity
+checks; actual mutations still acquire the same host-wide lease and verify
+their postconditions while holding it.
+Native startup and deployment additionally share an activity gate, preserving
+parallel native builds. Idle menus release it; **Deploy Now** must reacquire it
+before deployment work. MCP lab mutations hold that gate exclusively through
+their postconditions and failure diagnostics, closing the idle-menu transition
+race without blocking other menus or control startup. A pre-update launcher may
+stay open idle, but must be relaunched before deploying to load this protection.
 A duplicate worker on the same account endpoint is not started; repeated Start
 reuses the existing healthy instance. Other MCP servers are independent.
 Protected package installation still takes the existing host mutation lease.
 VM changes retain the stricter `LabState` coordination and independent
 postconditions, so this startup classification cannot be used for VM targets,
 deployments, or destructive operations.
-Journals and control state stay administrator/SYSTEM-writable;
-no filesystem ACLs are weakened to let Copilot write privileged code or logs.
+Protected code, private ownership receipts and control state stay
+administrator/SYSTEM-writable; no filesystem ACLs are weakened to let Copilot
+write privileged code or records. The shared Live Ops journal remains diagnostic
+evidence, not an ownership/authorization source.
+Any agent can use the dedicated labs from an unelevated session; the Live Ops
+agent is optional. `memlabs_run_vm_command` supports general PowerShell, SQL,
+files, services and DSC **inside an exact running VM**, through the protected
+worker and shared lease with a separately executed Boolean postcondition.
+Submitted code is never run as elevated host PowerShell. Destructive work still
+records loss/recovery, and missing worker capabilities fail without UAC fallback.
 Readiness, installation conflicts, UAC cancellation, and request failures are
 explicit errors. Updated worker bytes require Stop followed by Start; in-flight
 operations are never swapped to a newer checkout.
+Deployment failures retain safe coordination reasons, blocking PIDs and concrete
+remediation through the monitor/MCP boundary; private exceptions and raw logs
+remain in the protected job directory.
+Updated clients retain the legacy request envelope when an older protected
+worker has not advertised telemetry support, so Status and Stop remain usable
+during upgrades without replaying a mutation.
+
+Tool bundle staging overlays directory contents at their declared destination,
+including when another tool already created that directory. Both bundle builders
+share this layout, and changed layout fingerprints invalidate older nested
+bundles rather than bypassing per-file integrity verification.
+Host-staged Edge downloads use short unique temporary MSI names so native
+Windows signature verification stays within its path limit in protected
+workspaces; official size/SHA-256 and Microsoft-signature checks remain required.
 
 Validate without changing VMs using
 [`Test-CopilotControl.ps1`](vmbuild/tools/Test-CopilotControl.ps1).

@@ -63,7 +63,11 @@ param (
     [Parameter(Mandatory = $false, HelpMessage = "Disable mouse support in menus.")]
     [switch]$DisableMouse,
     [Parameter(Mandatory = $false, HelpMessage = "Open a secondary window showing verbose log output in real time.")]
-    [switch]$VerboseWindow
+    [switch]$VerboseWindow,
+    [Parameter(Mandatory = $false, HelpMessage = "Noninteractive deployment under a verified Live Ops handoff; skip launcher appearance and host preparation.")]
+    [switch]$Automation,
+    [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')]
+    [string]$AutomationProfile = 'DomainMember'
 
 )
 
@@ -75,6 +79,15 @@ if ($PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion -lt [vers
 if ($NoSnapshot.IsPresent -and $AutoSnapshot.IsPresent) {
     throw '-NoSnapshot and -AutoSnapshot cannot be used together.'
 }
+if ($Automation) {
+    if (-not $Configuration -or -not $env:MEMLABS_LIVEOPS_OPERATION_ID -or -not $env:MEMLABS_LIVEOPS_LEASE_PATH) {
+        throw 'Automation requires an explicit configuration and an active Live Ops deployment handoff.'
+    }
+    $env:MEMLABS_AUTOMATION = '1'
+    $NoWindowResize = $true
+    $DisableMouse = $true
+}
+elseif ($AutomationProfile -ne 'DomainMember') { throw 'A standalone automation profile requires the verified Live Ops automation handoff.' }
 
 $global:MemLabsNoSnapshot = [bool]$NoSnapshot.IsPresent
 $global:MemLabsAutoSnapshot = [bool]$AutoSnapshot.IsPresent
@@ -204,11 +217,12 @@ function Initialize-NewLabHyperVAccess {
 
 function Initialize-NewLabHyperVPrerequisite {
     [CmdletBinding()]
-    param ([switch]$WhatIf)
+    param ([switch]$WhatIf, [switch]$NonInteractive)
 
     $vmmsRegistered = [bool](Get-Service -Name vmms -ErrorAction SilentlyContinue)
     $hyperVCmdletsAvailable = [bool](Get-Command -Name Get-VMNetworkAdapter -Module Hyper-V -ErrorAction SilentlyContinue)
     if (-not ($vmmsRegistered -and $hyperVCmdletsAvailable)) {
+        if ($NonInteractive) { throw 'Automation requires Hyper-V and its management tools to be installed before deployment.' }
         Write-Host "Hyper-V and its PowerShell management tools are required but are not installed." -ForegroundColor Yellow
         Write-Host "MemLabs can install the required Windows features now. A restart may be required." -ForegroundColor Yellow
         $installHyperV = Read-YesOrNoWithTimeout -Prompt "Install Hyper-V now? (Y/n)" -HideHelp -Default "y" -Timeout 300
@@ -216,6 +230,11 @@ function Initialize-NewLabHyperVPrerequisite {
             Write-Log "Hyper-V installation was declined. Install Hyper-V and its PowerShell management tools, restart the host, then rerun vmbuild.cmd." -Failure
             return $false
         }
+    }
+
+    if ($NonInteractive) {
+        Write-Log 'Automation: existing Hyper-V prerequisites checked read-only; desktop-user access and host setup were not changed.' -LogOnly
+        return $true
     }
 
     try {
@@ -336,6 +355,125 @@ function Invoke-NewLabEnhancedSessionModeCheck {
     }
 }
 
+function Assert-NewLabAutomationNetwork {
+    param([Parameter(Mandatory)]$DeployConfig, [AllowNull()][hashtable]$Cache, [string]$DNSServer,
+        [ValidateSet('DomainMember', 'StandalonePki2609', 'DpStaging2509Http')][string]$DeploymentProfile = 'DomainMember')
+
+    $targets = @(Get-MemLabsRequestedDeploymentVMs -DeployConfig $DeployConfig)
+    if ($DeploymentProfile -eq 'StandalonePki2609') {
+        if ($targets.Count -ne 3 -or @($targets | Where-Object role -EQ 'DC').Count -ne 1 -or
+            @($targets | Where-Object role -EQ 'Primary').Count -ne 1 -or @($targets | Where-Object role -EQ 'DomainMember').Count -ne 1 -or
+            $DeployConfig.cmOptions.version -ne '2609' -or $DeployConfig.cmOptions.UsePKI -ne $true -or
+            $DeployConfig.pkiOptions.EnablePKI -ne $true -or $DeployConfig.pkiOptions.UseOfflineRoot -eq $true) {
+            throw 'Standalone automation requires the fixed three-VM ConfigMgr 2609/PKI profile.'
+        }
+    }
+    elseif ($DeploymentProfile -ceq 'DpStaging2509Http') {
+        $primary=@($targets | Where-Object role -CEQ 'Primary')
+        if ($targets.Count -ne 5 -or @($targets | Where-Object role -CEQ 'DC').Count -ne 1 -or
+            $primary.Count -ne 1 -or @($targets | Where-Object role -CEQ 'DomainMember').Count -ne 3 -or
+            $DeployConfig.cmOptions.version -ne '2509' -or $DeployConfig.cmOptions.UsePKI -ne $false -or
+            $DeployConfig.pkiOptions.EnablePKI -ne $false -or $primary[0].installDP -ne $true -or $primary[0].installMP -ne $true) {
+            throw 'DP staging automation requires the fixed five-VM 2509 HTTP fixture profile with a normal primary MP/local DP and clean remote fixtures.'
+        }
+    }
+    elseif ($targets.Count -ne 1 -or $targets[0].role -ne 'DomainMember') { throw 'Automation currently supports one new DomainMember using existing domain infrastructure.' }
+    if (-not $Cache -or -not $DNSServer) { throw 'Existing domain networking could not be observed; automation will not create or repair host networking.' }
+    $networks = @($DeployConfig.vmOptions.network) + @($targets | Where-Object network | ForEach-Object { $_.network })
+    $appliance = Test-MemLabsUsesDhcpAppliance
+    foreach ($network in $networks | Sort-Object -Unique) {
+        $switches = @($Cache.Switches | Where-Object Name -eq $network)
+        if ($switches.Count -ne 1) { throw "Existing network '$network' does not identify one exact switch; automation will not create or repair it." }
+        $domain = [string]$DeployConfig.vmOptions.domainName
+        $validationDomain = $domain
+        if ([string]::IsNullOrWhiteSpace($switches[0].Notes)) {
+            if ($DeploymentProfile -cne 'DomainMember') { throw 'Standalone automation requires the reused network to be explicitly stamped for the approved new domain.' }
+            $controller = [string]$DeployConfig.parameters.ExistingDCName
+            if (-not $controller -or (Get-VmDomainNetworkFromSwitch -VmName $controller) -ne $network) {
+                throw "Unstamped network '$network' could not be tied to the existing domain controller; automation will not adopt or modify it."
+            }
+            $validationDomain = ''
+            Write-Log "Automation: existing DC '$controller' proves ownership of unstamped switch '$network'; switch metadata is unchanged." -LogOnly
+        }
+        elseif ($switches[0].Notes -ine $domain) { throw "Existing network '$network' is stamped for another domain; automation will not adopt or modify it." }
+        $validationCache = $Cache.Clone()
+        $validationCache.Switches = $switches
+        if (-not (Test-NetworkFastPath -NetworkName $network -NetworkSubnet $network -Cache $validationCache `
+                    -DomainName $validationDomain -DNSServer $DNSServer -SkipDhcpScopeValidation:$appliance)) {
+            throw "Existing network '$network' is not ready. Prepare it interactively first; automation did not repair switches, NAT, forwarding, or DHCP."
+        }
+        if ($appliance -and -not (Test-MemLabsDhcpApplianceScopeReady -ScopeId $network)) {
+            throw "Existing DHCP appliance ownership/power state is not ready for '$network'. Automation will not create, restart, or rebuild shared infrastructure."
+        }
+    }
+    if (-not $appliance -and (Get-Service -Name DHCPServer -ErrorAction Stop).Status -ne 'Running') {
+        throw 'Existing DHCPServer service must already be Running; automation will not start or repair it.'
+    }
+    Write-Log 'Automation: required existing network configuration and DHCP ownership/power state checked read-only; shared network remediation skipped.' -LogOnly
+}
+
+function Enter-NewLabNativeActivity {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$LeasePath)
+
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($LeasePath)))
+    try {
+        # Native deployments share this gate; coordinated lab mutations require exclusive write sharing.
+        return [IO.File]::Open($LeasePath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+    }
+    catch [IO.IOException] {
+        if (($_.Exception.HResult -band 0xffff) -in @(32, 33)) {
+            throw [InvalidOperationException]::new(
+                'An active MCP / Live Ops lab mutation prevents native deployment right now. Wait for that operation to finish, then retry; do not remove its lock or terminate its owner.',
+                $_.Exception)
+        }
+        throw
+    }
+}
+
+function Invoke-NewLabNativeConfigurationMenu {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ref]$NativeLease,
+        [Parameter(Mandatory)][string]$LeasePath,
+        [Parameter(Mandatory)][scriptblock]$SelectConfiguration
+    )
+
+    if ($NativeLease.Value) {
+        $NativeLease.Value.Dispose()
+        $NativeLease.Value = $null
+    }
+    $selections = @(& $SelectConfiguration)
+    if ($selections.Count -eq 0) { return }
+    if ($selections.Count -ne 1) { throw 'The configuration menu must return exactly one selection result.' }
+    $selection = $selections[0]
+    if ($selection.DeployNow -and -not $selection.DeployConfig) {
+        $NativeLease.Value = Enter-NewLabNativeActivity -LeasePath $LeasePath
+    }
+    return $selection
+}
+
+function Test-NewLabInheritedDeploymentLease {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$VerifierPath)
+
+    $verifier = Get-Command -Name Assert-MemLabsDeploymentLease -CommandType Function -ErrorAction SilentlyContinue
+    if (-not $verifier) { return $false }
+    if (-not $verifier.ScriptBlock.File -or
+        [IO.Path]::GetFullPath($verifier.ScriptBlock.File) -ine [IO.Path]::GetFullPath($VerifierPath)) {
+        throw 'The inherited deployment lease verifier is not from this deployment child.'
+    }
+    $null = & $verifier
+    return $true
+}
+
+$nativeDeploymentLease = $null
+$nativeActivityPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) 'MemLabs\LiveOps\native-deployments.lock'
+try {
+$inheritedDeploymentLease = Test-NewLabInheritedDeploymentLease -VerifierPath (Join-Path $PSScriptRoot 'tools\Invoke-MemLabsDeploymentChild.ps1')
+if ($Automation -and -not $inheritedDeploymentLease) { throw 'Automation requires the verified monitored deployment child, not only handoff environment variables.' }
+if (-not $inheritedDeploymentLease) { $nativeDeploymentLease = Enter-NewLabNativeActivity -LeasePath $nativeActivityPath }
+
 # Give the user immediate visible feedback. Everything below this point (the
 # shortcut creation, dot-sourcing Common.ps1, and Initialize-Common) can take
 # several seconds on a cold start - especially if vmms / WMI / Hyper-V module
@@ -350,6 +488,7 @@ Write-Host "  Started (local): $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Write-Host "  Loading Common.ps1 and initializing... (this can take a few seconds on a cold start)"
 Write-Host ""
 
+if (-not $Automation) {
 try {
     $desktopPath = [Environment]::GetFolderPath("CommonDesktop")
     $shortcutLocation = "$desktopPath\MEMLABS - VMBuild.lnk"
@@ -379,6 +518,7 @@ catch {
     # Common.ps1 isn't dot-sourced yet, so Write-Log doesn't exist here.
     Write-Host "  Could not set desktop shortcut: $_"
 }
+}
 
 # Tell common to re-init
 if ($Common.Initialized) {
@@ -406,7 +546,14 @@ if (-not ($bomBytes[0] -eq 0xEF -and $bomBytes[1] -eq 0xBB -and $bomBytes[2] -eq
 }
 
 # Dot source common
-. $PSScriptRoot\Common.ps1 -VerboseEnabled:$enableVerbose -InJob:$false
+$commonArguments = @{ VerboseEnabled = $enableVerbose; InJob = $false }
+if ($Automation) {
+    $commonArguments.SkipMaintenanceRefresh = $true
+    $commonArguments.SkipVmCacheRefresh = $true
+    $commonArguments.SkipHostPreparation = $true
+    if ($AutomationProfile -cne 'DomainMember') { $commonArguments.DevBranch = $true }
+}
+. $PSScriptRoot\Common.ps1 @commonArguments
 
 if ($global:init_failed) {
     Write-Log "Failed to initialize common. Exiting." -Failure
@@ -421,15 +568,17 @@ if (-not ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Ad
     exit 1
 }
 
-if (-not (Initialize-NewLabHyperVPrerequisite -WhatIf:$WhatIf)) {
+if (-not (Initialize-NewLabHyperVPrerequisite -WhatIf:$WhatIf -NonInteractive:$Automation)) {
     exit 1
 }
 
+if (-not $Automation) {
 try {
     Initialize-RDCManAtStartup -WhatIf:$WhatIf
 }
 catch {
     Write-Log "Could not prepare RDCMan at startup. $($_.Exception.Message)" -Warning
+}
 }
 
 if ($DisableMouse) {
@@ -443,8 +592,9 @@ if ($VerboseWindow -and $enableVerbose) {
 
 Write-Log "Post-init: Testing NoRRAS..." -LogOnly
 Flush-LogBuffer -All
-Test-NoRRAS
+Test-NoRRAS -ReadOnly:$Automation
 
+if (-not $Automation) {
 Write-Log "Post-init: Checking VMHost enhanced session mode..." -LogOnly
 Flush-LogBuffer -All
 # Cache the enhanced session mode check — Get-VMHost is a CIM call that can
@@ -478,6 +628,7 @@ if ($esmNeedsCheck) {
     }
 }
 Write-Log "Post-init: VMHost check complete. Proceeding to window resize and config..." -LogOnly
+}
 
 if (-not $NoWindowResize.IsPresent) {
     try {
@@ -635,6 +786,7 @@ if (-not $Common.PS7) {
 }
 
  if ([Environment]::OSVersion.Version -lt [System.version]"10.0.26100.0") {
+          if ($Automation) { throw 'Automated deployment requires the supported host OS to be prepared first; host OS upgrades are not permitted.' }
           Write-Log "This version of MemLabs requires Server 2025 or greater." -Failure  
           Install-HostToServer2025
 }
@@ -643,6 +795,7 @@ Write-Log "Post-init: Set-PS7ProgressWidth..." -LogOnly
 Flush-LogBuffer -All
 Set-PS7ProgressWidth
 
+if (-not $Automation) {
 New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "WinREVersion" -PropertyType String -Value "10.0.20348.2201" -Force | Out-Null
 
 Write-Log "Post-init: Setting background image and animation..." -LogOnly
@@ -656,6 +809,7 @@ else {
     $image = (Join-Path $PSScriptRoot "DevLabs.png")
     Set-BackgroundImage $image "right" 5 "uniform"
     Get-Animate
+}
 }
 
 function Write-Phase {
@@ -775,8 +929,10 @@ try {
     # Get config
     if (-not $Configuration) {
         Write-Log "No Configuration specified. Calling genconfig." -Activity
-        Set-Location $PSScriptRoot
-        $result = ./genconfig.ps1 -InternalUseOnly -Verbose:$enableVerbose -Debug:$enableDebug
+        $result = Invoke-NewLabNativeConfigurationMenu -NativeLease ([ref]$nativeDeploymentLease) -LeasePath $nativeActivityPath -SelectConfiguration {
+            Set-Location $PSScriptRoot
+            ./genconfig.ps1 -InternalUseOnly -Verbose:$enableVerbose -Debug:$enableDebug
+        }
 
         # genconfig was called with -Debug true, and returned DeployConfig instead of ConfigFileName
         if ($result.DeployConfig) {
@@ -854,6 +1010,10 @@ try {
                 Write-Host
                 Write-ValidationMessages -TestObject $testConfigResult
 
+                if ($Automation) {
+                    Write-ValidationMessages -TestObject $testConfigResult
+                    throw 'Automation configuration validation failed; interactive validation bypass is not permitted.'
+                }
                 if ($runPhase1 -eq $false -and -not $SkipValidation.IsPresent) {         
                     Write-Host       
                     $response = Read-YesOrNoWithTimeout -Prompt "Configuration failed to validate. Continue anyway? (y/N)" -HideHelp -Default "n" -timeout 15
@@ -1217,6 +1377,10 @@ try {
         $DNSServer = $dcNetwork -replace '\.0$', '.1'
     }
 
+    if ($Automation) {
+        Assert-NewLabAutomationNetwork -DeployConfig $deployConfig -Cache $_netCache -DNSServer $DNSServer -DeploymentProfile $AutomationProfile
+    }
+    else {
     # Test if hyper-v switch exists, if not create it
     $AddedScopes = @($deployConfig.vmOptions.network)
     if (-not (Test-NetworkFastPath -NetworkName $deployConfig.vmOptions.network -NetworkSubnet $deployConfig.vmOptions.network -Cache $_netCache -DomainName $deployConfig.vmOptions.domainName -DNSServer $DNSServer)) {
@@ -1300,6 +1464,8 @@ try {
             Write-Log "DHCPServer Service could not be started." -Failure
             exit 1
         }
+    }
+
     }
 
     # Remove existing jobs
@@ -1529,6 +1695,7 @@ try {
                     # Clear out vm remove list
                     $global:vm_remove_list = @()
 
+                    if (-not $Automation) {
                     # Create RDCMan file
                     Start-Sleep -Seconds 5
                     # The .RDG / mRemoteNG files are convenience artifacts; a failure building
@@ -1548,6 +1715,7 @@ try {
                         Write-Log "Could not build the mRemoteNG file at $($Global:Common.MRemoteNGFilePath); continuing with the deployment. $($_.Exception.Message)" -Warning
                     }
                     Restore-TerminalFocus
+                    }
                     #Refresh deployConfig to add any props that may have been added in New-VirtualMachine, eg ClusterIPAddress
                     $deployConfig = ConvertTo-DeployConfigEx -DeployConfig $deployConfig
                 }
@@ -1628,6 +1796,7 @@ try {
                     # certificate is reissued when the FQDN changes. Phase 11 has just
                     # captured the final hashes onto the VM notes; rewrite the file so
                     # RDCMan stops prompting. Reads notes only, no guest calls.
+                    if (-not $Automation) {
                     try {
                         New-RDCManFileFromHyperV -rdcmanfile $Global:Common.RdcManFilePath -OverWrite:$false -NoActivity -WhatIf:$WhatIf
                     }
@@ -1636,6 +1805,7 @@ try {
                         Write-Log "[Phase 11] Could not refresh the RDCMan file at $($Global:Common.RdcManFilePath); continuing. $($_.Exception.Message)" -Warning
                     }
                     Restore-TerminalFocus
+                    }
                 }
             }
         }
@@ -1825,6 +1995,7 @@ finally {
     if ($deployConfig -and $deployConfig.virtualMachines) {
         try {
             foreach ($cacheVm in $deployConfig.virtualMachines) {
+                if ($Automation -and $cacheVm.hidden) { continue }
                 if ($cacheVm.vmName) {
                     Dismount-MemlabsCacheIsoFromVm -VmName $cacheVm.vmName
                     Dismount-MemlabsDscIsoFromVm -VmName $cacheVm.vmName
@@ -2163,4 +2334,8 @@ finally {
         $global:LASTEXITCODE = 0
     }
     
+}
+}
+finally {
+    if ($nativeDeploymentLease) { $nativeDeploymentLease.Dispose() }
 }

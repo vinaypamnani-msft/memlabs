@@ -837,6 +837,8 @@ $script:_mouseShiftHeld = $false
 # navigated away before the up-event was read, or a ConPTY Suspend/Resume cycle
 # dropped it) and the console keeps reporting the right-button bit as "stuck".
 $script:_lastMouseButtonState = [uint32]0
+# Preserve this one-shot across hover updates and menu redraws.
+$script:_ignoreNextMouseClick = $false
 
 function Enable-MouseInput {
     if ($Global:Common -and -not $Global:Common.MouseEnabled) {
@@ -2206,6 +2208,12 @@ function Get-KeyStroke {
                 if ($read -gt 0) {
                     $rec = $buf[0]
 
+                    if ($rec.EventType -eq 0x0010) { # FOCUS_EVENT
+                        $script:_ignoreNextMouseClick = $true
+                        $script:_lastMouseButtonState = [uint32]0
+                        continue
+                    }
+
                     if ($rec.EventType -eq [MemLabsConsole.MouseInput]::KEY_EVENT) {
                         $ke = $rec.KeyEvent
                         $vk = $ke.wVirtualKeyCode
@@ -2247,10 +2255,14 @@ function Get-KeyStroke {
                     }
 
                     if ($rec.EventType -eq [MemLabsConsole.MouseInput]::MOUSE_EVENT) {
+                        $me = $rec.MouseEvent
+                        # Reconcile missed releases from every snapshot, excluding wheel delta bits.
+                        $prevBtn = $script:_lastMouseButtonState
+                        $buttonState = [uint32]($me.dwButtonState -band 0x001f)
+                        $script:_lastMouseButtonState = $buttonState
                         # Ignore mouse events while Shift is held (text selection mode).
                         # MOUSE_INPUT stays enabled so ConPTY's VT state is untouched.
                         if ($script:_mouseShiftHeld) { continue }
-                        $me = $rec.MouseEvent
                         $isWheel = ($me.dwEventFlags -band [MemLabsConsole.MouseInput]::MOUSE_WHEELED) -ne 0
                         $isMove  = ($me.dwEventFlags -band [MemLabsConsole.MouseInput]::MOUSE_MOVED) -ne 0
                         # Edge-triggered button detection. We act on the button
@@ -2267,11 +2279,9 @@ function Get-KeyStroke {
                         # bits and only reacts to the genuine new press.
                         $isBack  = $false
                         $isClick = $false
-                        if ($me.dwEventFlags -eq 0) {
-                            # Button press/release record (not move/wheel/double-click).
-                            $prevBtn = $script:_lastMouseButtonState
-                            $newlyPressed = $me.dwButtonState -band (-bnot $prevBtn)
-                            $script:_lastMouseButtonState = $me.dwButtonState
+                        if ($me.dwEventFlags -eq 0 -or $me.dwEventFlags -eq 0x0002) {
+                            # Button press/release or the second press of a double-click.
+                            $newlyPressed = $buttonState -band (-bnot $prevBtn)
                             # Left takes priority over right on a simultaneous
                             # both-buttons-down so an ambiguous press activates
                             # rather than navigating away.
@@ -2281,6 +2291,10 @@ function Get-KeyStroke {
                             elseif ($newlyPressed -band [MemLabsConsole.MouseInput]::RIGHTMOST_BUTTON_PRESSED) {
                                 $isBack = $true
                             }
+                        }
+                        if (($isClick -or $isBack) -and $script:_ignoreNextMouseClick) {
+                            $script:_ignoreNextMouseClick = $false
+                            continue
                         }
                         if ($isClick -or $isBack -or $isMove -or $isWheel) {
                             # Wheel direction: dwButtonState high word is the signed delta.
@@ -2304,7 +2318,7 @@ function Get-KeyStroke {
                         # Ignore other mouse events (X buttons, horizontal wheel, etc.)
                         continue
                     }
-                    # WINDOW_BUFFER_SIZE_EVENT or FOCUS_EVENT — skip
+                    # WINDOW_BUFFER_SIZE_EVENT or other non-input event — skip
                     continue
                 }
             }
@@ -2632,10 +2646,8 @@ function Start-Navigation {
                     }
                 }
                 if ($clickedIndex -ge 0) {
-                    # Require the item to be hover-highlighted before activating.
-                    # This prevents a focus-click (clicking the window to give it
-                    # focus) from accidentally activating whatever item is under
-                    # the cursor. First click just highlights; second click activates.
+                    # An unhighlighted row first highlights rather than activating.
+                    # Get-KeyStroke independently consumes clicks after focus changes.
                     if ($clickedIndex -ne $script:_lastHoveredIndex) {
                         Set-MouseHoverHighlight -menuItems $menuItems -mouseY $key.MouseY -MultiSelect:$MultiSelect
                         continue

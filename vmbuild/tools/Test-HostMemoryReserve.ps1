@@ -36,6 +36,7 @@ function Import-TestFunction {
 
 $script:AvailableMemoryMB = 20 * 1024
 $script:VMs = @()
+$script:VMReadFailure = $false
 function Get-Counter {
     [pscustomobject]@{
         CounterSamples = @([pscustomobject]@{ CookedValue = $script:AvailableMemoryMB })
@@ -58,7 +59,10 @@ function Get-CimInstance {
     throw "Unexpected CIM class: $ClassName"
 }
 
-function Get-VM { return $script:VMs }
+function Get-VM {
+    if ($script:VMReadFailure) { throw 'Fixture live VM memory query failed.' }
+    return $script:VMs
+}
 
 $commonPath = Join-Path $RootPath 'Common.ps1'
 . (Import-TestFunction -Path $commonPath -Name 'Get-HostMemoryReserveGB')
@@ -163,6 +167,43 @@ Assert-True ($summary.Text.Contains('use 4GB (6GB already running; 0GB additiona
 $script:VMs = @()
 $summary = Get-TestMemorySummary -VirtualMachines @($newVM)
 Assert-True ($summary.Text.Contains('use 3GB out of 15.2GB')) 'new-only configurations retain their existing RAM summary'
+
+$retiringA=[guid]::NewGuid();$retiringB=[guid]::NewGuid();$retiringOff=[guid]::NewGuid();$preserved=[guid]::NewGuid()
+$script:VMs=@(
+    [pscustomobject]@{Id=$retiringA;Name='OLD-A';State='Running';MemoryAssigned=2GB;MemoryStartup=12GB}
+    [pscustomobject]@{Id=$retiringB;Name='OLD-B';State='Running';MemoryAssigned=3GB;MemoryStartup=16GB}
+    [pscustomobject]@{Id=$retiringOff;Name='OLD-OFF';State='Off';MemoryAssigned=0;MemoryStartup=16GB}
+    [pscustomobject]@{Id=$preserved;Name='MemLabs-DHCP-01';State='Running';MemoryAssigned=1GB;MemoryStartup=1GB}
+)
+$global:Common | Add-Member -NotePropertyName ReadOnlyValidationInventory -NotePropertyValue @{
+    VMs=@();RetiringVmIds=@($retiringA,$retiringB,$retiringOff)
+} -Force
+Assert-NumericEqual 20.2 (Get-AvailableMemoryGB) 'replacement projection credits only 5GB live assigned RAM of exact Running retirement IDs'
+Assert-NumericEqual 20.2 (Get-AvailableMemoryGB -ExcludeVMs @('OLD-A')) 'a VM matched by both rerun name and retirement ID is credited once'
+Assert-NumericEqual 4.8 (Get-HostMemoryReserveGB) 'replacement projection does not reduce the host reserve'
+$script:VMs[0].MemoryAssigned=0.5GB
+Assert-NumericEqual 18.7 (Get-AvailableMemoryGB) 'retirement credits are remeasured from current assigned RAM rather than startup allocations or an old plan'
+$script:AvailableMemoryMB=6*1024
+Assert-NumericEqual 4.7 (Get-AvailableMemoryGB) 'concurrent host memory pressure remains visible after retirement projection'
+$script:AvailableMemoryMB=20*1024
+foreach($case in @('empty-id','invalid-id','duplicate-id','missing-id','negative-assignment','query-failure')){
+    $global:Common.ReadOnlyValidationInventory.RetiringVmIds=@($retiringA,$retiringB,$retiringOff)
+    switch($case){
+        'empty-id' {$global:Common.ReadOnlyValidationInventory.RetiringVmIds=@([guid]::Empty)}
+        'invalid-id' {$global:Common.ReadOnlyValidationInventory.RetiringVmIds=@('*')}
+        'duplicate-id' {$global:Common.ReadOnlyValidationInventory.RetiringVmIds=@($retiringA,$retiringA)}
+        'missing-id' {$global:Common.ReadOnlyValidationInventory.RetiringVmIds=@([guid]::NewGuid())}
+        'negative-assignment' {$script:VMs[0].MemoryAssigned=-1}
+        'query-failure' {$script:VMReadFailure=$true}
+    }
+    $caught=$null
+    try {Get-AvailableMemoryGB|Out-Null}catch{$caught=$_}
+    Assert-True ($null -ne $caught) "$case retirement-memory evidence fails explicitly rather than inventing capacity"
+    $script:VMReadFailure=$false;$script:VMs[0].MemoryAssigned=0.5GB
+}
+$global:Common.PSObject.Properties.Remove('ReadOnlyValidationInventory')
+$script:VMs=@()
+Assert-NumericEqual 15.2 (Get-AvailableMemoryGB) 'ordinary nonreplacement capacity remains unchanged after the explicit projection is removed'
 
 if ($script:Failures) { Write-Host "$script:Failures check(s) failed."; exit 1 }
 Write-Host 'All host-memory reserve checks passed.'

@@ -157,7 +157,7 @@ function Invoke-CopilotControlMenuAction {
                         $registration = if ($configuration.Added) { 'Added' } else { 'Already registered' }
                         Write-Log "$registration MemLabs MCP in '$($configuration.Path)'."
                     }
-                    Write-Log 'Keep VS Code unelevated. Approve its MCP trust/tool prompts yourself; deployment and deletion are not exposed.'
+                    Write-Log 'Keep VS Code unelevated. Approve its MCP trust/tool prompts yourself. Deployment, guarded deletion and prepared lab replacement require explicit confirmation; arbitrary host PowerShell is not exposed.'
                 }
                 if ($result.activeOperation) {
                     Write-Log "Active operation: $($result.activeOperation.operationId) $($result.activeOperation.action)."
@@ -186,17 +186,67 @@ function Invoke-CopilotControlMenuAction {
     }
 }
 
+function Get-CopilotControlStatusPanel {
+    param([Parameter(Mandatory)]$Status)
+
+    $rows = [ordered]@{}
+    $rows['*STATUS0'] = "Worker: $($Status.state)"
+    if ($Status.PSObject.Properties.Name -contains 'processId' -and $Status.processId) {
+        $rows['*STATUS1'] = "Host: $($Status.hostName) | Worker PID: $($Status.processId) | Version: $($Status.version)"
+        $uptime = [TimeSpan]::FromSeconds([math]::Max(0, $Status.uptimeSeconds))
+        $rows['*STATUS2'] = "Uptime: $($uptime.ToString('d\.hh\:mm\:ss')) | Requests handled: $($Status.requestCount)"
+    }
+    if ($Status.PSObject.Properties.Name -contains 'lastMcpActivity' -and $Status.lastMcpActivity) {
+        $activityTime = [datetimeoffset]$Status.lastMcpActivity.timeUtc
+        $when = $activityTime.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
+        $rows['*STATUS3'] = "Last MCP tool request: $($Status.lastMcpActivity.method) at $when (client PID $($Status.lastMcpActivity.processId))"
+    }
+    elseif ($Status.PSObject.Properties.Name -contains 'lastMcpActivity') {
+        $rows['*STATUS3'] = 'MCP tool activity: no request observed by this worker yet; Ready does not mean Copilot is connected'
+    }
+    else { $rows['*STATUS3'] = 'MCP activity telemetry unavailable in this older worker; restart control to apply the updated status support' }
+    if ($Status.activeOperation) {
+        $rows['*STATUS4'] = "Active: $($Status.activeOperation.action) | Operation: $($Status.activeOperation.operationId)"
+        $activeFields = if ($Status.activeOperation -is [Collections.IDictionary]) { @($Status.activeOperation.Keys) } else { @($Status.activeOperation.PSObject.Properties.Name) }
+        if ($activeFields -contains 'vmId') { $rows['*STATUS5'] = "VM: $($Status.activeOperation.vmId)" }
+        elseif ($activeFields -contains 'vmName') {
+            $rows['*STATUS5'] = "VM: $($Status.activeOperation.vmName) | Domain: $($Status.activeOperation.domain)"
+        }
+        if ($Status.PSObject.Properties.Name -contains 'progress' -and $Status.progress) {
+            $rows['*STATUSP'] = "Progress: $($Status.progress.stage) | Phase: $($Status.progress.phase)"
+        }
+    }
+    else { $rows['*STATUS4'] = 'Active operation: none (idle)' }
+    if ($Status.PSObject.Properties.Name -contains 'lastOperation' -and $Status.lastOperation) {
+        $rows['*STATUS6'] = "Last operation: $($Status.lastOperation.state) | $($Status.lastOperation.operationId)"
+        $resultFields = if ($null -eq $Status.lastOperation.result) { @() }
+            elseif ($Status.lastOperation.result -is [Collections.IDictionary]) { @($Status.lastOperation.result.Keys) }
+            else { @($Status.lastOperation.result.PSObject.Properties.Name) }
+        if ($Status.lastOperation.result -and $resultFields -contains 'error') {
+            $rows['*STATUS7'] = "Last error: $($Status.lastOperation.result.error)"
+        }
+    }
+    else { $rows['*STATUS6'] = 'Last operation: none recorded in this worker session' }
+    $deployment = if ($Status.PSObject.Properties.Name -contains 'deploymentSupported' -and $Status.deploymentSupported) { 'Available' } else { 'Not enabled' }
+    $rows['*STATUS8'] = "Full MemLabs deployment: $deployment"
+    $rows['*STATUS9'] = "Status refreshed: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | S refreshes this panel"
+    foreach ($key in @($rows.Keys)) { $rows[$key] = $rows[$key].Replace('%', ' percent ').Replace("`r", ' ').Replace("`n", ' ') }
+    return $rows
+}
+
 function Show-CopilotControlSession {
     while ($true) {
         try {
             $status = Invoke-CopilotControlCommand -Action Status
             if ($status.state -eq 'Stopped') { return }
             $label = "Copilot Control: $($status.state)"
+            $panel = Get-CopilotControlStatusPanel -Status $status
             if ($status.activeOperation) { $label += " - $($status.activeOperation.operationId)" }
         }
         catch {
             Write-Log "Copilot Control status failed: $($_.Exception.Message)" -Failure
             $label = 'Copilot Control: Connection failed'
+            $panel = [ordered]@{ '*STATUS0' = 'Status unavailable. Worker readiness and active-operation state could not be verified.' }
         }
         $options = [ordered]@{
             'S' = 'Refresh status'
@@ -204,7 +254,7 @@ function Show-CopilotControlSession {
             'HX' = 'Wait for any active VM operation; stopping never interrupts it'
         }
         $response = Get-Menu2 -MenuName $label -Prompt 'Keep this control session open for Copilot, or stop control to return' `
-            -AdditionalOptions $options -NoNewLine -test:$false -return
+            -PreOptions $panel -AdditionalOptions $options -NoNewLine -test:$false -return
         if ($response -and $response.ToLowerInvariant() -eq 'x') {
             Invoke-CopilotControlMenuAction -Action Stop
         }
@@ -371,9 +421,12 @@ function Select-ConfigMenu {
                 try {
                     [PSCustomObject]@{
                         MouseEnabled = $Global:Common.MouseEnabled
-                    } | ConvertTo-Json | Set-Content -Path (Join-Path $Global:Common.CachePath "mouse-preference.json") -Encoding UTF8
+                    } | ConvertTo-Json | Set-Content -Path (Join-Path $Global:Common.CachePath "mouse-preference.json") -Encoding UTF8 -ErrorAction Stop
                 }
-                catch {}
+                catch {
+                    Write-Log "Could not save mouse preference; the change applies only to this session. $($_.Exception.Message)" -Warning
+                    $null = Read-Host2 -Prompt "Press Enter to return to the menu" -HideHelp
+                }
             }
             "r" { 
                 Select-RDCSettingsMenu

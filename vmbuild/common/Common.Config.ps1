@@ -1017,7 +1017,12 @@ function Get-UserConfiguration {
                 IssuingCAVM     = $issuingCAVM
                 UseOfflineRoot  = $useOfflineRoot
                 OfflineRootCAVM = $offlineRootCAVM
+                KeyLength       = $null
             }) -Force
+        }
+
+        if ($config.pkiOptions -and -not $config.pkiOptions.PSObject.Properties['KeyLength']) {
+            $config.pkiOptions | Add-Member -NotePropertyName KeyLength -NotePropertyValue $null
         }
 
         # Sync: if cmOptions.UsePKI is true, ensure pkiOptions.EnablePKI is also true
@@ -1826,6 +1831,10 @@ function New-DeployConfig {
             pkiOptions      = $configObject.pkiOptions
             virtualMachines = $virtualMachines
             parameters      = $params
+        }
+
+        if ($configObject.PSObject.Properties['controlProfile']) {
+            $deploy | Add-Member -NotePropertyName controlProfile -NotePropertyValue $configObject.controlProfile
         }
 
         if ($configObject.cmOptionsOwnerVM) {
@@ -6199,9 +6208,19 @@ function Get-List {
         [switch] $FailOnError
     )
 
+    $validationInventory = if ($Common -is [Collections.IDictionary]) { $Common['ReadOnlyValidationInventory'] }
+    elseif ($Common.PSObject.Properties['ReadOnlyValidationInventory']) { $Common.ReadOnlyValidationInventory }
+    else { $null }
+    $projectedInventory = $null -ne $validationInventory
+    if ($projectedInventory -and ($validationInventory -isnot [Collections.IDictionary] -or
+            -not $validationInventory.Contains('VMs') -or $validationInventory.VMs -isnot [array])) {
+        throw 'An explicit read-only validation inventory must contain a complete VM array.'
+    }
+    if ($projectedInventory -and $FlushCache.IsPresent) { throw 'A read-only validation projection cannot flush live inventory.' }
+
     # A failed full rebuild leaves no resident list; retain that obligation on retry.
-    $rebuildVMList = -not $Common.InJob -and $global:vm_List_Dirty -and -not $global:vm_List
-    if (-not $FlushCache.IsPresent -and -not $Common.InJob -and $global:vm_List) {
+    $rebuildVMList = -not $projectedInventory -and -not $Common.InJob -and $global:vm_List_Dirty -and -not $global:vm_List
+    if (-not $projectedInventory -and -not $FlushCache.IsPresent -and -not $Common.InJob -and $global:vm_List) {
         foreach ($cachedVm in $global:vm_List) {
             if (-not (Test-VMResourceCacheMetrics -MemoryStartup $cachedVm.memoryStartupGB -DiskSize $cachedVm.diskUsedGB)) {
                 $rebuildVMList = $true
@@ -6211,9 +6230,11 @@ function Get-List {
     }
     $doSmartUpdate = $SmartUpdate.IsPresent -or $FailOnError.IsPresent
     $inMutex = $false
+    $mtx = $null
     $return = $null
     #Get-PSCallStack | out-host
-    if ($global:DisableSmartUpdate -eq $true -and -not $FailOnError.IsPresent -and
+    if ($projectedInventory) { $doSmartUpdate = $false }
+    elseif ($global:DisableSmartUpdate -eq $true -and -not $FailOnError.IsPresent -and
         -not $rebuildVMList -and ($Common.InJob -or -not $global:vm_List_Dirty)) {
         $doSmartUpdate = $false        
     }
@@ -6228,6 +6249,7 @@ function Get-List {
     try {
 
         if ($FlushCache.IsPresent) {
+            if ($projectedInventory) { throw 'A read-only validation projection cannot flush live inventory.' }
             $global:vm_List = $null
             $global:vm_List_LastUpdate = $null
             $global:TestConfigFastCache = $null
@@ -6253,6 +6275,7 @@ function Get-List {
             }
 
         }
+        if (-not $projectedInventory) {
         if ($ResetCache.IsPresent) {
             $global:vm_List = $null
             $global:vm_List_LastUpdate = $null
@@ -6425,10 +6448,12 @@ function Get-List {
             }
 
         }
+        }
         # PowerShell unwraps a one-item pipeline result to a scalar PSCustomObject.
         # Get-List then merges deployConfig VMs with += below, which invokes the
         # nonexistent PSCustomObject.op_Addition when exactly one VM is cached.
-        $return = @($global:vm_List)
+        if ($projectedInventory) { $return = @($validationInventory.VMs) }
+        else { $return = @($global:vm_List) }
 
         foreach ($vm in $return) {
             $vm | Add-Member -MemberType NoteProperty -Name "source" -Value "hyperv" -Force

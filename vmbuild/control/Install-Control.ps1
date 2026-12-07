@@ -3,8 +3,8 @@ param([Parameter(Mandatory)][string]$Payload, [switch]$VerifyOnly)
 
 $ErrorActionPreference = 'Stop'
 $data = $Payload | ConvertFrom-Json -AsHashtable -Depth 12 -ErrorAction Stop
-$names = @('Common.Control.ps1', 'ControlTransport.cs', 'Install-Control.ps1', 'Invoke-ControlBroker.ps1',
-    'Invoke-ControlOperation.ps1', 'Invoke-ControlMcp.ps1', 'Start-Control.ps1', 'Invoke-MemLabsLiveOperation.ps1')
+$names = @('Common.Control.ps1', 'Common.ControlDeployment.ps1', 'Common.ControlDpExperiment.ps1', 'Common.ControlGuest.ps1', 'Common.ControlCheckpoint.ps1', 'ControlTransport.cs', 'Install-Control.ps1', 'Invoke-ControlBroker.ps1',
+    'Invoke-ControlOperation.ps1', 'Invoke-ControlDeployment.ps1', 'Invoke-ControlDpExperiment.ps1', 'Invoke-ControlGuest.ps1', 'Invoke-ControlCheckpoint.ps1', 'Invoke-ControlMcp.ps1', 'Start-Control.ps1', 'Invoke-MemLabsLiveOperation.ps1')
 if ($data.hash -cnotmatch '^[a-f0-9]{64}$' -or @($data.files).Count -ne $names.Count) { throw 'Invalid frozen installation manifest.' }
 $approved = @{}
 $lines = foreach ($name in $names | Sort-Object) {
@@ -15,9 +15,12 @@ $lines = foreach ($name in $names | Sort-Object) {
     $approved[$name] = $bytes
     "${name}:$($entries[0].Hash)"
 }
-$fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).ToLowerInvariant()
+if ($data.deploymentHash -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid approved deployment identity.' }
+$description = (@($lines) + @("deployment:$($data.deploymentHash)")) -join "`n"
+$fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($description))).ToLowerInvariant()
 if ($fingerprint -cne $data.hash) { throw 'The approved installation fingerprint changed.' }
 if ($VerifyOnly) { return [pscustomobject]@{ verified = $true; fileCount = $approved.Count; hash = $fingerprint } }
+. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($approved['Common.ControlDeployment.ps1'])))
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
@@ -56,7 +59,8 @@ function Publish-MemLabsControlPackage {
             if ((Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash -cne $expected) { throw "Staged file failed verification: '$name'." }
         }
         Write-MemLabsControlJson -Path (Join-Path $staging 'package.json') -Value @{
-            hash = $Data.hash; files = @($Data.files | ForEach-Object { @{ name = $_.Name; hash = $_.Hash } })
+            hash = $Data.hash; deploymentHash = $Data.deploymentHash
+            files = @($Data.files | ForEach-Object { @{ name = $_.Name; hash = $_.Hash } })
         }
         [IO.Directory]::Move($staging, $Context.PackagePath)
         $staging = $null
@@ -75,18 +79,20 @@ $publish = ${function:Publish-MemLabsControlPackage}
 # These callbacks are synchronous; closures hide helpers local to the elevated UI bootstrap.
 $operation = {
     try {
+        if (Test-Path -LiteralPath $paths.RuntimeFile) {
+            $old = Get-Content -LiteralPath $paths.RuntimeFile -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+            if ($old.state -ne 'Stopped' -and (Test-MemLabsControlWorkerAlive -Runtime $old)) {
+                throw 'A worker is already running. Stop it explicitly before replacing it.'
+            }
+        }
         foreach ($directory in @((Split-Path -Parent $paths.InstallRoot), $paths.InstallRoot, (Join-Path $paths.InstallRoot 'Packages'))) {
             New-MemLabsControlProtectedDirectory -Path $directory
         }
         & $publish -Paths $paths -Context $context -Approved $approved -Data $data
-        $runtimeFileExists = Test-Path -LiteralPath $paths.RuntimeFile
-        if ($runtimeFileExists) {
-            $old = Get-Content -LiteralPath $paths.RuntimeFile -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-            $existing = Get-Process -Id $old.pid -ErrorAction SilentlyContinue
-            if ($existing -and $existing.StartTime.ToUniversalTime().ToFileTimeUtc().ToString() -eq $old.startFileTime -and $old.state -ne 'Stopped') {
-                throw 'A worker is already running. Stop it explicitly before replacing it.'
-            }
-        }
+        Publish-MemLabsControlDeploymentSource -Deployment $data.deployment -PackagePath $context.PackagePath
+        Save-MemLabsControlHostCredential -VmBuildRoot (Join-Path $data.deployment.repositoryRoot 'vmbuild') -RuntimeRoot $paths.RuntimeRoot
+        $hostPath = Join-Path $paths.RuntimeRoot 'host.json'
+        Write-MemLabsControlJson -Path $hostPath -Value @{ repositoryRoot = $data.deployment.repositoryRoot }
         $signature = Get-AuthenticodeSignature -LiteralPath $paths.PowerShell -ErrorAction Stop
         if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') { throw 'PowerShell must have a valid Microsoft signature.' }
         $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', ('"' + (Join-Path $context.PackagePath 'Invoke-ControlBroker.ps1') + '"'),

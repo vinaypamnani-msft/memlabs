@@ -31,6 +31,34 @@ function Get-MemLabsControlPaths {
     }
 }
 
+function Remove-MemLabsControlRemoteJob {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Job,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$CleanupErrors
+    )
+
+    $terminalStates = @('Completed', 'Failed', 'Stopped')
+    if ($Job.State -notin $terminalStates) {
+        try { Stop-Job -Job $Job -ErrorAction Stop }
+        catch { $CleanupErrors.Add('Stop-Job: ' + $_.Exception.GetType().FullName) }
+    }
+    try { Remove-Job -Job $Job -Force -ErrorAction Stop }
+    catch { $CleanupErrors.Add('Remove-Job: ' + $_.Exception.GetType().FullName) }
+    $waitErrorRecorded = $false
+    # Callers must retain coordination until cancellation reaches a terminal state.
+    while ($Job.State -notin $terminalStates) {
+        try { $null = Wait-Job -Job $Job -Timeout 1 -ErrorAction Stop }
+        catch {
+            if (-not $waitErrorRecorded) {
+                $CleanupErrors.Add('Cancellation wait: ' + $_.Exception.GetType().FullName)
+                $waitErrorRecorded = $true
+            }
+            [Threading.Thread]::Sleep(100)
+        }
+    }
+}
+
 function Assert-MemLabsControlNoReparsePoint {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -113,9 +141,10 @@ function Write-MemLabsControlJson {
 }
 
 function Get-MemLabsControlPackage {
+    . (Join-Path $PSScriptRoot 'Common.ControlDeployment.ps1')
     $files = @(
-        'Common.Control.ps1', 'ControlTransport.cs', 'Install-Control.ps1', 'Invoke-ControlBroker.ps1',
-        'Invoke-ControlOperation.ps1', 'Invoke-ControlMcp.ps1', 'Start-Control.ps1'
+        'Common.Control.ps1', 'Common.ControlDeployment.ps1', 'Common.ControlDpExperiment.ps1', 'Common.ControlGuest.ps1', 'Common.ControlCheckpoint.ps1', 'ControlTransport.cs', 'Install-Control.ps1', 'Invoke-ControlBroker.ps1',
+        'Invoke-ControlOperation.ps1', 'Invoke-ControlDeployment.ps1', 'Invoke-ControlDpExperiment.ps1', 'Invoke-ControlGuest.ps1', 'Invoke-ControlCheckpoint.ps1', 'Invoke-ControlMcp.ps1', 'Start-Control.ps1'
     )
     $rows = [Collections.Generic.List[object]]::new()
     foreach ($name in $files) {
@@ -124,13 +153,14 @@ function Get-MemLabsControlPackage {
     }
     $coordinator = Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Invoke-MemLabsLiveOperation.ps1'
     $rows.Add([pscustomobject]@{ Name = 'Invoke-MemLabsLiveOperation.ps1'; Path = $coordinator; Hash = (Get-FileHash -LiteralPath $coordinator -Algorithm SHA256 -ErrorAction Stop).Hash })
-    $description = @($rows | Sort-Object Name | ForEach-Object { "$($_.Name):$($_.Hash)" }) -join "`n"
+    $deployment = Get-MemLabsControlDeploymentSource -VmBuildRoot (Split-Path -Parent $PSScriptRoot)
+    $description = (@($rows | Sort-Object Name | ForEach-Object { "$($_.Name):$($_.Hash)" }) + @("deployment:$($deployment.Hash)")) -join "`n"
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($description))).ToLowerInvariant()
-    return [pscustomobject]@{ Hash = $hash; Files = $rows.ToArray() }
+    return [pscustomobject]@{ Hash = $hash; Files = $rows.ToArray(); Deployment = $deployment }
 }
 
 function Assert-MemLabsControlPackage {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Hash)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Hash, [switch]$AllowCompatibleRelease)
 
     if ($Hash -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid package fingerprint.' }
     $paths = Get-MemLabsControlPaths
@@ -138,8 +168,40 @@ function Assert-MemLabsControlPackage {
     if ([IO.Path]::GetFullPath($Path).TrimEnd('\') -ne $expected) { throw 'The worker must run from its protected, versioned installation.' }
     Assert-MemLabsControlProtectedPath -Path $Path -Boundary (Split-Path -Parent $paths.InstallRoot)
     $receipt = Get-Content -LiteralPath (Join-Path $Path 'package.json') -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-    $names = @('Common.Control.ps1', 'ControlTransport.cs', 'Install-Control.ps1', 'Invoke-ControlBroker.ps1', 'Invoke-ControlOperation.ps1', 'Invoke-ControlMcp.ps1', 'Start-Control.ps1', 'Invoke-MemLabsLiveOperation.ps1')
-    if (@($receipt.files).Count -ne $names.Count) { throw 'The installed control package has an unexpected file set.' }
+    if ($receipt -isnot [Collections.IDictionary] -or $receipt.files -isnot [array]) { throw 'The installed control package has an invalid receipt.' }
+    $names = @('Common.Control.ps1', 'ControlTransport.cs', 'Install-Control.ps1', 'Invoke-ControlBroker.ps1',
+        'Invoke-ControlOperation.ps1', 'Invoke-ControlMcp.ps1', 'Start-Control.ps1', 'Invoke-MemLabsLiveOperation.ps1')
+    if ($receipt.Contains('deploymentHash')) { $names += @('Common.ControlDeployment.ps1', 'Invoke-ControlDeployment.ps1') }
+    if (@($receipt.files | Where-Object name -CEQ 'Common.ControlDpExperiment.ps1').Count) {
+        if (-not $receipt.Contains('deploymentHash')) { throw 'DP experiments require an approved deployment release.' }
+        $names += @('Common.ControlDpExperiment.ps1', 'Invoke-ControlDpExperiment.ps1')
+    }
+    if (@($receipt.files | Where-Object name -CEQ 'Common.ControlGuest.ps1').Count) {
+        if (-not $receipt.Contains('deploymentHash')) { throw 'Guest operations require an approved credential-bearing release.' }
+        $names += @('Common.ControlGuest.ps1', 'Invoke-ControlGuest.ps1')
+    }
+    if (@($receipt.files | Where-Object name -CEQ 'Common.ControlCheckpoint.ps1').Count) {
+        if (-not $receipt.Contains('deploymentHash')) {throw 'Checkpoint sets require an approved worker release.'}
+        $names += @('Common.ControlCheckpoint.ps1', 'Invoke-ControlCheckpoint.ps1')
+    }
+    if ($AllowCompatibleRelease) {
+        # Clients verify every approved byte without pinning a newer worker to their older file catalog.
+        if ($receipt.files.Count -lt $names.Count -or $receipt.files.Count -gt 32) { throw 'The installed control package has an unexpected file set.' }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $receipt.files) {
+            if ($entry -isnot [Collections.IDictionary] -or $entry.name -isnot [string] -or
+                $entry.name -cnotmatch '^[A-Za-z][A-Za-z0-9._-]{0,80}\.(?:ps1|cs)$' -or
+                $entry.hash -isnot [string] -or $entry.hash -cnotmatch '^[A-F0-9]{64}$') {
+                throw 'The installed control package has an invalid file entry.'
+            }
+            if (-not $seen.Add($entry.name)) { throw 'The installed control package has duplicate filenames.' }
+        }
+        foreach ($name in $names) {
+            if ($name -cnotin @($receipt.files.name)) { throw "Control package receipt is missing '$name'." }
+        }
+        $names = @($receipt.files.name)
+    }
+    elseif ($receipt.files.Count -ne $names.Count) { throw 'The installed control package has an unexpected file set.' }
     $lines = foreach ($name in $names | Sort-Object) {
         $entry = @($receipt.files | Where-Object name -CEQ $name)
         if ($entry.Count -ne 1) { throw "Control package receipt is missing '$name'." }
@@ -149,7 +211,11 @@ function Assert-MemLabsControlPackage {
         if ($actual -cne $entry[0].hash) { throw "Control package integrity verification failed for '$name'." }
         "${name}:$actual"
     }
-    $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).ToLowerInvariant()
+    if ($receipt.Contains('deploymentHash') -and $receipt.deploymentHash -cnotmatch '^[a-f0-9]{64}$') { throw 'The installed deployment identity is invalid.' }
+    $description = @($lines)
+    if ($receipt.Contains('deploymentHash')) { $description += "deployment:$($receipt.deploymentHash)" }
+    $description = $description -join "`n"
+    $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($description))).ToLowerInvariant()
     if ($actualHash -cne $Hash -or $receipt.hash -cne $Hash) { throw 'Control package fingerprint does not match its approved bytes.' }
 }
 
@@ -175,30 +241,198 @@ function Assert-MemLabsControlArguments {
                 }
             }
         }
-        { $_ -cin @('start_vm', 'stop_vm', 'operation') } {
-            $field = if ($Method -eq 'operation') { 'operationId' } else { 'vmId' }
+        'vm_checkpoint_set' {
+            Assert-MemLabsControlKeys -Object $Arguments -Allowed @('action','vmIds','checkpointSetId','confirm','expectedLoss','recoveryPath') -Required @('action','confirm')
+            if ($Arguments.action -isnot [string] -or $Arguments.action -cnotin @('Create','Restore','Remove') -or
+                $Arguments.confirm -isnot [bool] -or -not $Arguments.confirm) {
+                throw 'Checkpoint sets require exact action Create/Restore/Remove and confirm=true.'
+            }
+            if ($Arguments.action -ceq 'Create') {
+                if (-not $Arguments.Contains('vmIds') -or $Arguments.Contains('checkpointSetId') -or
+                    $Arguments.vmIds -isnot [array] -or $Arguments.vmIds.Count -lt 1 -or $Arguments.vmIds.Count -gt 16) {
+                    throw 'Create requires 1-16 exact VM GUIDs and no existing checkpoint-set identity.'
+                }
+                $seen=[Collections.Generic.HashSet[guid]]::new()
+                foreach ($text in $Arguments.vmIds) {
+                    $id=[guid]::Empty
+                    if ($text -isnot [string] -or -not [guid]::TryParseExact($text,'D',[ref]$id) -or
+                        $id -eq [guid]::Empty -or -not $seen.Add($id)) {throw 'Checkpoint VM GUIDs must be canonical, nonempty and unique.'}
+                }
+            }
+            else {
+                $id=[guid]::Empty
+                if ($Arguments.Contains('vmIds') -or -not $Arguments.Contains('checkpointSetId') -or
+                    $Arguments.checkpointSetId -isnot [string] -or -not [guid]::TryParseExact($Arguments.checkpointSetId,'D',[ref]$id) -or
+                    $id -eq [guid]::Empty) {throw 'Restore/Remove require only an exact privately owned checkpointSetId, not VM overrides.'}
+                foreach ($field in @('expectedLoss','recoveryPath')) {
+                    if (-not $Arguments.Contains($field) -or $Arguments[$field] -isnot [string] -or
+                        [string]::IsNullOrWhiteSpace($Arguments[$field]) -or $Arguments[$field].Length -gt 2048) {
+                        throw "Checkpoint $($Arguments.action) requires bounded '$field' text."
+                    }
+                }
+            }
+        }
+        'run_vm_command' {
+                Assert-MemLabsControlKeys -Object $Arguments `
+                    -Allowed @('vmId','script','postcondition','intent','mode','expectedLoss','recoveryPath','timeoutSeconds','confirm') `
+                    -Required @('vmId','script','postcondition','intent','mode','confirm')
+                $id = [guid]::Empty
+                if ($Arguments.vmId -isnot [string] -or -not [guid]::TryParseExact($Arguments.vmId,'D',[ref]$id) -or $id -eq [guid]::Empty) {
+                    throw 'Guest execution requires one exact canonical nonempty VM GUID.'
+                }
+                foreach ($field in @('script','postcondition','intent')) {
+                    $limit = if ($field -ceq 'script') { 32768 } elseif ($field -ceq 'postcondition') { 8192 } else { 512 }
+                    if ($Arguments[$field] -isnot [string] -or [string]::IsNullOrWhiteSpace($Arguments[$field]) -or $Arguments[$field].Length -gt $limit) {
+                        throw "Guest '$field' is empty, invalid or exceeds $limit characters."
+                    }
+                }
+                if ($Arguments.mode -isnot [string] -or $Arguments.mode -cnotin @('Mutate','Destructive') -or
+                    $Arguments.confirm -isnot [bool] -or -not $Arguments.confirm) {
+                    throw 'Guest commands require mode Mutate/Destructive and confirm=true; arbitrary scripts are never classified as concurrent observations.'
+                }
+                foreach ($field in @('expectedLoss','recoveryPath')) {
+                    if ($Arguments.Contains($field) -and ($Arguments[$field] -isnot [string] -or
+                        [string]::IsNullOrWhiteSpace($Arguments[$field]) -or $Arguments[$field].Length -gt 2048)) {
+                        throw "Guest '$field' must be nonempty text of at most 2048 characters."
+                    }
+                    if ($Arguments.mode -ceq 'Destructive' -and -not $Arguments.Contains($field)) {
+                        throw "Destructive guest work requires '$field'."
+                    }
+                }
+                if ($Arguments.Contains('timeoutSeconds') -and (
+                    ($Arguments.timeoutSeconds -isnot [int] -and $Arguments.timeoutSeconds -isnot [long]) -or
+                    $Arguments.timeoutSeconds -lt 1 -or $Arguments.timeoutSeconds -gt 1200)) {
+                    throw 'Guest timeoutSeconds must be an integer from 1 through 1200.'
+                }
+            }
+        'deploy_domain_member' {
+            Assert-MemLabsControlKeys -Object $Arguments -Allowed @('domain', 'computerName', 'confirm', 'resumeOperationId') -Required @('domain', 'computerName', 'confirm')
+            if ($Arguments.domain -isnot [string] -or $Arguments.domain -cnotmatch '^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$' -or
+                $Arguments.domain -notlike '*.*' -or $Arguments.computerName -isnot [string] -or
+                $Arguments.computerName -cnotmatch '^[A-Za-z][A-Za-z0-9-]{0,14}$' -or $Arguments.computerName.EndsWith('-') -or
+                $Arguments.confirm -isnot [bool] -or -not $Arguments.confirm) {
+                throw 'Deployment requires an existing DNS domain, a valid new Windows computer name, and confirm=true.'
+            }
+            if ($Arguments.Contains('resumeOperationId')) {
+                $resumeId = [guid]::Empty
+                if ($Arguments.resumeOperationId -isnot [string] -or
+                    -not [guid]::TryParseExact($Arguments.resumeOperationId, 'D', [ref]$resumeId) -or $resumeId -eq [guid]::Empty) {
+                    throw 'resumeOperationId must identify one previous failed MCP deployment in canonical GUID format.'
+                }
+            }
+        }
+        'prepare_lab_replacement' {
+                Assert-MemLabsControlKeys -Object $Arguments -Allowed @('retireVmIds','domain','prefix','siteCode','profile') -Required @('retireVmIds','domain','prefix','siteCode')
+                if ($Arguments.Contains('profile') -and $Arguments.profile -cnotin @('StandalonePki2609','DpStaging2509Http')) { throw 'Unsupported approved lab profile.' }
+                if ($Arguments.retireVmIds -isnot [array] -or $Arguments.retireVmIds.Count -lt 1 -or $Arguments.retireVmIds.Count -gt 16) { throw 'retireVmIds must contain 1-16 exact VM GUIDs.' }
+                $seen = [Collections.Generic.HashSet[guid]]::new()
+                foreach ($value in $Arguments.retireVmIds) {
+                    $id = [guid]::Empty
+                    if ($value -isnot [string] -or -not [guid]::TryParseExact($value,'D',[ref]$id) -or $id -eq [guid]::Empty -or -not $seen.Add($id)) { throw 'Retirement IDs must be unique canonical nonempty GUIDs.' }
+                }
+                if ($Arguments.domain -isnot [string] -or $Arguments.domain -cnotmatch '^(?:[a-z][a-z0-9-]{0,62}\.)+[a-z]{2,6}$' -or
+                    $Arguments.domain.Length -gt 120 -or ($Arguments.domain -split '\.')[0].Length -gt 15 -or
+                    $Arguments.prefix -isnot [string] -or $Arguments.prefix -cnotmatch '^[A-Za-z][A-Za-z0-9-]{0,6}-$' -or
+                    $Arguments.siteCode -isnot [string] -or $Arguments.siteCode -cnotmatch '^[A-Z][A-Z0-9]{2}$' -or
+                    $Arguments.siteCode -cin @('CON','PRN','AUX','NUL','SMS','ENV')) { throw 'A valid new DNS domain, prefix ending in -, and nonreserved site code are required.' }
+            }
+            'replace_lab' {
+                Assert-MemLabsControlKeys -Object $Arguments -Allowed @('planId','confirm') -Required @('planId','confirm')
+                $id = [guid]::Empty
+                if ($Arguments.planId -isnot [string] -or -not [guid]::TryParseExact($Arguments.planId,'D',[ref]$id) -or $id -eq [guid]::Empty -or
+                    $Arguments.confirm -isnot [bool] -or -not $Arguments.confirm) { throw 'Lab replacement requires an exact prepared plan ID and confirm=true for irreversible VM/disk loss.' }
+            }
+        'verify_lab' {
+            Assert-MemLabsControlKeys -Object $Arguments -Allowed @('sourceOperationId') -Required @('sourceOperationId')
+            $id=[guid]::Empty
+            if ($Arguments.sourceOperationId -isnot [string] -or -not [guid]::TryParseExact($Arguments.sourceOperationId,'D',[ref]$id) -or $id -eq [guid]::Empty) {
+                throw 'Existing-lab verification requires a canonical nonempty sourceOperationId.'
+            }
+        }
+        'dp_staging_experiment' {
+            Assert-MemLabsControlKeys -Object $Arguments -Allowed @('referenceOperationId','step','confirm') -Required @('referenceOperationId','step','confirm')
+            $id=[guid]::Empty
+            if ($Arguments.referenceOperationId -isnot [string] -or
+                -not [guid]::TryParseExact($Arguments.referenceOperationId,'D',[ref]$id) -or $id -eq [guid]::Empty -or
+                $Arguments.step -isnot [string] -or $Arguments.step -cnotin @(
+                    'Prepare','PrepareOwned','BaselineA','BaselineB','BaselineG','PressureA','RecoveryA','PressureB','RecoveryB','PressureG','RecoveryG','MarkerPlacement','Cleanup','Inspect') -or
+                $Arguments.confirm -isnot [bool] -or -not $Arguments.confirm) {
+                throw 'A DP experiment requires an exact private verification/experiment reference, a fixed step and confirm=true for the 2GiB-per-fixture F-only bound and tracked cleanup.'
+            }
+        }
+        { $_ -cin @('start_vm', 'stop_vm', 'delete_vm', 'operation', 'diagnostics') } {
+            $field = if ($Method -cin @('operation', 'diagnostics')) { 'operationId' } else { 'vmId' }
             $allowed = @($field)
-            if ($Method -eq 'stop_vm') { $allowed += 'confirm' }
-            Assert-MemLabsControlKeys -Object $Arguments -Allowed $allowed -Required $allowed
-            $id = [guid]::Empty
-            if ($Arguments[$field] -isnot [string] -or -not [guid]::TryParseExact($Arguments[$field], 'D', [ref]$id) -or $id -eq [guid]::Empty) {
-                throw "'$field' must be a non-empty VM/operation GUID in canonical D format."
+            if ($Method -cin @('stop_vm', 'delete_vm')) { $allowed += 'confirm' }
+            if ($Method -ceq 'delete_vm') { $allowed += 'creationOperationId' }
+            $required = @($allowed)
+            if ($Method -ceq 'diagnostics') { $allowed += 'limit' }
+            Assert-MemLabsControlKeys -Object $Arguments -Allowed $allowed -Required $required
+            $guidFields = @($field)
+            if ($Method -ceq 'delete_vm') { $guidFields += 'creationOperationId' }
+            foreach ($guidField in $guidFields) {
+                $id = [guid]::Empty
+                if ($Arguments[$guidField] -isnot [string] -or -not [guid]::TryParseExact($Arguments[$guidField], 'D', [ref]$id) -or $id -eq [guid]::Empty) {
+                    throw "'$guidField' must be a non-empty VM/operation GUID in canonical D format."
+                }
             }
             if ($Method -eq 'stop_vm' -and ($Arguments.confirm -isnot [bool] -or -not $Arguments.confirm)) { throw 'Graceful stop requires confirm=true.' }
+            if ($Method -ceq 'delete_vm' -and ($Arguments.confirm -isnot [bool] -or -not $Arguments.confirm)) { throw 'Permanent VM and private-disk deletion requires confirm=true.' }
+            if ($Method -ceq 'diagnostics' -and $Arguments.Contains('limit') -and
+                (($Arguments.limit -isnot [int] -and $Arguments.limit -isnot [long]) -or $Arguments.limit -lt 1 -or $Arguments.limit -gt 20)) {
+                throw 'Diagnostics limit must be an integer from 1 through 20.'
+            }
         }
         default { throw "Unsupported control operation '$Method'." }
     }
 }
 
 function New-MemLabsControlOperationJob {
-    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][guid]$VmId, [Parameter(Mandatory)][guid]$OperationId)
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Method, [guid]$VmId,
+        [Parameter(Mandatory)][guid]$OperationId, [string]$Domain, [string]$ComputerName,
+        [guid]$ResumeOperationId = [guid]::Empty, [guid]$CreationOperationId = [guid]::Empty,
+        [guid[]]$RetireVmIds, [string]$Prefix, [string]$SiteCode, [guid]$PlanId = [guid]::Empty,
+        [guid]$SourceOperationId = [guid]::Empty,
+        [guid]$ReferenceOperationId = [guid]::Empty, [string]$ExperimentStep,
+        [ValidateSet('StandalonePki2609','DpStaging2509Http')][string]$DeploymentProfile='StandalonePki2609',
+        [Collections.IDictionary]$GuestRequest,
+        [Collections.IDictionary]$CheckpointRequest)
 
     $shell = [PowerShell]::Create()
     try {
-        $null = $shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlOperation.ps1')).
-            AddParameter('Action', $Method).AddParameter('VmId', $VmId).
-            AddParameter('RequestId', $OperationId).AddParameter('ClientSid', $State.ClientSid).
-            AddParameter('PackageHash', $State.PackageHash)
+        if ($Method -ceq 'vm_checkpoint_set') {
+            $null=$shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlCheckpoint.ps1')).
+                AddParameter('CheckpointRequest',$CheckpointRequest)
+        }
+        elseif ($Method -ceq 'run_vm_command') {
+            $null = $shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlGuest.ps1')).
+                AddParameter('VmId',$VmId).AddParameter('GuestRequest',$GuestRequest)
+        }
+        elseif ($Method -ceq 'dp_staging_experiment') {
+            $null=$shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlDpExperiment.ps1')).
+                AddParameter('ReferenceOperationId',$ReferenceOperationId).AddParameter('Step',$ExperimentStep)
+        }
+        elseif ($Method -ceq 'verify_lab') {
+            $null=$shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlDeployment.ps1')).
+                AddParameter('Mode','VerifyLab').AddParameter('SourceOperationId',$SourceOperationId)
+        }
+        elseif ($Method -cin @('prepare_lab_replacement','replace_lab')) {
+            $null = $shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlDeployment.ps1')).
+                AddParameter('Mode', $(if ($Method -ceq 'replace_lab') { 'ReplaceLab' } else { 'PrepareLab' }))
+            if ($Method -ceq 'replace_lab') { $null = $shell.AddParameter('PlanId',$PlanId) }
+            else { $null = $shell.AddParameter('RetireVmIds',$RetireVmIds).AddParameter('Domain',$Domain).AddParameter('Prefix',$Prefix).AddParameter('SiteCode',$SiteCode).AddParameter('DeploymentProfile',$DeploymentProfile) }
+        }
+        elseif ($Method -ceq 'deploy_domain_member') {
+            $null = $shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlDeployment.ps1')).
+                AddParameter('Domain', $Domain).AddParameter('ComputerName', $ComputerName)
+            if ($ResumeOperationId -ne [guid]::Empty) { $null = $shell.AddParameter('ResumeOperationId', $ResumeOperationId) }
+        }
+        else {
+            $null = $shell.AddCommand((Join-Path $State.PackagePath 'Invoke-ControlOperation.ps1')).
+                AddParameter('Action', $Method).AddParameter('VmId', $VmId)
+            if ($Method -ceq 'delete_vm') { $null = $shell.AddParameter('CreationOperationId', $CreationOperationId) }
+        }
+        $null = $shell.AddParameter('RequestId', $OperationId).AddParameter('ClientSid', $State.ClientSid).AddParameter('PackageHash', $State.PackageHash)
         $async = $shell.BeginInvoke()
         return [pscustomobject]@{ Id = $OperationId.ToString('D'); Shell = $shell; Async = $async }
     }
@@ -218,16 +452,44 @@ function Stop-MemLabsControlWorker {
     return [pscustomobject]@{ state = 'Stopping'; journalOperationId = $result.OperationId }
 }
 
+function Get-MemLabsControlOperationProgress {
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][guid]$OperationId)
+
+    $paths = Get-MemLabsControlPaths -ClientSid $State.ClientSid
+    $progressPath = Join-Path $paths.RuntimeRoot ("Deployments\$($OperationId.ToString('D'))\progress.json")
+    if (Test-Path -LiteralPath $progressPath) {
+        return (Get-Content -LiteralPath $progressPath -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop)
+    }
+    return $null
+}
+
 function Invoke-MemLabsControlDispatch {
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Method, [Collections.IDictionary]$Arguments = @{})
 
     Assert-MemLabsControlArguments -Method $Method -Arguments $Arguments
     switch -CaseSensitive ($Method) {
         'status' {
+            $startedUtc = if ($State.Runtime.Contains('startFileTime')) {
+                [datetime]::FromFileTimeUtc([long]$State.Runtime.startFileTime)
+            }
+            else { $null }
+            $latest = if ($State.History.Count -gt 0) { $State.History[@($State.History.Keys)[-1]] } else { $null }
+            $progress = if ($null -ne $State.Active) { Get-MemLabsControlOperationProgress -State $State -OperationId $State.Active.Id } else { $null }
             return [pscustomobject]@{
-                state = $State.Runtime.state; version = '1.0.0'; packageHash = $State.PackageHash
+                state = $State.Runtime.state; version = '1.8.0'; packageHash = $State.PackageHash
+                hostName = [Environment]::MachineName
+                processId = $(if ($State.Runtime.Contains('pid')) { $State.Runtime.pid } else { $null })
+                startedUtc = $(if ($startedUtc) { $startedUtc.ToString('o') } else { $null })
+                uptimeSeconds = $(if ($startedUtc) { [long]([datetime]::UtcNow - $startedUtc).TotalSeconds } else { $null })
                 activeOperation = $State.Runtime.activeOperation
-                capabilities = @('inventory', 'start_vm', 'stop_vm', 'operation'); deploymentSupported = $false
+                progress = $progress
+                lastOperation = $latest
+                lastMcpActivity = $(if ($State.Runtime.Contains('lastMcpActivity')) { $State.Runtime.lastMcpActivity } else { $null })
+                requestCount = $(if ($State.Runtime.Contains('requestCount')) { $State.Runtime.requestCount } else { 0 })
+                capabilities = @('inventory', 'start_vm', 'stop_vm', 'operation', 'deploy_domain_member', 'delete_vm', 'diagnostics', 'prepare_lab_replacement', 'replace_lab', 'verify_lab', 'dp_staging_experiment') +
+                    $(if ($State.Runtime.Contains('guestCommandsSupported') -and $State.Runtime.guestCommandsSupported) { @('run_vm_command') } else { @() }) +
+                    $(if ($State.Runtime.Contains('checkpointSetsSupported') -and $State.Runtime.checkpointSetsSupported) { @('vm_checkpoint_set') } else { @() })
+                deploymentSupported = $(if ($State.Runtime.Contains('deploymentSupported')) { $State.Runtime.deploymentSupported } else { $false })
             }
         }
         'shutdown' {
@@ -236,9 +498,20 @@ function Invoke-MemLabsControlDispatch {
         }
         'operation' {
             $operationId = ([guid]$Arguments.operationId).ToString('D')
-            if ($null -ne $State.Active -and $State.Active.Id -eq $operationId) { return [pscustomobject]@{ operationId = $operationId; state = 'Running' } }
+            if ($null -ne $State.Active -and $State.Active.Id -eq $operationId) {
+                $progress = Get-MemLabsControlOperationProgress -State $State -OperationId $operationId
+                return [pscustomobject]@{ operationId = $operationId; state = 'Running'; progress = $progress }
+            }
             if ($State.History.Contains($operationId)) { return $State.History[$operationId] }
+            if ($State.Runtime.Contains('dpExperimentSupported') -and $State.Runtime.dpExperimentSupported) {
+                $retained=Get-MemLabsControlRetainedDpOperation -ClientSid $State.ClientSid -OperationId $operationId
+                if ($null -ne $retained) { return $retained }
+            }
             throw 'Operation is unknown or no longer retained; consult the protected Live Ops journal.'
+        }
+        'diagnostics' {
+            $limit = if ($Arguments.Contains('limit')) { [int]$Arguments.limit } else { 10 }
+            return (Get-MemLabsControlOperationDiagnostics -State $State -OperationId $Arguments.operationId -Limit $limit)
         }
         'inventory' {
             if ($null -ne $State.Active) { throw 'Control is busy. Query status or the current operation before listing VMs.' }
@@ -249,6 +522,122 @@ function Invoke-MemLabsControlDispatch {
                     [pscustomobject]@{ vmId = $_.Id.ToString('D'); name = $_.Name; state = "$($_.State)"; memoryAssignedBytes = $_.MemoryAssigned; cpuUsage = $_.CPUUsage }
                 })
             return [pscustomobject]@{ items = $page; total = $vms.Count; nextOffset = $(if ($offset + $page.Count -lt $vms.Count) { $offset + $page.Count } else { $null }) }
+        }
+        'vm_checkpoint_set' {
+            if ($null -ne $State.Active) {throw 'Control is busy; no checkpoint operation was queued.'}
+            if (-not $State.Runtime.Contains('checkpointSetsSupported') -or -not $State.Runtime.checkpointSetsSupported) {
+                throw 'Checkpoint sets require an explicit protected-worker upgrade; no elevation fallback was attempted.'
+            }
+            $operationId=[guid]::NewGuid()
+            $State.Active=New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId -CheckpointRequest $Arguments
+            $State.Runtime.state='Busy'
+            $State.Runtime.activeOperation=[pscustomobject]@{operationId=$operationId.ToString('D');action=$Method;checkpointAction=$Arguments.action}
+            return [pscustomobject]@{operationId=$operationId.ToString('D');state='Running'
+                checkpointSetId=$(if ($Arguments.action -ceq 'Create') {$operationId.ToString('D')} else {$Arguments.checkpointSetId})}
+        }
+        'run_vm_command' {
+            if ($null -ne $State.Active) { throw 'Control is busy; no additional guest command was queued.' }
+            if (-not $State.Runtime.Contains('guestCommandsSupported') -or -not $State.Runtime.guestCommandsSupported) {
+                throw 'This worker does not support guest commands. Arrange an explicit protected-worker upgrade; no UAC fallback or worker restart was attempted.'
+            }
+            $vmId = [guid]$Arguments.vmId
+            $vm = Get-VM -Id $vmId -ErrorAction Stop
+            if ("$($vm.State)" -ne 'Running') { throw 'Guest PowerShell Direct requires a Running VM; power operations are separate.' }
+            $operationId = [guid]::NewGuid()
+            $State.Active = New-MemLabsControlOperationJob -State $State -Method $Method -VmId $vmId `
+                -OperationId $operationId -GuestRequest $Arguments
+            $State.Runtime.state = 'Busy'
+            $State.Runtime.activeOperation = [pscustomobject]@{
+                operationId=$operationId.ToString('D'); action=$Method; vmId=$vmId.ToString('D'); vmName=$vm.Name
+            }
+            return [pscustomobject]@{operationId=$operationId.ToString('D'); state='Running'; vmId=$vmId.ToString('D'); vmName=$vm.Name}
+        }
+        'deploy_domain_member' {
+            if ($null -ne $State.Active) { throw 'Control is busy; no additional deployment was queued.' }
+            if (-not $State.Runtime.Contains('deploymentSupported') -or -not $State.Runtime.deploymentSupported) {
+                throw 'The worker has no approved deployment release. Stop it and Start the updated control package before deploying.'
+            }
+            $resumeId = if ($Arguments.Contains('resumeOperationId')) { [guid]$Arguments.resumeOperationId } else { [guid]::Empty }
+            $plan = Get-MemLabsControlDomainMemberPlan -Domain $Arguments.domain -Name $Arguments.computerName `
+                -ClientSid $State.ClientSid -ResumeOperationId $resumeId
+            $operationId = [guid]::NewGuid()
+            $State.Active = New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId `
+                -Domain $Arguments.domain -ComputerName $Arguments.computerName -ResumeOperationId $resumeId
+            $State.Runtime.state = 'Busy'
+            $State.Runtime.activeOperation = [pscustomobject]@{
+                operationId = $operationId.ToString('D'); action = $Method; vmName = $plan.Name
+                domain = $plan.Domain; startedUtc = [datetime]::UtcNow.ToString('o')
+                resumeOperationId = $(if ($resumeId -ne [guid]::Empty) { $resumeId.ToString('D') } else { $null })
+            }
+            return [pscustomobject]@{ operationId = $operationId.ToString('D'); state = 'Running'; vmName = $plan.Name; domain = $plan.Domain }
+        }
+        { $_ -cin @('prepare_lab_replacement','replace_lab') } {
+            if ($null -ne $State.Active) { throw 'Control is busy; no lab preparation/replacement was queued.' }
+            if (-not $State.Runtime.Contains('deploymentSupported') -or -not $State.Runtime.deploymentSupported) { throw 'Start the approved deployment worker before preparing a lab replacement.' }
+            $operationId = [guid]::NewGuid()
+            if ($Method -ceq 'prepare_lab_replacement') {
+                $selectedLabProfile=if ($Arguments.Contains('profile')) { $Arguments.profile } else { 'StandalonePki2609' }
+                $State.Active = New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId `
+                    -RetireVmIds $Arguments.retireVmIds -Domain $Arguments.domain -Prefix $Arguments.prefix -SiteCode $Arguments.siteCode `
+                    -DeploymentProfile $selectedLabProfile
+                $domain = $Arguments.domain
+            }
+            else {
+                $prepared = Read-MemLabsControlLabPlan -ClientSid $State.ClientSid -PlanId $Arguments.planId -PackageHash $State.PackageHash
+                $selectedLabProfile=$prepared.Profile
+                $domain = $prepared.Configuration.vmOptions.domainName
+                $State.Active = New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId -PlanId $Arguments.planId
+            }
+            $State.Runtime.state = 'Busy'
+            $State.Runtime.activeOperation = [pscustomobject]@{
+                operationId=$operationId.ToString('D');action=$Method;domain=$domain
+                vmName=(Get-MemLabsControlLabProfileDefinition -DeploymentProfile $selectedLabProfile).Label;profile=$selectedLabProfile
+            }
+            return [pscustomobject]@{operationId=$operationId.ToString('D');state='Running';domain=$domain;profile=$selectedLabProfile}
+        }
+        'verify_lab' {
+            if ($null -ne $State.Active) { throw 'Control is busy; no existing-lab verification was queued.' }
+            if (-not $State.Runtime.Contains('deploymentSupported') -or -not $State.Runtime.deploymentSupported) { throw 'Start the approved deployment worker before verifying an existing lab.' }
+            $retained=Get-MemLabsControlRetainedDpLabPlan -ClientSid $State.ClientSid -SourceOperationId $Arguments.sourceOperationId
+            $operationId=[guid]::NewGuid()
+            $State.Active=New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId -SourceOperationId $Arguments.sourceOperationId
+            $State.Runtime.state='Busy'
+            $State.Runtime.activeOperation=[pscustomobject]@{
+                operationId=$operationId.ToString('D');action=$Method;sourceOperationId=$Arguments.sourceOperationId
+                domain=$retained.Plan.Configuration.vmOptions.domainName;profile=$retained.Plan.Profile;vmName='Read-only retained DP lab verification'
+            }
+            return [pscustomobject]@{operationId=$operationId.ToString('D');state='Running';sourceOperationId=$Arguments.sourceOperationId;vmChangesPerformed=$false}
+        }
+        'dp_staging_experiment' {
+            if ($null -ne $State.Active) { throw 'Control is busy; no DP experiment step was queued.' }
+            if (-not $State.Runtime.Contains('dpExperimentSupported') -or -not $State.Runtime.dpExperimentSupported) {
+                throw 'Explicitly start the updated protected worker before requesting a DP experiment.'
+            }
+            $operationId=[guid]::NewGuid()
+            $State.Active=New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId `
+                -ReferenceOperationId $Arguments.referenceOperationId -ExperimentStep $Arguments.step
+            $State.Runtime.state='Busy'
+            $State.Runtime.activeOperation=[pscustomobject]@{
+                operationId=$operationId.ToString('D');action=$Method;referenceOperationId=$Arguments.referenceOperationId
+                step=$Arguments.step;vmName='Guarded DP staging experiment'
+            }
+            return [pscustomobject]@{
+                operationId=$operationId.ToString('D');state='Running';step=$Arguments.step
+                referenceOperationId=$Arguments.referenceOperationId;fillerCapBytesPerFixture=2GB;payloadBytes=512MB
+            }
+        }
+        'delete_vm' {
+            if ($null -ne $State.Active) { throw 'Control is busy; no deletion was queued.' }
+            $plan = Get-MemLabsControlDeletionPlan -ClientSid $State.ClientSid -VmId $Arguments.vmId -CreationOperationId $Arguments.creationOperationId
+            $operationId = [guid]::NewGuid()
+            $State.Active = New-MemLabsControlOperationJob -State $State -Method $Method -OperationId $operationId `
+                -VmId $Arguments.vmId -CreationOperationId $Arguments.creationOperationId
+            $State.Runtime.state = 'Busy'
+            $State.Runtime.activeOperation = [pscustomobject]@{
+                operationId = $operationId.ToString('D'); action = $Method; vmId = $Arguments.vmId
+                vmName = $plan.Name; domain = $plan.Domain; creationOperationId = $Arguments.creationOperationId
+            }
+            return [pscustomobject]@{ operationId = $operationId.ToString('D'); state = 'Running'; vmName = $plan.Name }
         }
         { $_ -cin @('start_vm', 'stop_vm') } {
             if ($null -ne $State.Active) { throw 'Control is busy; no additional VM operation was queued.' }
@@ -270,14 +659,21 @@ function Complete-MemLabsControlOperation {
     $active = $State.Active
     try {
         $output = @($active.Shell.EndInvoke($active.Async))
-        if ($active.Shell.HadErrors -or $output.Count -ne 1 -or $output[0].success -isnot [bool]) {
+        $validEnvelope=$output.Count -eq 1 -and $null -ne $output[0] -and $output[0].success -is [bool]
+        $reportedFailure=$validEnvelope -and $output[0].success -eq $false -and $active.Shell.Streams.Error.Count -eq 0
+        if (-not $validEnvelope -or $active.Shell.Streams.Error.Count -gt 0 -or ($active.Shell.HadErrors -and -not $reportedFailure)) {
             $errorText = @($active.Shell.Streams.Error | ForEach-Object { $_.Exception.Message }) -join '; '
-            throw "Worker returned an invalid completion envelope. $errorText"
+            $types = @($output | ForEach-Object { $_.GetType().FullName }) -join ', '
+            throw "Worker returned an invalid completion envelope ($($output.Count) records; types: $types). $errorText"
         }
         $completion = $output[0]
     }
     catch { $completion = [pscustomobject]@{ success = $false; operationId = $active.Id; error = $_.Exception.Message } }
     finally { $active.Shell.Dispose() }
+    if ($State.Runtime.Contains('dpExperimentSupported') -and $State.Runtime.dpExperimentSupported -and
+        $State.Runtime.activeOperation.action -ceq 'dp_staging_experiment') {
+        $completion=Save-MemLabsControlDpTerminalOutcome -ClientSid $State.ClientSid -OperationId $active.Id -Completion $completion
+    }
     $State.History[$active.Id] = [pscustomobject]@{
         operationId = $active.Id; state = $(if ($completion.success) { 'Succeeded' } else { 'Failed' }); result = $completion
     }
@@ -316,7 +712,7 @@ function Get-MemLabsControlRuntime {
     if ($runtime.ownerSid -cne $ClientSid -or $runtime.pipeName -cne $paths.PipeName) { throw 'The protected runtime record belongs to a different endpoint.' }
     if ($runtime.state -eq 'Stopped') { return $null }
     if (-not (Test-MemLabsControlWorkerAlive -Runtime $runtime)) { return $null }
-    Assert-MemLabsControlPackage -Path $runtime.packagePath -Hash $runtime.packageHash
+    Assert-MemLabsControlPackage -Path $runtime.packagePath -Hash $runtime.packageHash -AllowCompatibleRelease
     return $runtime
 }
 
@@ -341,10 +737,13 @@ function Get-MemLabsControlFailure {
     $code = [string]$Exception.Data['FailureReason']
     $message = [string]$Exception.Data['SafeMessage']
     $remediation = [string]$Exception.Data['Remediation']
-    if (-not $code) { $code = 'StartupFailed' }
+    if (-not $code) { $code = if ($Phase -ceq 'Request') { 'RequestFailed' } else { 'StartupFailed' } }
     if (-not $message) { $message = $Exception.Message }
     if (-not $remediation) {
-        $remediation = 'Choose Diagnostics for the saved startup result. Correct the reported cause, then choose Retry; Back returns without changing VMs.'
+        $remediation = if ($Phase -ceq 'Request') {
+            'Check worker status, memlabs_get_operation and memlabs_get_diagnostics for the exact accepted operation ID; never replay an uncertain mutation. After client updates, reconnect only the unelevated MCP adapter. Ordinary requests never start, elevate or restart the worker. Installing changed privileged operations is separate explicit administrator maintenance.'
+        }
+        else { 'Choose Diagnostics for the saved startup result. Correct the reported cause, then choose Retry; Back returns without changing VMs.' }
     }
     return @{
         code = $code
@@ -365,7 +764,9 @@ function Invoke-MemLabsControlPipeExchange {
 }
 
 function Invoke-MemLabsControlRequest {
-    param([Parameter(Mandatory)][string]$Method, [Collections.IDictionary]$Arguments = @{}, [ValidateRange(100, 15000)][int]$TimeoutMilliseconds = 5000)
+    param([Parameter(Mandatory)][string]$Method, [Collections.IDictionary]$Arguments = @{},
+        [ValidateRange(100, 15000)][int]$TimeoutMilliseconds = 5000,
+        [ValidateSet('Local', 'MCP')][string]$ClientType = 'Local')
 
     Assert-MemLabsControlArguments -Method $Method -Arguments $Arguments
     $paths = Get-MemLabsControlPaths
@@ -374,9 +775,17 @@ function Invoke-MemLabsControlRequest {
         if ($Method -eq 'status') { return [pscustomobject]@{ state = 'Stopped'; message = 'Start Copilot/MCP Control from MemLabs Tools or Start-Control.ps1.' } }
         throw 'MemLabs Copilot Control is stopped. Start it explicitly; this client never elevates itself.'
     }
+    if ($Method -ceq 'run_vm_command' -and (-not $runtime.Contains('guestCommandsSupported') -or -not $runtime.guestCommandsSupported)) {
+        throw 'This protected worker requires an explicit upgrade for guest commands. No elevation, restart or direct-command fallback was attempted.'
+    }
+    if ($Method -ceq 'vm_checkpoint_set' -and (-not $runtime.Contains('checkpointSetsSupported') -or -not $runtime.checkpointSetsSupported)) {
+        throw 'Checkpoint sets require an explicit protected-worker upgrade. No UAC or direct-command fallback was attempted.'
+    }
     Initialize-MemLabsControlTransport
     $id = [guid]::NewGuid().ToString('D')
-    $request = @{ version = 1; id = $id; method = $Method; arguments = $Arguments } | ConvertTo-Json -Depth 8 -Compress
+    $envelope = @{ version = 1; id = $id; method = $Method; arguments = $Arguments }
+    if ($runtime.Contains('protocolFeatures') -and $runtime.protocolFeatures -ccontains 'clientType') { $envelope.clientType = $ClientType }
+    $request = $envelope | ConvertTo-Json -Depth 8 -Compress
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
             $text = Invoke-MemLabsControlPipeExchange -Paths $paths -Runtime $runtime -Request $request -TimeoutMilliseconds $TimeoutMilliseconds
@@ -388,7 +797,7 @@ function Invoke-MemLabsControlRequest {
             $transient = $cause -is [TimeoutException] -or $cause -is [IO.EndOfStreamException] -or
                 ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -in @(2, 109, 231, 232, 233)) -or
                 ($cause -is [IO.IOException] -and $cause -isnot [IO.InvalidDataException] -and ($cause.HResult -band 0xFFFF) -in @(109, 231, 232, 233))
-            if ($Method -cnotin @('status', 'inventory', 'operation') -or -not $transient -or $attempt -eq 3) { throw }
+            if ($Method -cnotin @('status', 'inventory', 'operation', 'diagnostics') -or -not $transient -or $attempt -eq 3) { throw }
             Start-Sleep -Milliseconds (100 * $attempt)
         }
     }
@@ -403,7 +812,8 @@ function Invoke-MemLabsControlRequest {
 }
 
 function New-MemLabsControlBootstrap {
-    param([Parameter(Mandatory)]$Package, [Parameter(Mandatory)][string]$ClientSid, [Parameter(Mandatory)][guid]$AttemptId)
+    param([Parameter(Mandatory)]$Package, [Parameter(Mandatory)][string]$ClientSid, [Parameter(Mandatory)][guid]$AttemptId,
+        [Collections.IDictionary]$DeploymentArchive)
 
     $common = @($Package.Files | Where-Object Name -eq 'Common.Control.ps1')[0]
     $installer = @($Package.Files | Where-Object Name -eq 'Install-Control.ps1')[0]
@@ -423,7 +833,8 @@ function New-MemLabsControlBootstrap {
     if ($errors.Count -gt 0) { throw $errors[0] }
     $helperNames = @(
         'Get-MemLabsControlPaths', 'Assert-MemLabsControlNoReparsePoint', 'Assert-MemLabsControlProtectedPath',
-        'New-MemLabsControlProtectedDirectory', 'Write-MemLabsControlJson', 'Assert-MemLabsControlPackage', 'Get-MemLabsControlFailure'
+        'New-MemLabsControlProtectedDirectory', 'Write-MemLabsControlJson', 'Assert-MemLabsControlPackage',
+        'Test-MemLabsControlWorkerAlive', 'Get-MemLabsControlFailure'
     )
     $helpers = foreach ($name in $helperNames) {
         $node = $ast.Find({
@@ -439,13 +850,15 @@ function New-MemLabsControlBootstrap {
         payload = @{
             clientSid = $ClientSid; hash = $Package.Hash; attemptId = $AttemptId.ToString('D')
             files = @($Package.Files | Select-Object Name, Path, Hash)
+            deploymentHash = $Package.Deployment.Hash
+            deployment = $DeploymentArchive
         }
     } | ConvertTo-Json -Depth 10 -Compress
     $bytes = [Text.Encoding]::UTF8.GetBytes($bundle)
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
     $stream = [IO.MemoryStream]::new()
     try {
-        $zip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionLevel]::SmallestSize, $true)
+        $zip = [IO.Compression.BrotliStream]::new($stream, [IO.Compression.CompressionLevel]::SmallestSize, $true)
         try { $zip.Write($bytes, 0, $bytes.Length) }
         finally { $zip.Dispose() }
         $compressed = [Convert]::ToBase64String($stream.ToArray())
@@ -464,7 +877,7 @@ try {
     $source = [IO.MemoryStream]::new([Convert]::FromBase64String('__COMPRESSED__'))
     $target = [IO.MemoryStream]::new()
     try {
-        $zip = [IO.Compression.GZipStream]::new($source, [IO.Compression.CompressionMode]::Decompress)
+        $zip = [IO.Compression.BrotliStream]::new($source, [IO.Compression.CompressionMode]::Decompress)
         try { $zip.CopyTo($target) } finally { $zip.Dispose() }
         $bytes = $target.ToArray()
     }
@@ -494,6 +907,7 @@ try {
 }
 finally { $env:PATH = $oldPath; $env:PSModulePath = $oldModules }
 '@
+    $loader=$loader -replace '(?m)^[ \t]+',''
     return $loader.Replace('__COMPRESSED__', $compressed).Replace('__HASH__', $hash)
 }
 

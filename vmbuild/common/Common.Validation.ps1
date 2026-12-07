@@ -441,6 +441,7 @@ function Test-ValidCmOptions {
                 IssuingCAVM     = ""
                 UseOfflineRoot  = $false
                 OfflineRootCAVM = ""
+                KeyLength       = $null
             }) -Force
         }
         if (-not $ConfigObject.pkiOptions.EnablePKI) {
@@ -1077,7 +1078,8 @@ function Test-ValidVmMemory {
 function Test-ValidVmDisks {
     param (
         [object] $VM,
-        [object] $ReturnObject
+        [object] $ReturnObject,
+        [object] $ConfigObject
     )
 
     if (-not $VM) {
@@ -1086,6 +1088,14 @@ function Test-ValidVmDisks {
 
     $vmName = $VM.vmName
     $vmRole = $VM.role
+    $smallFixture=$false
+    if ($ConfigObject -and $ConfigObject.PSObject.Properties['controlProfile'] -and $ConfigObject.controlProfile -ceq 'DpStaging2509Http') {
+        $fixtureNames=@('DPF','DPAUTO','DPG'|ForEach-Object{$ConfigObject.vmOptions.prefix+$_})
+        $smallFixture=$VM.vmName -cin $fixtureNames -and $VM.role -ceq 'DomainMember' -and $VM.operatingSystem -ceq 'Server 2025' -and
+            $VM.additionalDisks -and @($VM.additionalDisks.PSObject.Properties.Name).Count -eq 2 -and
+            $VM.additionalDisks.PSObject.Properties['F'] -and $VM.additionalDisks.PSObject.Properties['G'] -and
+            $VM.additionalDisks.F -ieq '2GB' -and $VM.additionalDisks.G -ieq '8GB'
+    }
 
     # Additional Disks
     if ($VM.additionalDisks) {
@@ -1110,7 +1120,8 @@ function Test-ValidVmDisks {
                 Add-ValidationMessage -Message "$vmRole Validation: [$vmName] contains invalid additional disks [$disks]; Specify desired size in GB; For example: 200GB" -ReturnObject $ReturnObject -Failure
             }
 
-            if ($size.ToUpperInvariant().EndsWith("GB") -and $([int]$size.ToUpperInvariant().Replace("GB", "")) -lt 10 ) {
+            $fixtureSize=$smallFixture -and (($_.Name -ceq 'F' -and $size -ieq '2GB') -or ($_.Name -ceq 'G' -and $size -ieq '8GB'))
+            if ($size.ToUpperInvariant().EndsWith("GB") -and $([int]$size.ToUpperInvariant().Replace("GB", "")) -lt 10 -and -not $fixtureSize) {
                 Add-ValidationMessage -Message "$vmRole Validation: [$vmName] contains invalid additional disks [$disks]; Disks must be larger than 10GB" -ReturnObject $ReturnObject -Failure
             }
 
@@ -2024,6 +2035,13 @@ function Test-Configuration {
         Test-ValidVmOptions -ConfigObject $deployConfig -ReturnObject $return
         Test-ValidStandaloneWsusHttps -ConfigObject $deployConfig -ReturnObject $return
 
+        $pkiKeyLength = $deployConfig.pkiOptions.KeyLength
+        if ($null -ne $pkiKeyLength -and
+            (($pkiKeyLength -isnot [int] -and $pkiKeyLength -isnot [long]) -or
+                $pkiKeyLength -notin @(2048, 3072, 4096))) {
+            Add-ValidationMessage -Message "PKI Validation: pkiOptions.KeyLength must be the number 2048, 3072, or 4096, or null to preserve the default key lengths." -ReturnObject $return -Failure
+        }
+
         Test-ValidMachineName $deployConfig.vmOptions.domainNetBiosName -ReturnObject $return
         # CM Options
         # ===========
@@ -2055,7 +2073,7 @@ function Test-Configuration {
             Test-ValidVmProcs -VM $vm -ReturnObject $return
 
             # Valid additionalDisks
-            Test-ValidVmDisks -VM $vm -ReturnObject $return
+            Test-ValidVmDisks -VM $vm -ReturnObject $return -ConfigObject $deployConfig
 
 
             if ($vm.Role -eq "Primary") {

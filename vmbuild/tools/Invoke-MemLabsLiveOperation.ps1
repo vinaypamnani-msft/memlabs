@@ -184,41 +184,37 @@ function Get-LiveOpsRepositoryState {
 
 function Test-LiveOpsConflictingCommandLine {
     param(
-        [AllowEmptyString()][string] $CommandLine,
-        [switch] $IsAncestor
+        [AllowEmptyString()][string] $CommandLine
     )
 
     $wrapperEntryPointPattern = '(?i)(^|\s)"?-(?:f|fi|fil|file)"?\s+(?:"[^"]*[\\/]Invoke-MemLabsLiveOperation\.ps1"|[^\s"'']*[\\/]Invoke-MemLabsLiveOperation\.ps1)(?=$|\s)'
     $commandModePattern = '(?i)(^|\s)"?[-/](?:c|co|com|comm|comma|comman|command)"?(?:\s|$)'
-    $entryPointPattern = '(?i)(^|[\s"''=;&|()])(?:[^\s"'']*[\\/])?(?:New-Lab\.ps1|Start-Test(?:\.ps1)?|Invoke-OvernightLocaleMatrix\.ps1|Invoke-MemLabsDeploymentChild\.ps1|Start-Phase(?:\.ps1)?)(?=$|[\s"'';,&|()])'
+    $entryPointPattern = '(?i)(^|[\s"''=;&|()])(?:[^\s"'']*[\\/])?(?:Start-Test(?:\.ps1)?|Invoke-OvernightLocaleMatrix\.ps1|Invoke-MemLabsDeploymentChild\.ps1|Start-Phase(?:\.ps1)?)(?=$|[\s"'';,&|()])'
+    $launcherPattern = '(?i)(^|[\s"''=;&|()])(?:[^\s"'']*[\\/])?New-Lab\.ps1(?=$|[\s"'';,&|()])'
     $encodedCommandPattern = '(?i)(^|\s)"?[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)"?(?:\s|$)'
-    $noExitPattern = '(?i)(^|\s)"?[-/]noexit"?(?=$|\s)'
     if (-not $CommandLine) { return $false }
-    if ($IsAncestor -and $CommandLine -match $noExitPattern) { return $false }
     if ($CommandLine -match $encodedCommandPattern) { return $true }
     $wrapperEntryPoint = [regex]::Match($CommandLine, $wrapperEntryPointPattern)
     $commandMode = [regex]::Match($CommandLine, $commandModePattern)
     if ($wrapperEntryPoint.Success -and (-not $commandMode.Success -or $wrapperEntryPoint.Index -lt $commandMode.Index)) { return $false }
-    return [bool]($CommandLine -match $entryPointPattern)
+    if ($CommandLine -match $entryPointPattern) { return $true }
+    foreach ($launcher in [regex]::Matches($CommandLine, $launcherPattern)) {
+        # Any arguments may bind a positional/abbreviated configuration or carry a splatted deployment.
+        $launcherArguments = ($CommandLine.Substring($launcher.Index + $launcher.Length) -split '[;&|]', 2)[0]
+        $launcherArguments = $launcherArguments -replace '^[\s"'']+|[\s"''})]+$', ''
+        if (-not [string]::IsNullOrWhiteSpace($launcherArguments)) { return $true }
+    }
+    return $false
 }
 
 function Get-LiveOpsConflictingProcesses {
     try {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-        $processById = @{}
-        foreach ($process in $processes) { $processById[[int]$process.ProcessId] = $process }
-        $ancestorIds = [Collections.Generic.HashSet[int]]::new()
-        $currentId = [int]$PID
-        while ($processById.ContainsKey($currentId)) {
-            $parentId = [int]$processById[$currentId].ParentProcessId
-            if ($parentId -le 0 -or -not $ancestorIds.Add($parentId)) { break }
-            $currentId = $parentId
-        }
         return @($processes |
                 Where-Object {
                     $_.Name -in @('pwsh.exe', 'powershell.exe') -and
                     $_.ProcessId -ne $PID -and
-                    (Test-LiveOpsConflictingCommandLine -CommandLine $_.CommandLine -IsAncestor:$ancestorIds.Contains([int]$_.ProcessId))
+                    (Test-LiveOpsConflictingCommandLine -CommandLine $_.CommandLine)
                 } |
                 Select-Object ProcessId, CreationDate, CommandLine)
     }
@@ -317,6 +313,7 @@ if ($Mode -eq 'Destructive' -and ([string]::IsNullOrWhiteSpace($ExpectedLoss) -o
 
 $null = New-Item -Path $coordinationRoot -ItemType Directory -Force
 $leasePath = Join-Path $coordinationRoot 'mutation.lock'
+$nativeActivityPath = Join-Path $coordinationRoot 'native-deployments.lock'
 $journalPath = Join-Path $coordinationRoot 'operations.jsonl'
 $operationId = [guid]::NewGuid().ToString('N')
 $handoffToken = if ($Mode -ne 'Observe') { [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N') } else { '' }
@@ -353,6 +350,7 @@ $owner = [ordered]@{
 Write-LiveOpsJournal -Path $journalPath -Record ([ordered]@{ Event = 'Requested'; TimeUtc = $startedUtc.ToString('o'); Owner = $owner })
 
 $leaseStream = $null
+$nativeActivityStream = $null
 $operationSucceeded = $false
 $beforeState = $null
 $afterState = $null
@@ -375,9 +373,25 @@ try {
                 $conflictingProcessIds = @($conflictingProcesses | Select-Object -ExpandProperty ProcessId)
                 $summary = @($conflictingProcesses | ForEach-Object { "PID $($_.ProcessId)" }) -join ', '
                 $failureReason = 'ActiveProcessConflict'
-                $safeFailureMessage = "Host coordination is blocked by another MemLabs or encoded PowerShell process ($summary)."
-                $remediation = 'Wait for those operations to finish, or close only their idle MemLabs windows, then choose Retry. Do not terminate an active deployment.'
+                $safeFailureMessage = "Host coordination is blocked by an explicitly invoked MemLabs workload or unclassified encoded PowerShell process ($summary)."
+                $remediation = 'Inspect the identified workload and wait for active operations to finish. Idle MemLabs launcher windows are allowed; do not terminate an active deployment or remove its lease.'
                 throw "Active MemLabs process(es) detected ($summary); mutation coordination is required before proceeding."
+            }
+        }
+
+        if ($CoordinationScope -eq 'LabState') {
+            $failureReason = 'NativeActivityLeaseAccessFailed'
+            $safeFailureMessage = 'Native deployment activity could not be coordinated safely.'
+            $remediation = 'Check access to the Live Ops coordination directory. Do not remove activity locks or weaken permissions.'
+            try {
+                $nativeActivityStream = [IO.File]::Open($nativeActivityPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+            }
+            catch [IO.IOException] {
+                if (($_.Exception.HResult -band 0xffff) -notin @(32, 33)) { throw }
+                $failureReason = 'NativeDeploymentActive'
+                $safeFailureMessage = 'A native MemLabs startup or deployment is active; coordinated lab mutation cannot overlap it.'
+                $remediation = 'Wait for native deployment work to finish before retrying. Idle menus and parallel native deployments are allowed; do not remove locks or terminate their owners.'
+                throw 'Native MemLabs activity owns the shared deployment gate.'
             }
         }
 
@@ -548,6 +562,14 @@ catch {
     throw $correlatedException
 }
 finally {
+    $nativeActivityDisposeErrorType = $null
+    if ($nativeActivityStream) {
+        try { $nativeActivityStream.Dispose() }
+        catch { $nativeActivityDisposeErrorType = $_.Exception.GetType().FullName }
+    }
+    if ($correlatedException -and $nativeActivityDisposeErrorType) {
+        $correlatedException.Data['NativeActivityLeaseDisposeErrorType'] = $nativeActivityDisposeErrorType
+    }
     if ($leaseStream) {
         $leaseReleaseErrorType = $null
         $leaseDisposeErrorType = $null
@@ -583,7 +605,7 @@ finally {
             $correlatedException.Data['LeaseReleaseJournalErrorType'] = $leaseReleaseErrorType
             $correlatedException.Data['LeaseDisposeErrorType'] = $leaseDisposeErrorType
         }
-        elseif ($leaseReleaseErrorType -or $leaseDisposeErrorType) {
+        elseif ($leaseReleaseErrorType -or $leaseDisposeErrorType -or $nativeActivityDisposeErrorType) {
             $releaseException = New-Object InvalidOperationException(
                 "Live operation completed, but lease release recording failed. OperationId=$operationId JournalPath=$journalPath"
             )
@@ -593,6 +615,7 @@ finally {
             $releaseException.Data['OperationSucceeded'] = $operationSucceeded
             $releaseException.Data['LeaseReleaseJournalErrorType'] = $leaseReleaseErrorType
             $releaseException.Data['LeaseDisposeErrorType'] = $leaseDisposeErrorType
+            $releaseException.Data['NativeActivityLeaseDisposeErrorType'] = $nativeActivityDisposeErrorType
             throw $releaseException
         }
     }

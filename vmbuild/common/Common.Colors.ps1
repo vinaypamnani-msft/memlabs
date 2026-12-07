@@ -22,7 +22,7 @@ function Set-BackgroundImage {
         [bool] $InJob = $false
     )
     
-    if ($InJob) {
+    if ($InJob -or $env:MEMLABS_AUTOMATION -eq '1') {
         return
     }
     if (-not (Test-Path $file)) {

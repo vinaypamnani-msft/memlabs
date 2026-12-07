@@ -141,10 +141,13 @@ in [Common.NewMenu.ps1](../../common/Common.NewMenu.ps1).
 ### Mouse mode
 
 The main-menu `M` option toggles mouse support and remembers the preference in
-the MemLabs cache. When enabled:
+the MemLabs cache. Unlike temporary cache entries, this preference does not
+expire during startup cleanup. When enabled:
 
 - moving the pointer highlights a row;
-- the first click focuses/highlights and a second click activates;
+- after refocusing the terminal, the first left- or right-click is ignored,
+  even if the pointer is already over a highlighted row;
+- clicking an unhighlighted row highlights it; clicking a highlighted row activates it;
 - the wheel changes pages;
 - right-click acts as Back;
 - holding Shift temporarily permits native terminal text selection.
@@ -734,6 +737,7 @@ owns this menu.
 |---|---|---|---|---|
 | `1` | EnablePKI | `false` | Toggles CA infrastructure. Enabling defaults `IssuingCAVM` to the first DC; disabling clears CA references, offline root, and CM `UsePKI`. Disabling is blocked while standalone WSUS HTTPS depends on it. | Deploy certificates even without ConfigMgr. |
 | `2` | IssuingCA; when EnablePKI | First DC | Selects an eligible DC/domain server; `N` creates `ISSUINGCA`. | Place the Enterprise Issuing CA. |
+| `5` | KeyLength; when EnablePKI | Default | Selects Default, 2048, 3072, or 4096 RSA bits for new certificates. | Test larger RSA keys throughout the PKI. |
 | `3` | UseOfflineRoot; when EnablePKI | `false` | Toggles two-tier PKI. Enabling selects or auto-adds one StandaloneRootCA. | Keep the trust anchor offline after issuing the subordinate CA cert. |
 | `4` | OfflineRootCA; when UseOfflineRoot | Auto-created | Selects the root VM; `N` creates one. | Override the auto-selected offline root. |
 | `C` or `C1`, `C2`, ... | UsePKI for legacy root or each top-level CM site | `false` | Toggles HTTPS for that hierarchy and automatically enables CA infrastructure. | Move a specific CM hierarchy from EHTTP to PKI. |
@@ -744,6 +748,17 @@ means a particular ConfigMgr hierarchy uses that infrastructure for HTTPS. They
 are related but not identical. Only one StandaloneRootCA is allowed. The UI
 auto-adds/removes only root VMs tagged as auto-created; manually added root VMs
 are preserved.
+
+Set `pkiOptions.KeyLength` to the JSON number `3072` or `4096` (also supports
+`2048`) to use that RSA length for newly created root/issuing CA certificates,
+client autoenrollment, web/WSUS/PBIRS certificates, distribution-point client
+certificates, and MemLabs-created MP-replica SQL identity certificates. Template
+minimum key sizes and CA renewal policy use the selected length too.
+Omitting the setting or using `null` preserves the legacy defaults: 2048 bits,
+except for the 4096-bit offline root. Choose the length before deploying a
+fresh lab; changing it does not rotate existing CA keys or certificates.
+ConfigMgr/Windows-generated internal self-signed certificates are not controlled
+by this setting.
 
 ## Disk, tools, and host options
 
