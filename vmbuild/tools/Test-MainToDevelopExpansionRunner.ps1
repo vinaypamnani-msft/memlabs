@@ -1253,9 +1253,10 @@ Assert-Equal 'nocm|complete' ($failedRecoveryState.CompletedSteps -join ',') `
         }
         $script:ReadyProbeScript = $ScriptBlock
         $job = [pscustomobject]@{ State = $script:ReadyOutcome; CredentialUserName = $Credential.UserName }
-        $job | Add-Member ScriptMethod StopJobAsync { $script:ReadyStops++ }
         return $job
     }
+    function Request-MemLabsJobStop { param($Job) $script:ReadyStops++ }
+    function Test-MemLabsJobStopPending { param($Job) $false }
     function Wait-Job { param($Job, $Timeout) $script:ReadyTimeouts += $Timeout }
     function Receive-Job {
         param($Job, $ErrorAction)

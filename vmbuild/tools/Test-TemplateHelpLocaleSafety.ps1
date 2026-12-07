@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Exercises locale-neutral schema, ACL, and promotion diagnostics without live changes.
+    Exercises locale-neutral schema, guest principals, ACLs, and promotion diagnostics without live changes.
 #>
 [CmdletBinding()]
 param([string]$RootPath)
@@ -125,6 +125,116 @@ foreach ($case in @(
     . $groupCode
     Assert-Equal $case.Domain $isDomainAdmin "$($case.Name): domain-admin diagnostic"
     Assert-Equal $case.Enterprise $isEnterpriseAdmin "$($case.Name): enterprise-admin diagnostic"
+}
+
+function Get-SourceAst {
+    param([string]$Path)
+    $tokens = $null
+    $errors = $null
+    $sourceAst = [Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw "$Path has parser errors: $($errors.Message -join '; ')" }
+    return $sourceAst
+}
+
+$guestAst = Get-SourceAst -Path (Join-Path $RootPath 'common\Common.ScriptBlocks.ps1')
+$disableCommand = @($guestAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Disable-LocalUser'
+        }, $true))
+if ($disableCommand.Count -ne 1) { throw 'Cannot identify the pre-sysprep account operation.' }
+$guestBlock = $disableCommand[0].Parent
+while ($guestBlock -and $guestBlock -isnot [Management.Automation.Language.ScriptBlockExpressionAst]) {
+    $guestBlock = $guestBlock.Parent
+}
+$disableStatements = @($guestBlock.ScriptBlock.EndBlock.Statements | Where-Object {
+        $_.Extent.EndOffset -le $disableCommand[0].Extent.EndOffset
+    })
+$disableCode = [scriptblock]::Create(($disableStatements.Extent.Text -join "`n"))
+& {
+    function Get-LocalUser {
+        [CmdletBinding()]
+        param()
+        $script:LocalAccounts
+    }
+    function Disable-LocalUser {
+        [CmdletBinding()]
+        param([Security.Principal.SecurityIdentifier]$SID)
+        $script:DisabledSids.Add($SID.Value)
+    }
+    $rid500 = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111-222-333-500')
+    $script:DisabledSids = [Collections.Generic.List[string]]::new()
+    $script:LocalAccounts = @(
+        [pscustomobject]@{ Name = 'RenamedRoot'; SID = $rid500 },
+        [pscustomobject]@{
+            Name = 'Administrator'
+            SID = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111-222-333-1001')
+        }
+    )
+    & $disableCode
+    Assert-Equal $rid500.Value ($script:DisabledSids -join ',') 'sysprep disables RID 500, not the account with an English display name'
+    $script:LocalAccounts = @()
+    $script:DisabledSids.Clear()
+    $rejected = $false
+    try { & $disableCode }
+    catch { $rejected = $_.Exception.Message -like '*RID-500*' }
+    Assert-Equal $true $rejected 'missing RID-500 identity is reported rather than guessed'
+    Assert-Equal 0 $script:DisabledSids.Count 'failed identity lookup does not disable another account'
+}
+
+$aclRule = @($guestAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$rule' -and
+                $node.Right.Extent.Text -match 'FileSystemAccessRule' -and
+                $node.Right.Extent.Text -match 'ReadAndExecute'
+        }, $true))
+if ($aclRule.Count -ne 1) { throw 'Cannot locate the DSC-shortcut read-access rule.' }
+$aclStatements = @($aclRule[0].Parent.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $_.Left.Extent.Text -in @('$usersSid', '$rule') -and
+            $_.Extent.EndOffset -le $aclRule[0].Extent.EndOffset
+    })
+$aclCode = [scriptblock]::Create(($aclStatements.Extent.Text -join "`n") + "`n`$rule")
+$actualRule = & $aclCode
+Assert-Equal $true ($actualRule.IdentityReference -is [Security.Principal.SecurityIdentifier]) 'DSC read access uses a SID without localized name lookup'
+Assert-Equal 'S-1-5-32-545' $actualRule.IdentityReference.Value 'DSC read access remains scoped to the built-in Users group'
+$allowedRights = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+    [Security.AccessControl.FileSystemRights]::Synchronize
+Assert-Equal 0 ($actualRule.FileSystemRights -band (-bnot $allowedRights)) 'DSC read access gains no write or administrative permissions'
+
+$phaseAst = Get-SourceAst -Path (Join-Path $RootPath 'common\Common.Phases.ps1')
+$shareAssignment = @($phaseAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$shareScript'
+        }, $true))
+if ($shareAssignment.Count -ne 1) { throw 'Cannot locate the CM media share operation.' }
+$shareBlock = $shareAssignment[0].Right.Find({
+        param($node)
+        $node -is [Management.Automation.Language.ScriptBlockExpressionAst]
+    }, $true).ScriptBlock.GetScriptBlock()
+& {
+    function New-Item { [CmdletBinding()]param($Path, $ItemType, [switch]$Force) }
+    function Copy-Item { [CmdletBinding()]param($Path, $Destination, [switch]$Force) }
+    function Get-SmbShare { [CmdletBinding()]param($Name) }
+    function Remove-SmbShare { [CmdletBinding()]param($Name, [switch]$Force) throw 'Unexpected share removal.' }
+    function New-SmbShare {
+        [CmdletBinding()]
+        param($Name, $Path, [string[]]$ReadAccess)
+        $script:ShareGrants.Add($ReadAccess[0])
+        if ($script:ShareFallback -and $Path -eq 'C:\fixture\cm-media') { throw 'fixture read-only share unavailable' }
+    }
+    foreach ($fallback in @($false, $true)) {
+        $script:ShareFallback = $fallback
+        $script:ShareGrants = [Collections.Generic.List[string]]::new()
+        $result = & $shareBlock -ShareName 'CMCB' -Root 'C:\fixture\cm-media'
+        Assert-Equal $true ($result -like 'OK*') 'CM media sharing retains its direct and local-copy paths'
+        foreach ($grant in $script:ShareGrants) {
+            $actualSid = ([Security.Principal.NTAccount]::new($grant)).Translate(
+                [Security.Principal.SecurityIdentifier]).Value
+            Assert-Equal 'S-1-1-0' $actualSid 'CM media share grants the same world SID after target-local name resolution'
+        }
+    }
 }
 
 Write-Host "PASS -- $script:Assertions locale-safety assertions; no live identities, ACLs, or AD state changed."

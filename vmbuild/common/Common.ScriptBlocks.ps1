@@ -6003,12 +6003,12 @@ $global:VM_Config = {
                 if ($clusterMAC) {
                     $setStaticIP = {
                         param($targetIP, $targetMAC)
-                        $targetMAC = ($targetMAC -replace '-','').ToLower()
+                        $targetMAC = ($targetMAC -replace '-','').ToLowerInvariant()
                         # The heartbeat NIC is hot-added at the start of Phase 5, so the
                         # guest may take a few seconds to enumerate it. Retry up to ~30s.
                         $nic = $null
                         for ($findTry = 0; $findTry -lt 15; $findTry++) {
-                            $nic = Get-NetAdapter | Where-Object { ($_.MacAddress -replace '-','').ToLower() -eq $targetMAC }
+                            $nic = Get-NetAdapter | Where-Object { ($_.MacAddress -replace '-','').ToLowerInvariant() -eq $targetMAC }
                             if ($nic) { break }
                             Start-Sleep -Seconds 2
                         }
@@ -6111,7 +6111,12 @@ $global:VM_Config = {
                 #    during the specialize pass. If it actually disables the account
                 #    mid-execution, subsequent crypto operations fail with 0x5
                 #    (ACCESS_DENIED). Pre-disabling makes it a no-op.
-                Disable-LocalUser -Name "Administrator" -ErrorAction SilentlyContinue
+                $builtInAdmin = @(Get-LocalUser -ErrorAction Stop |
+                    Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' })
+                if ($builtInAdmin.Count -ne 1) {
+                    throw "Expected one local RID-500 account before sysprep; found $($builtInAdmin.Count)."
+                }
+                Disable-LocalUser -SID $builtInAdmin[0].SID -ErrorAction Stop
 
                 # 2. Disable Defender real-time protection. Defender can hold locks
                 #    on crypto stores during the specialize pass, contributing to
@@ -6777,8 +6782,9 @@ $global:VM_Config = {
                 $result = Invoke-VmCommand -VmName $currentItem.vmName -VmDomainName $domainName -ScriptBlock {
                     try {
                         # Grant Users read access to DSC configuration folders
-                        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                            'BUILTIN\Users', 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+                        $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+                        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                            $usersSid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
                         foreach ($folder in @(
                             'C:\Windows\System32\Configuration',
                             'C:\Windows\System32\Configuration\ConfigurationStatus'
@@ -8277,7 +8283,8 @@ $global:VM_Config = {
                             else {
                                 # Abandon, don't Remove: a worker still blocked inside PSDirect cannot be
                                 # stopped synchronously, and Remove-Job -Force would wait on it.
-                                try { $job.StopJobAsync() } catch { }
+                                try { Request-MemLabsJobStop -Job $job }
+                                catch { Write-Log "[Phase $Phase]: $node probe cancellation failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
                             }
                             $nodeProbeSw.Stop()
                             if ($null -eq $jobResult) {

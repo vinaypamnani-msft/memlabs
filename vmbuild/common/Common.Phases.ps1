@@ -347,7 +347,7 @@ function Wait-Phase2DcDscStart {
 # can still end up State=Failed when the runspace/transport Close that happens
 # AFTER the scriptblock returns times out. The usual trigger: an
 # Invoke-VmCommand -AsJob step inside the scriptblock timed out under
-# concurrent-boot load and was abandoned via StopJobAsync (Common.ps1) -- the
+# concurrent-boot load and was abandoned via asynchronous cancellation -- the
 # abandoned PSDirect pipeline never acknowledges cancellation, so closing the
 # parent runspace hits its 60s CancelTimeout and surfaces a
 # PSRemotingTransportException (ErrorCode 2106: "The client did not receive a
@@ -1137,6 +1137,8 @@ function Set-CmMediaMountAndShare {
     # from the DVD either way; setupdl writes REdist locally to C:\<CM>\REdist.
     $shareScript = {
         param($ShareName, $Root)
+        $readAccount = ([Security.Principal.SecurityIdentifier]::new('S-1-1-0')).Translate(
+            [Security.Principal.NTAccount]).Value
         New-Item -Path "C:\$ShareName\REdist" -ItemType Directory -Force | Out-Null
         try {
             $share = Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue
@@ -1145,7 +1147,7 @@ function Set-CmMediaMountAndShare {
                 $share = $null
             }
             if (-not $share) {
-                New-SmbShare -Name $ShareName -Path $Root -ReadAccess "Everyone" -ErrorAction Stop | Out-Null
+                New-SmbShare -Name $ShareName -Path $Root -ReadAccess $readAccount -ErrorAction Stop | Out-Null
             }
             return "OK: $ShareName -> $Root"
         }
@@ -1160,7 +1162,7 @@ function Set-CmMediaMountAndShare {
                 $share = $null
             }
             if (-not $share) {
-                New-SmbShare -Name $ShareName -Path $localRoot -ReadAccess "Everyone" -ErrorAction Stop | Out-Null
+                New-SmbShare -Name $ShareName -Path $localRoot -ReadAccess $readAccount -ErrorAction Stop | Out-Null
             }
             return "OK(local extadsch fallback): $ShareName -> $localRoot"
         }
@@ -3093,7 +3095,7 @@ DROP TABLE #memlabs_idxprobe;
             # by Phase 3.
             if ($null -eq $reservationRows) { $reservationRows = Get-AllDHCPReservationsIsolated }
             foreach ($r in $reservationRows) {
-                $normMac = (([string]$r.Mac) -replace '[-:]', '').ToUpper()
+                $normMac = (([string]$r.Mac) -replace '[-:]', '').ToUpperInvariant()
                 if ($normMac) {
                     $phaseDhcpReservationMap["$($r.ScopeId)|$normMac"] = [string]$r.Ip
                 }
@@ -3122,7 +3124,7 @@ DROP TABLE #memlabs_idxprobe;
             $macSet = @{}
             $byScopeMac = @{}
             foreach ($r in @(Get-AllDHCPReservationsIsolated)) {
-                $nm = (([string]$r.Mac) -replace '[-:]', '').ToUpper()
+                $nm = (([string]$r.Mac) -replace '[-:]', '').ToUpperInvariant()
                 if (-not $nm) { continue }
                 $macSet[$nm] = $true
                 $byScopeMac["$($r.ScopeId)|$nm"] = [string]$r.Ip
@@ -3395,7 +3397,7 @@ DROP TABLE #memlabs_idxprobe;
 
                 $hintMac = $null
                 if ($phaseVmMacMap.ContainsKey($currentItem.vmName)) {
-                    $hintMac = (([string]$phaseVmMacMap[$currentItem.vmName]) -replace '[-:]', '').ToUpper()
+                    $hintMac = (([string]$phaseVmMacMap[$currentItem.vmName]) -replace '[-:]', '').ToUpperInvariant()
                 }
 
                 $hintReservationIp = $null
@@ -3580,13 +3582,13 @@ function Get-JobWaitTargets {
     }
     if ($waitMatch.Success) {
         foreach ($w in ($waitMatch.Groups[1].Value -split ',')) {
-            $t = "$w".Trim().ToUpper()
+            $t = "$w".Trim().ToUpperInvariant()
             if ($t) { [void]$targets.Add($t) }
         }
     }
     $ownerMatch = [regex]::Match($StatusText, 'Setting up ConfigMgr\. \[([A-Za-z0-9\-]+)\]:')
     if ($ownerMatch.Success) {
-        $t = "$($ownerMatch.Groups[1].Value)".Trim().ToUpper()
+        $t = "$($ownerMatch.Groups[1].Value)".Trim().ToUpperInvariant()
         if ($t) { [void]$targets.Add($t) }
     }
     return $targets.ToArray()
@@ -3936,6 +3938,7 @@ function Wait-Phase {
 
         $FailRetry = 0
         do {
+            $null = Clear-MemLabsJobStopRequests
             # Begin synchronized output so Windows Terminal buffers all progress
             # bar redraws and paints them as a single frame (eliminates flicker).
             [Console]::Write("$esc[?2026h")
@@ -4000,9 +4003,10 @@ function Wait-Phase {
                         $dependentName = ("$($job.Name)" -split ' ')[0].ToUpperInvariant()
                         if (-not $failedVmNames.ContainsKey($dependentName)) { $failedVmNames[$dependentName] = Get-Date }
                         try { $jobs.Remove($job) } catch { }
-                        try { $job.StopJobAsync() }
+                        try { Request-MemLabsJobStop -Job $job }
                         catch { Write-Log "[Phase $Phase]: $($job.Name): asynchronous cancellation request failed: $($_.Exception.Message)" -Warning }
-                        if ($job.State -in @('Completed', 'Failed', 'Stopped')) {
+                        if ($job.State -in @('Completed', 'Failed', 'Stopped') -and
+                            -not (Test-MemLabsJobStopPending -Job $job)) {
                             try { Remove-Job $job -Force -ErrorAction Stop }
                             catch { Write-Log "[Phase $Phase]: $($job.Name): cancelled-job cleanup failed: $($_.Exception.Message)" -Warning }
                         }
@@ -4481,7 +4485,7 @@ function Wait-Phase {
                 # Count once per job based on worst severity seen
                 if ($worstLogLevel -ge 3) {
                     $return.Failed++
-                    try { $failedVmNames[("$jobName" -split ' ')[0].ToUpper()] = (Get-Date) } catch { }
+                    try { $failedVmNames[("$jobName" -split ' ')[0].ToUpperInvariant()] = (Get-Date) } catch { }
                 }
                 elseif ($worstLogLevel -ge 2) { $return.Warning++ }
                 elseif ($jobOutput) { $return.Success++ }
@@ -4567,7 +4571,7 @@ function Wait-Phase {
                 $stallHeartbeatLastUtc = [DateTime]::UtcNow
                 $phaseHeldMin = [Math]::Floor(((Get-Date) - $StartTime).TotalMinutes)
                 $hbRunningVms = @{}
-                foreach ($rj in $runningJobs) { $hbRunningVms[(("$($rj.Name)" -split ' ')[0].Trim().ToUpper())] = $true }
+                foreach ($rj in $runningJobs) { $hbRunningVms[(("$($rj.Name)" -split ' ')[0].Trim().ToUpperInvariant())] = $true }
                 foreach ($hbJob in $runningJobs) {
                     $hbEntry = $global:JobProgressHistory[$hbJob.Id]
                     if (-not $hbEntry -or -not $hbEntry.StatusSince) { continue }
@@ -4580,7 +4584,7 @@ function Wait-Phase {
                     # its own line here, so warning about its followers only crowds out the
                     # line that matters. (A wait on a VM that has FAILED is handled far above:
                     # the job is stopped outright, since it can never be satisfied.)
-                    $hbVm = ("$($hbJob.Name)" -split ' ')[0].Trim().ToUpper()
+                    $hbVm = ("$($hbJob.Name)" -split ' ')[0].Trim().ToUpperInvariant()
                     $hbBlockedBy = $null
                     foreach ($hbTarget in @(Get-JobWaitTargets -StatusText "$($hbEntry.Status)")) {
                         if ($hbTarget -ne $hbVm -and $hbRunningVms.ContainsKey($hbTarget)) { $hbBlockedBy = $hbTarget; break }

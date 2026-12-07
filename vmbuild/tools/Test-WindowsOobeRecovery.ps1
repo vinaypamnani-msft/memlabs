@@ -184,9 +184,15 @@ function New-FixtureJob {
     param($Output)
     $script:JobSequence++
     $job = [pscustomobject]@{ Id = $script:JobSequence; State = 'Completed'; Output = $Output }
-    $job | Add-Member ScriptMethod StopJobAsync { $script:AsyncStops++; if (-not $script:KeepStopping) { $this.State = 'Stopped' } }
     return $job
 }
+function Request-MemLabsJobStop {
+    param($Job)
+    $script:AsyncStops++
+    if (-not $script:KeepStopping) { $Job.State = 'Stopped' }
+}
+function Test-MemLabsJobStopPending { param($Job) $script:KeepStopping }
+function Clear-MemLabsJobStopRequests {}
 function Get-VM {
     param($Name, $Id, $ErrorAction)
     $script:VMReads++

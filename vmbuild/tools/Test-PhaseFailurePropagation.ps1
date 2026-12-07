@@ -7,6 +7,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $root 'common\Common.Jobs.ps1')
 $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
@@ -257,6 +258,18 @@ Write-Host 'PASS -- resume inventory, CM preflight, and phase-result failures st
     foreach ($name in @('Get-JobWaitTargets','Test-JobTransportCloseFalseFailure','Wait-Phase')) {
         . ([scriptblock]::Create((Get-TestFunction $name).Extent.Text))
     }
+    $previousCulture = [Globalization.CultureInfo]::CurrentCulture
+    try {
+        [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+        $waitTargets = @(Get-JobWaitTargets -StatusText 'Waiting on lab-site,lab-primary to Complete')
+        $ownerTargets = @(Get-JobWaitTargets -StatusText 'Setting up ConfigMgr. [lab-site]: installing')
+        Assert-True (($waitTargets -join ',') -ceq 'LAB-SITE,LAB-PRIMARY' -and
+            ($ownerTargets -join ',') -ceq 'LAB-SITE') `
+            'Dependency VM identifiers changed under Turkish casing rules.'
+    }
+    finally {
+        [Globalization.CultureInfo]::CurrentCulture = $previousCulture
+    }
     function Invoke-DependencyFailureFixture {
         [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'Common', Justification = 'The extracted production waiter reads the fixture logging context dynamically.')]
         [CmdletBinding()]
@@ -271,20 +284,35 @@ Write-Host 'PASS -- resume inventory, CM preflight, and phase-result failures st
                 PSBeginTime=Get-Date; PSEndTime=Get-Date
                 JobStateInfo=[pscustomobject]@{ Reason=[InvalidOperationException]::new('fixture transport close failure') }
             }
-            $job | Add-Member ScriptMethod StopJobAsync {
-                $state.Stops.Add($this.Name)
-                $this.State = if ($Mode -eq 'RunningFailurePendingStop') { 'Stopping' } else { 'Stopped' }
-            }
             $job
         }
         $failure = [pscustomobject]@{ Text='Primary setup reported a terminal failure; collecting diagnostics'; LogLevel=3; ForegroundColor='Red' }
         $sourceState = if ($Mode -eq 'FailedJob') { 'Failed' } else { 'Running' }
         $sourceOutput = if ($Mode -eq 'FailedJob') { @() } else { @($failure) }
-        $source = New-FixtureJob 3 'FAB-PS1SITE [Primary]' $sourceState '' $sourceOutput
+        $source = New-FixtureJob 100003 'FAB-PS1SITE [Primary]' $sourceState '' $sourceOutput
         $cas = New-FixtureJob 1 'FAB-CS1SITE [CAS]' 'Running' `
             'Setting up ConfigMgr. Status: Waiting for Primary site PS1 (FAB-PS1SITE) to show up via Get-CMSiteSystemServer (26m elapsed)' @()
         $sql = New-FixtureJob 2 'FAB-CS1SQLAO1 [SQLAO]' 'Running' `
             "WaitForWorkflowReceipt: Waiting for ScriptWorkflow receipt on FAB-CS1SITE (elapsed=131.7m, expected='current', completed='<missing>')" @()
+        $actualWaiters = @()
+        if ($Mode -eq 'RunningFailureRealJobs') {
+            $casStatus = $cas.Status
+            $sqlStatus = $sql.Status
+            $cas = Microsoft.PowerShell.Core\Start-Job -Name $cas.Name -ScriptBlock { Start-Sleep -Seconds 30 }
+            $sql = Microsoft.PowerShell.Core\Start-Job -Name $sql.Name -ScriptBlock { Start-Sleep -Seconds 30 }
+            $cas | Add-Member NoteProperty Status $casStatus
+            $sql | Add-Member NoteProperty Status $sqlStatus
+            $actualWaiters = @($cas, $sql)
+        }
+        else {
+            function Request-MemLabsJobStop {
+                param($Job)
+                $state.Stops.Add($Job.Name)
+                $Job.State = if ($Mode -eq 'RunningFailurePendingStop') { 'Stopping' } else { 'Stopped' }
+            }
+            function Test-MemLabsJobStopPending { param($Job) $Job.State -eq 'Stopping' }
+            function Clear-MemLabsJobStopRequests {}
+        }
         $independent = New-FixtureJob 4 'FAB-OTHER [DomainMember]' 'Completed' '' @(
             [pscustomobject]@{ Text='Independent work completed'; LogLevel=1; ForegroundColor='Green' }
         )
@@ -318,18 +346,40 @@ Write-Host 'PASS -- resume inventory, CM preflight, and phase-result failures st
         }
         $Common=[pscustomobject]@{ LogPath='C:\fixture\VMBuild.log'; PS7=$false }
         $global:BuildStats=$null
-        $result = @(Wait-Phase -Phase 8 -Jobs $jobs)
-        Assert-True ($result.Count -eq 1 -and $result[0].Failed -eq 3 -and $result[0].Success -eq 1 -and
-            $result[0].Crashed.Count -eq 0 -and $jobs.Count -eq 0) "$Mode lost failure accounting, independent work, or phase completion."
-        Assert-True (($state.Stops -join ',') -eq 'FAB-CS1SITE [CAS],FAB-CS1SQLAO1 [SQLAO]') `
-            "$Mode did not stop the actual dependent chain, or stopped source diagnostic collection."
-        if ($Mode -like 'RunningFailure*') {
-            Assert-True ($state.Polls -le 4) 'Terminal source output was not propagated while its diagnostics were still collecting.'
+        try {
+            $result = @(Wait-Phase -Phase 8 -Jobs $jobs)
+            Assert-True ($result.Count -eq 1 -and $result[0].Failed -eq 3 -and $result[0].Success -eq 1 -and
+                $result[0].Crashed.Count -eq 0 -and $jobs.Count -eq 0) "$Mode lost failure accounting, independent work, or phase completion."
+            if ($actualWaiters.Count) {
+                $stopped = @(Microsoft.PowerShell.Core\Wait-Job -Job $actualWaiters -Timeout 5)
+                Assert-True ($stopped.Count -eq 2 -and
+                    @($actualWaiters | Where-Object State -ne 'Stopped').Count -eq 0 -and
+                    ($state.Logs -join '; ') -notmatch 'asynchronous cancellation request failed') `
+                    'Actual PSRemotingJob waiters were not cancelled through a supported API.'
+            }
+            else {
+                Assert-True (($state.Stops -join ',') -eq 'FAB-CS1SITE [CAS],FAB-CS1SQLAO1 [SQLAO]') `
+                    "$Mode did not stop the actual dependent chain, or stopped source diagnostic collection."
+            }
+            if ($Mode -like 'RunningFailure*') {
+                Assert-True ($state.Polls -le 4) 'Terminal source output was not propagated while its diagnostics were still collecting.'
+            }
+        }
+        finally {
+            foreach ($request in @($global:MemLabsJobStopRequests | Where-Object { $_.Job -in $actualWaiters })) {
+                Assert-True ($request.Task.Wait(10000)) 'Owned native cancellation did not complete before cleanup.'
+            }
+            foreach ($ownedJob in $actualWaiters) {
+                Microsoft.PowerShell.Core\Stop-Job -Job $ownedJob -ErrorAction Stop
+                Microsoft.PowerShell.Core\Remove-Job -Job $ownedJob -Force -ErrorAction Stop
+            }
+            $null = Clear-MemLabsJobStopRequests
         }
     }
     Invoke-DependencyFailureFixture RunningFailure
     Invoke-DependencyFailureFixture RunningFailurePendingStop
     Invoke-DependencyFailureFixture FailedJob
+    Invoke-DependencyFailureFixture RunningFailureRealJobs
 }
 & {
     $cleanupSelection = @($newLabAst.FindAll({

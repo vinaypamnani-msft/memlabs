@@ -1147,6 +1147,12 @@
             }
         }
 
+        PendingReboot ConfigMgrSetupPrerequisites {
+            Name      = 'ConfigMgrSetupPrerequisites'
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[PendingReboot]ConfigMgrSetupPrerequisites"
+
         WriteStatus RunScriptWorkflow {
             DependsOn = $nextDepend
             Status    = "Setting up ConfigMgr. Waiting for workflow to begin."

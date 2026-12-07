@@ -90,6 +90,7 @@ if (-not $RepositoryRoot) {
 }
 . (Join-Path $PSScriptRoot 'Common.TestHistory.ps1')
 . (Join-Path $PSScriptRoot 'Common.MaintenanceQualification.ps1')
+. (Join-Path $PSScriptRoot '..\common\Common.Jobs.ps1')
 $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 $pwshPath = Join-Path $PSHOME 'pwsh.exe'
 $script:ChildLauncherPath = Join-Path $PSScriptRoot 'Invoke-PinnedChildScript.ps1'
@@ -1076,12 +1077,13 @@ function Wait-CrossRevisionRetainedVmReady {
                 }
                 finally {
                     if ($probeJob) {
-                        if ("$($probeJob.State)" -in @('Completed', 'Failed')) {
+                        if ("$($probeJob.State)" -in @('Completed', 'Failed', 'Stopped') -and
+                            -not (Test-MemLabsJobStopPending -Job $probeJob)) {
                             Remove-Job -Job $probeJob -Force -ErrorAction Stop
                         }
                         else {
                             # Preserve the object for late transport callbacks.
-                            $probeJob.StopJobAsync()
+                            Request-MemLabsJobStop -Job $probeJob
                         }
                     }
                 }

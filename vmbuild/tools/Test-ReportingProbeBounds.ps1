@@ -296,8 +296,7 @@ $job = [pscustomobject]@{
     HasMoreData = $true; PSBeginTime = (Get-Date); PSEndTime = $null
     JobStateInfo = [pscustomobject]@{ Reason = $null }
 }
-$stopJob = { $transport.StopRequested = $true }.GetNewClosure()
-$job | Add-Member ScriptMethod StopJobAsync $stopJob
+function Request-MemLabsJobStop { param($Job) $transport.StopRequested = $true }
 function Write-Log {
     param($Text, [switch]$LogOnly, [switch]$Failure, [switch]$Warning, [switch]$Verbose)
     $transport.Logs.Add("$Text")

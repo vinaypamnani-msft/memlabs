@@ -1624,7 +1624,7 @@ finally {
     }
 
     # Stop running jobs with live progress. Kill child processes early to
-    # avoid Remove-Job -Force blocking for 10+ seconds per stuck job.
+    #    avoid Remove-Job -Force blocking for 10+ seconds per stuck job.
     $null = Write-PowerShellJobLeakDiag -Context 'before end-of-run job cleanup' -Quiet
     # PSEventJob entries are engine-event subscriptions (the log flush-on-exit
     # handler), not build work. Stopping and force-removing them tears down the
@@ -1646,7 +1646,7 @@ finally {
 
     if ($totalJobs -gt 0) {
         # 1) Kill child pwsh.exe processes immediately — this is what actually
-        #    unblocks stuck PSDirect/WMI I/O. Do it before StopJobAsync so
+        #    unblocks stuck PSDirect/WMI I/O. Do it before requesting cancellation so
         #    the async stop finds the process already gone.
         if ($showJobProgress) { Write-Host -NoNewline "`r${blankLine}`rStopping $totalJobs job(s): killing child processes... ($(& $showElapsed)s)" }
         try {
@@ -1661,7 +1661,8 @@ finally {
 
         # 2) Signal all jobs to stop (fast — processes are already dead)
         foreach ($job in $runningJobs) {
-            try { $job.StopJobAsync() } catch { }
+            try { Request-MemLabsJobStop -Job $job }
+            catch { Write-Log "Job '$($job.Name)' cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
         }
 
         # 3) Wait-Job actively checks child process status and transitions
@@ -1672,12 +1673,17 @@ finally {
         $null = $runningJobs | Wait-Job -Timeout 10 -ErrorAction SilentlyContinue
     }
 
-    # 4) Remove EVERY job, running or not. Unconditional: a job left in the table
-    #    keeps its output (and any PSDirect session objects in it) referenced.
+    $null = Clear-MemLabsJobStopRequests
+    # A live stop operation still owns the job even if its state is already terminal.
     $remaining = @(Get-Job | Where-Object { $_ -isnot [System.Management.Automation.PSEventJob] })
     if ($remaining.Count -gt 0) {
         if ($showJobProgress -and $totalJobs -gt 0) { Write-Host -NoNewline "`r${blankLine}`rRemoving $($remaining.Count) job(s)... ($(& $showElapsed)s)" }
         foreach ($job in $remaining) {
+            if ($job.State -notin @('Completed', 'Failed', 'Stopped') -or
+                (Test-MemLabsJobStopPending -Job $job)) {
+                Write-Log "Job '$($job.Name)' still has active or nonterminal work; retaining it instead of blocking or disposing it during cancellation." -Warning
+                continue
+            }
             Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
         }
     }

@@ -1,3 +1,5 @@
+. (Join-Path $PSScriptRoot '..\common\Common.Jobs.ps1')
+
 function Resolve-MemLabsOobeRepairCredential {
     param([pscredential]$GuestCredential)
 
@@ -57,7 +59,7 @@ function Wait-MemLabsOobeRepairJob {
             $exception = [TimeoutException]::new("$Operation exceeded ${TimeoutSeconds}s. Its outcome must be treated as unknown; no automatic retry is safe.")
             $exception.Data['OobeRepairIndeterminate'] = $true
             $exception.Data['JobId'] = $Job.Id
-            try { $null = $Job.StopJobAsync() }
+            try { Request-MemLabsJobStop -Job $Job }
             catch { Write-Warning "$Operation cancellation could not be requested: $($_.Exception.Message)" }
             $stopped = Wait-Job -Job $Job -Timeout 5 -ErrorAction Stop
             if (-not $stopped) { Write-Warning "Owned job $($Job.Id) is still stopping and was not disposed." }
@@ -72,13 +74,15 @@ function Wait-MemLabsOobeRepairJob {
     catch {
         if ("$($Job.State)" -notin @('Completed', 'Failed', 'Stopped')) {
             $_.Exception.Data['OobeRepairIndeterminate'] = $true
-            try { $null = $Job.StopJobAsync() }
+            try { Request-MemLabsJobStop -Job $Job }
             catch { Write-Warning "$Operation cancellation failed: $($_.Exception.Message)" }
         }
         throw
     }
     finally {
-        if ("$($Job.State)" -in @('Completed', 'Failed', 'Stopped')) {
+        $null = Clear-MemLabsJobStopRequests
+        if ("$($Job.State)" -in @('Completed', 'Failed', 'Stopped') -and
+            -not (Test-MemLabsJobStopPending -Job $Job)) {
             try { Remove-Job -Job $Job -Force -ErrorAction Stop }
             catch { Write-Warning "$Operation job cleanup failed: $($_.Exception.Message)" }
         }

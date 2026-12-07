@@ -566,6 +566,10 @@ qualifies maintenance as part of the pinned main-A / develop-B+ cycle:
   credential across polls, even if the deadline interrupts the final credential
   pass. The runner regression exercises this boundary with a controlled clock
   and executes the guest identity probe in Windows PowerShell 5.1.
+  General `Get-VmSession` connections do not guess an English built-in
+  administrator name. Callers must supply the intended account name, including
+  renamed or localized built-in accounts; configured bootstrap credentials and
+  domain-identity restrictions remain unchanged.
 - The host publishes and verifies the workflow RunId before launching DSC, not
   after a potentially long-running start call. Phase 8/9 cannot start without
   that verified identity. Workflow failures publish an atomic, RunId-bound
@@ -1454,6 +1458,17 @@ preserved. This does not terminate the parent test harness or any lab VM.
 
 Validate with `vmbuild\tools\Test-OrphanRunspaceCleanup.ps1`.
 
+### Phase 8 ConfigMgr prerequisite reboot
+
+CAS and Primary nodes check `PendingReboot` after their prerequisite installers
+and before launching `ScriptWorkflow`. The existing DSC LCM owns the reboot and
+configuration resume; no reboot flags are deleted and a node without pending
+servicing work is not rebooted by this check. This prevents setup from spending
+both attempts on a `Pending system restart` prerequisite failure. The existing
+partial-install/database safeguards still apply when resuming an earlier failure.
+
+Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1`.
+
 ### Phase 8 ConfigMgr proxy scope
 
 ConfigMgr proxy enable/disable runs against the connected site's systems only.
@@ -2159,6 +2174,12 @@ The host recognizes the actual VM in `Waiting for Primary site ... (<VM>)`,
 registers terminal output while the source worker is still collecting evidence,
 and propagates cancellation through dependent receipt waits. Cancellation is
 requested asynchronously so remoting close cannot hold the phase monitor.
+The shared requester dispatches the public `Job.StopJob()` method through a CLR
+delegate on the thread pool: `PSRemotingJob` does not expose `StopJobAsync`.
+Pending requests retain their job objects until the stop call finishes, even if
+the job state becomes terminal first. Cancellation errors are reported by the
+cleanup pass, and active cancellation is never force-disposed. Real remoting-job
+and blocked-stop fixtures are covered by `vmbuild\tools\Test-JobCancellation.ps1`.
 Unrelated workers and the original failing worker's diagnostic capture are not
 cancelled by this dependency-only path. End-of-run worker cleanup includes jobs
 already in `Stopping` state.

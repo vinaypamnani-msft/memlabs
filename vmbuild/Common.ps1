@@ -1340,8 +1340,8 @@ function Get-File {
     # ---- Build transfer arguments ----
     $destinationFile = Split-Path $Destination -Leaf
     $isVhdxCopy = ($Action -eq "Copying") -and (
-        ($Source -is [string] -and $Source.ToLower().EndsWith(".vhdx")) -or
-        ($Destination -is [string] -and $Destination.ToLower().EndsWith(".vhdx"))
+        ($Source -is [string] -and $Source.ToLowerInvariant().EndsWith(".vhdx")) -or
+        ($Destination -is [string] -and $Destination.ToLowerInvariant().EndsWith(".vhdx"))
     )
 
     $HashArguments = @{
@@ -2006,8 +2006,9 @@ function Copy-ItemSafe {
                 }
             }
             catch { }
-            try { $job.StopJobAsync() } catch { }
-            if ($job.State -ne 'Running') {
+            try { Request-MemLabsJobStop -Job $job }
+            catch { Write-Log "$VMName copy cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
+            if ($job.State -in @('Completed', 'Failed', 'Stopped') -and -not (Test-MemLabsJobStopPending -Job $job)) {
                 Write-VmJobLedger -Op 'disposed' -Job $job -VmName $VMName -DisplayName 'Copy-ItemSafe' -Detail 'reason=copy-timeout-terminal'
                 Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
             }
@@ -5332,7 +5333,7 @@ function Add-DHCPReservationIsolated {
     # during a run, and it only writes for MACs it is itself assigning.
     $purgeSkipped = $false
     if ($purgeMac -and $null -ne $KnownReservedMacs -and $null -ne $KnownReservedMacs['Macs']) {
-        $selfMac = ($Mac -replace '[-:]', '').ToUpper()
+        $selfMac = ($Mac -replace '[-:]', '').ToUpperInvariant()
         if (-not $KnownReservedMacs['Macs'].ContainsKey($selfMac)) {
             $purgeMac = $false
             $purgeSkipped = $true
@@ -5401,14 +5402,14 @@ function Add-DHCPReservationIsolated {
                     # == "MAC is attached to the switch named $scopeId". Membership
                     # is resolved lazily (only when a conflict must be adjudicated)
                     # so the common no-conflict path does no Get-VM enumeration.
-                    $ourMac = ($mac -replace '[-:]', '').ToLower()
+                    $ourMac = ($mac -replace '[-:]', '').ToLowerInvariant()
                     $switchMacs = $null
                     $resolveSwitchMacs = {
                         $m = @{}
                         try {
                             Get-VM | Get-VMNetworkAdapter -ErrorAction SilentlyContinue |
                                 Where-Object { $_.SwitchName -eq $scopeId -and $_.MacAddress -and $_.MacAddress -ne '000000000000' } |
-                                ForEach-Object { $m[($_.MacAddress -replace '[-:]', '').ToLower()] = $_.VMName }
+                                ForEach-Object { $m[($_.MacAddress -replace '[-:]', '').ToLowerInvariant()] = $_.VMName }
                         }
                         catch { }
                         $m
@@ -5435,7 +5436,7 @@ function Add-DHCPReservationIsolated {
                     try { $existing = & $findReservation $ip } catch { }
                     $msFind = [int]$swStage.ElapsedMilliseconds
                     if ($existing) {
-                        $existingMac = ($existing.ClientId -replace '[-:]', '').ToLower()
+                        $existingMac = ($existing.ClientId -replace '[-:]', '').ToLowerInvariant()
                         if ($existingMac -eq $ourMac) {
                             # Reservation already exists with our MAC -- idempotent success.
                             $notes.Add("already reserved to our MAC; left unchanged")
@@ -5460,7 +5461,7 @@ function Add-DHCPReservationIsolated {
                         $lease = $null
                         try { $lease = Get-DhcpServerv4Lease -IPAddress $ip -ErrorAction SilentlyContinue } catch { }
                         if ($lease) {
-                            $leaseMac = ($lease.ClientId -replace '[-:]', '').ToLower()
+                            $leaseMac = ($lease.ClientId -replace '[-:]', '').ToLowerInvariant()
                             if ($leaseMac -ne $ourMac) {
                                 if ($null -eq $switchMacs) { $swStage.Restart(); $switchMacs = & $resolveSwitchMacs; $msSwitch += [int]$swStage.ElapsedMilliseconds }
                                 $holder = if ($switchMacs.ContainsKey($leaseMac)) { "live switch member '$($switchMacs[$leaseMac])'" } else { 'a non-member client' }
@@ -5483,7 +5484,7 @@ function Add-DHCPReservationIsolated {
                     if (-not $verify) {
                         throw "post-add read-back found NO reservation at $ip in scope $scopeId, although Add-DhcpServerv4Reservation reported success"
                     }
-                    $verifyMac = ([string]$verify.ClientId -replace '[-:]', '').ToLower()
+                    $verifyMac = ([string]$verify.ClientId -replace '[-:]', '').ToLowerInvariant()
                     if ($verifyMac -ne $ourMac) {
                         throw "post-add read-back found $ip in scope $scopeId reserved to MAC $verifyMac, not $ourMac"
                     }
@@ -5947,7 +5948,7 @@ function Set-DeployConfigIPAddresses {
         }
         foreach ($nic in $allLiveAdapters) {
             $normalizedMac = if ($nic.MacAddress) {
-                ($nic.MacAddress -replace '[-:]', '').ToUpper()
+                ($nic.MacAddress -replace '[-:]', '').ToUpperInvariant()
             }
             else { '' }
             if ($normalizedMac -and $normalizedMac -ne '000000000000') {
@@ -5981,7 +5982,7 @@ function Set-DeployConfigIPAddresses {
             $resv = @()
             try { $resv = @(Get-DhcpServerv4Reservation -ScopeId $sid -ErrorAction SilentlyContinue) } catch {}
             foreach ($r in $resv) {
-                $rMac = ($r.ClientId -replace '-', '').ToUpper()
+                $rMac = ($r.ClientId -replace '-', '').ToUpperInvariant()
                 if (-not $rMac) { continue }
                 if ($validMacs.Contains($rMac)) { continue }   # held by a live VM -- keep
 
@@ -6079,7 +6080,7 @@ function Set-DeployConfigIPAddresses {
                     -ScopeId $liveAddress.ScopeId -ErrorAction SilentlyContinue |
                     Where-Object {
                         "$($_.IPAddress)" -eq $liveAddress.IPAddress -and
-                        (("$($_.ClientId)" -replace '[-:]', '').ToUpper()) -eq
+                        (("$($_.ClientId)" -replace '[-:]', '').ToUpperInvariant()) -eq
                         $liveAddress.MacAddress
                     })
             if ($protectedReservation.Count -ne 1) {
@@ -6322,8 +6323,8 @@ function Set-DeployConfigIPAddresses {
                                     -ScopeId $scopeId -ErrorAction SilentlyContinue |
                                     Where-Object {
                                         "$($_.IPAddress)" -eq $ip -and
-                                        (("$($_.ClientId)" -replace '[-:]', '').ToUpper()) -eq
-                                        (($vmnet.MacAddress -replace '[-:]', '').ToUpper())
+                                        (("$($_.ClientId)" -replace '[-:]', '').ToUpperInvariant()) -eq
+                                        (($vmnet.MacAddress -replace '[-:]', '').ToUpperInvariant())
                                     })
                             if ($reservation.Count -ne 1) {
                                 Write-Log "$($vm.vmName): Could not reserve its existing live IP $ip (MAC=$($vmnet.MacAddress)) in scope $scopeId. Refusing to allocate a replacement while the VM still owns this address." -Failure
@@ -6646,7 +6647,7 @@ function New-VirtualMachine {
                         # runspace (~4s of CDXML import per call).
                         $existing = $null
                         if ($KnownReservedMacs -and $KnownReservedMacs['ByScopeMac']) {
-                            $existing = [string]$KnownReservedMacs['ByScopeMac']["$scopeId|$(($vmMac -replace '[-:]', '').ToUpper())"]
+                            $existing = [string]$KnownReservedMacs['ByScopeMac']["$scopeId|$(($vmMac -replace '[-:]', '').ToUpperInvariant())"]
                         }
                         else {
                             $existing = Get-DHCPReservationIPForMac -ScopeId $scopeId -Mac $vmMac
@@ -6878,7 +6879,7 @@ function New-VirtualMachine {
                         # the VM on the wrong address (and collide with that IP's rightful owner).
                         $existing2 = $null
                         if ($KnownReservedMacs -and $KnownReservedMacs['ByScopeMac']) {
-                            $existing2 = [string]$KnownReservedMacs['ByScopeMac']["$scopeId2|$(($vmMac2 -replace '[-:]', '').ToUpper())"]
+                            $existing2 = [string]$KnownReservedMacs['ByScopeMac']["$scopeId2|$(($vmMac2 -replace '[-:]', '').ToUpperInvariant())"]
                         }
                         else {
                             $existing2 = Get-DHCPReservationIPForMac -ScopeId $scopeId2 -Mac $vmMac2
@@ -8502,7 +8503,8 @@ function Invoke-VmCommand {
                             # this process exits. (We do NOT Receive/Remove it -- it never
                             # produced output and a forced remove would block on the same dead
                             # transport.)
-                            try { $job.StopJobAsync() } catch {}
+                            try { Request-MemLabsJobStop -Job $job }
+                            catch { Write-Log "$VmName cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
                             Write-VmJobLedger -Op 'abandoned' -Job $job -VmName $VmName -DisplayName $DisplayName -Detail 'reason=timeout-still-running'
                         }
                         else {
@@ -8521,7 +8523,8 @@ function Invoke-VmCommand {
                             # treat it like the timeout path: ABANDON the job (do NOT dispose --
                             # a later callback then finds a live object) and leak its session.
                             if ($jobChannelBroken) {
-                                try { $job.StopJobAsync() } catch {}
+                                try { Request-MemLabsJobStop -Job $job }
+                                catch { Write-Log "$VmName cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
                                 Write-VmJobLedger -Op 'abandoned' -Job $job -VmName $VmName -DisplayName $DisplayName -Detail 'reason=channel-broken'
                             }
                             else {
@@ -8539,7 +8542,7 @@ function Invoke-VmCommand {
                             # a full phase hang.
                             $return.TimedOut = $true
                             # -LeakSession (do NOT dispose): the timed-out job above
-                            # was only StopJobAsync'd (abandoned, NOT removed -- a
+                            # only received an asynchronous stop request (abandoned, NOT removed -- a
                             # synchronous Remove-Job blocks on the dead VMBus). If we
                             # DISPOSE its session now, the job's later transport-break
                             # StateChanged callback -- fired when the VM is rebooted to
@@ -9063,7 +9066,7 @@ function New-PSSessionWithTimeout {
     $result = @{ Session = $null; TimedOut = $false; ErrorMessage = $null }
 
     # NO sweep here. This runs on every new PSDirect session, i.e. constantly MID-PHASE,
-    # and it silently broke the contract the abandon paths depend on: they StopJobAsync a
+    # and it silently broke the contract the abandon paths depend on: they request a stop for a
     # job and leak its session specifically so a later transport break finds a LIVE object,
     # documented as "reaped at process exit". Once parking existed, this call reaped them
     # 120s later instead -- disposing a session with a still-running abandoned job riding
@@ -9758,6 +9761,7 @@ function Clear-OrphanRunspaces {
     $reclaimed = 0
     $deferred = 0
     try {
+        $null = Clear-MemLabsJobStopRequests
         foreach ($entry in @($global:ps_orphanRunspaces)) {
             if (-not $entry) { continue }
             $age = ((Get-Date) - $entry.At).TotalSeconds
@@ -9782,7 +9786,8 @@ function Clear-OrphanRunspaces {
                 $deferred++
                 continue
             }
-            if (($entry.Job -and $jobState -notin @('Completed', 'Failed', 'Stopped')) -or $availability -eq 'Busy') {
+            if (($entry.Job -and ($jobState -notin @('Completed', 'Failed', 'Stopped') -or
+                        (Test-MemLabsJobStopPending -Job $entry.Job))) -or $availability -eq 'Busy') {
                 $deferred++
                 continue
             }
@@ -10188,7 +10193,7 @@ function Remove-VmSessionFromCache {
         # process. Leaking the session object (reaped at process exit) is the safe
         # trade -- the channel is dead and is no longer reachable via the cache.
         [switch]$LeakSession,
-        # The job StopJobAsync'd onto this session. Parked with it so the reaper can tell
+        # The job whose stop was requested on this session. Parked with it so the reaper can tell
         # a quiet session from one that still has a live pipeline riding it.
         $AbandonedJob
     )
@@ -10536,15 +10541,6 @@ function Get-VmSession {
             if ($domainLookupUser -ne $username -and $domainLookupUser -ne $localUser) {
                 $credEntries.Add(@{ Tag = 'domain-lookup'; Username = $domainLookupUser; CacheKey = $domainLookupCacheKey })
             }
-        }
-    }
-
-    # Administrator fallback: DOMAIN\Administrator (after DC promotion)
-    if (-not $requireDomain -and -not $LocalOnly -and $VmDomainName -ne "WORKGROUP" -and $VmDomainName -ne $VmName) {
-        $adminUser = Get-VmSessionCredentialUserName -VmName $VmName -VmDomainName $requestedDomainName -AccountName 'Administrator'
-        $adminCacheKey = "$VmName-$VmDomainName-Administrator"
-        if ($adminUser -ne $username) {
-            $credEntries.Add(@{ Tag = 'administrator'; Username = $adminUser; CacheKey = $adminCacheKey })
         }
     }
 
@@ -13282,6 +13278,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         return $false
     }
 }
+
+. $PSScriptRoot\common\Common.Jobs.ps1
 
 if ($removeOnlyProfile) {
     . $PSScriptRoot\common\Common.StorageToken.ps1

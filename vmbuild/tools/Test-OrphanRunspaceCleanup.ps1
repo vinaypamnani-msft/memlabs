@@ -52,6 +52,8 @@ function Remove-Job {
     param($Job, [switch]$Force)
     $Job.Trace.Add('job.Remove')
 }
+function Clear-MemLabsJobStopRequests {}
+function Test-MemLabsJobStopPending { param($Job) $false }
 
 function New-TestOrphan {
     param(
