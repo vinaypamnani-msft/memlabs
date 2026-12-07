@@ -158,6 +158,7 @@ function Install-PKICertificateTemplates {
     }
     if (-not $StandaloneWsusOnly) { $templateList += 'ConfigMgrClientCertificate' }
     $webTemplateContent = ''
+    $keyLength = $DeployConfig.pkiOptions.KeyLength
     if ($StandaloneWsusOnly) {
         $templateList = @('ConfigMgrWebServerCertificate')
         $hasIISServers = $false
@@ -168,7 +169,7 @@ function Install-PKICertificateTemplates {
     $stepStart = Get-Date
 
     $templateScript = {
-        param($DomainName, $TemplateListString, $WsusComputerNames, $CmWebNeeded, $WebTemplateContent)
+        param($DomainName, $TemplateListString, $WsusComputerNames, $CmWebNeeded, $WebTemplateContent, $KeyLength)
 
         $TemplateList = $TemplateListString -split '\|'
         $ErrorActionPreference = 'Stop'
@@ -199,6 +200,17 @@ function Install-PKICertificateTemplates {
                     $null = & certutil.exe -ping 2>&1
                     if ($LASTEXITCODE -eq 0) { return }
                 } catch {}
+            }
+        }
+
+        function Set-TemplateKeyLength {
+            param([object]$TemplateEntry, [string]$TemplateName, [ValidateSet(2048, 3072, 4096)][int]$KeyLength)
+
+            $TemplateEntry.Properties['msPKI-Minimal-Key-Size'].Value = $KeyLength
+            $TemplateEntry.CommitChanges()
+            $TemplateEntry.RefreshCache(@('msPKI-Minimal-Key-Size'))
+            if ([int]$TemplateEntry.Properties['msPKI-Minimal-Key-Size'].Value -ne $KeyLength) {
+                throw "Template '$TemplateName' RSA key length readback did not match $KeyLength."
             }
         }
 
@@ -291,6 +303,17 @@ function Install-PKICertificateTemplates {
                     return @{ Success = $false; Log = $report.ToArray(); Error = "Template '$tplName' import failed (not in AD)" }
                 }
                 _Log "  Verified: '$tplName' exists in AD"
+            }
+
+            if ($null -ne $KeyLength) {
+                if ($KeyLength -notin @(2048, 3072, 4096)) {
+                    throw "Unsupported PKI RSA key length '$KeyLength'."
+                }
+                foreach ($tplName in $TemplateList) {
+                    $tplEntry = [ADSI]"LDAP://CN=$tplName,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configCtxA"
+                    Set-TemplateKeyLength -TemplateEntry $tplEntry -TemplateName $tplName -KeyLength $KeyLength
+                    _Log "Template '$tplName' minimum RSA key length verified: $KeyLength bits."
+                }
             }
 
             # ---- Phase B: Set ACLs and add templates to the CA ----
@@ -477,7 +500,7 @@ function Install-PKICertificateTemplates {
     Flush-LogBuffer -All
     $result = Invoke-VmCommand -VmName $CAVMName -VmDomainName $DomainName `
         -ScriptBlock $templateScript `
-        -ArgumentList $DomainName, ($templateList -join '|'), ($wsusComputers -join '|'), $hasIISServers, $webTemplateContent `
+        -ArgumentList $DomainName, ($templateList -join '|'), ($wsusComputers -join '|'), $hasIISServers, $webTemplateContent, $keyLength `
         -DisplayName "$LogPrefix`: Import certificate templates"
 
     if (-not (Test-PKIStepResult -Result $result -StepName "Certificate template import" -LogPrefix $LogPrefix -LogSource "CA")) {
@@ -532,6 +555,7 @@ function Install-SingleTierPKI {
     $domainName = $DeployConfig.vmOptions.domainName
     $domainShort = $domainName.Split(".")[0]
     $caName = "$domainShort-$caVMName-CA"
+    $keyLength = if ($null -eq $DeployConfig.pkiOptions.KeyLength) { 2048 } else { $DeployConfig.pkiOptions.KeyLength }
     $webURL = "http://pki.$domainName/crl/"
     $webFolderPath = "C:\inetpub\wwwroot\CRL\"
 
@@ -544,7 +568,7 @@ function Install-SingleTierPKI {
     Write-Log "[SingleTierPKI] Step 1: Installing Enterprise Root CA on $caVMName..." -NoIndent
 
     $singleTierScript = {
-        param($CAName, $DomainName, $WebURL, $WebFolderPath)
+        param($CAName, $DomainName, $WebURL, $WebFolderPath, [ValidateSet(2048, 3072, 4096)][int]$KeyLength)
 
         $ErrorActionPreference = 'Stop'
         $report = [System.Collections.Generic.List[string]]::new()
@@ -988,7 +1012,7 @@ function Install-SingleTierPKI {
 Signature="`$Windows NT`$"
 
 [certsrv_server]
-RenewalKeyLength=2048
+RenewalKeyLength=$KeyLength
 RenewalValidityPeriod=Years
 RenewalValidityPeriodUnits=5
 CRLPeriod=Weeks
@@ -1054,7 +1078,7 @@ LoadDefaultTemplates=0
                             Install-AdcsCertificationAuthority -CAType EnterpriseRootCa `
                                 -CACommonName $CAName `
                                 -CryptoProviderName "RSA#Microsoft Software Key Storage Provider" `
-                                -KeyLength 2048 `
+                                -KeyLength $KeyLength `
                                 -HashAlgorithmName SHA256 `
                                 -ValidityPeriod Years `
                                 -ValidityPeriodUnits 5 `
@@ -1271,7 +1295,7 @@ LoadDefaultTemplates=0
     while ($true) {
         $result = Invoke-VmCommand -VmName $caVMName -VmDomainName $domainName `
             -ScriptBlock $singleTierScript `
-            -ArgumentList $caName, $domainName, $webURL, $webFolderPath `
+            -ArgumentList $caName, $domainName, $webURL, $webFolderPath, $keyLength `
             -DisplayName "SingleTierPKI: Install Enterprise Root CA" `
             -AsJob -PollProgress -TimeoutSeconds 600
 
@@ -1461,6 +1485,8 @@ function Install-TwoTierPKI {
     $webFolderPath = "C:\inetpub\wwwroot\CRL\"
     $rootCAFilesPath = "C:\temp\RootCAFiles\"
     $intCAFilesPath = "C:\temp\IntermediateCAFiles\"
+    $keyLength = if ($null -eq $DeployConfig.pkiOptions.KeyLength) { 2048 } else { $DeployConfig.pkiOptions.KeyLength }
+    $rootKeyLength = if ($null -eq $DeployConfig.pkiOptions.KeyLength) { 4096 } else { $DeployConfig.pkiOptions.KeyLength }
 
     # Host staging folder for cert file exchange.
     # Wipe any leftovers from a previous (possibly failed) run so stale
@@ -1480,7 +1506,7 @@ function Install-TwoTierPKI {
     Write-Log "[TwoTierPKI] Step 1: Configuring Standalone Root CA on $rootCAVMName..." -NoIndent
 
     $step1Script = {
-        param($RootCAName, $DomainName, $WebURL, $RootCAFilesPath)
+        param($RootCAName, $DomainName, $WebURL, $RootCAFilesPath, [ValidateSet(2048, 3072, 4096)][int]$KeyLength)
 
         $ErrorActionPreference = 'Stop'
         $report = [System.Collections.Generic.List[string]]::new()
@@ -1538,7 +1564,7 @@ function Install-TwoTierPKI {
 Signature="`$Windows NT`$"
 
 [certsrv_server]
-RenewalKeyLength=4096
+RenewalKeyLength=$KeyLength
 RenewalValidityPeriod=Years
 RenewalValidityPeriodUnits=20
 CRLPeriod=Years
@@ -1573,7 +1599,7 @@ Empty=True
                 Install-AdcsCertificationAuthority -CAType StandaloneRootCa `
                     -CACommonName $RootCAName `
                     -CryptoProviderName "RSA#Microsoft Software Key Storage Provider" `
-                    -KeyLength 4096 `
+                    -KeyLength $KeyLength `
                     -HashAlgorithmName SHA256 `
                     -ValidityPeriod Years `
                     -ValidityPeriodUnits 20 `
@@ -1737,7 +1763,7 @@ Empty=True
     Flush-LogBuffer -All
     $result = Invoke-VmCommand -VmName $rootCAVMName -VmDomainName "WORKGROUP" `
         -ScriptBlock $step1Script `
-        -ArgumentList $rootCAName, $domainName, $webURL, $rootCAFilesPath `
+        -ArgumentList $rootCAName, $domainName, $webURL, $rootCAFilesPath, $rootKeyLength `
         -DisplayName "TwoTierPKI Step 1: Configure Root CA"
 
     if (-not (Test-PKIStepResult -Result $result -StepName "Step 1" -LogPrefix "TwoTierPKI" -LogSource "RootCA" -LogOnly)) {
@@ -1832,7 +1858,7 @@ Empty=True
     }
 
     $step2Script = {
-        param($IntCAName, $IntCAServer, $DomainName, $WebURL, $WebFolderPath, $RootCAName, $RootCAFilesPath, $IntCAFilesPath)
+        param($IntCAName, $IntCAServer, $DomainName, $WebURL, $WebFolderPath, $RootCAName, $RootCAFilesPath, $IntCAFilesPath, [ValidateSet(2048, 3072, 4096)][int]$KeyLength)
 
         $ErrorActionPreference = 'Stop'
         $report = [System.Collections.Generic.List[string]]::new()
@@ -2414,7 +2440,7 @@ Policies=InternalPolicy
 OID=1.2.3.4.1455.67.89.5
 
 [certsrv_server]
-RenewalKeyLength=2048
+RenewalKeyLength=$KeyLength
 RenewalValidityPeriod=Years
 RenewalValidityPeriodUnits=5
 CRLPeriod=Weeks
@@ -2490,7 +2516,7 @@ Critical=Yes
                             Install-AdcsCertificationAuthority -CAType EnterpriseSubordinateCa `
                                 -CACommonName $IntCAName `
                                 -CryptoProviderName "RSA#Microsoft Software Key Storage Provider" `
-                                -KeyLength 2048 `
+                                -KeyLength $KeyLength `
                                 -HashAlgorithmName SHA256 `
                                 -OutputCertRequestFile $reqFile `
                                 -OverwriteExistingKey `
@@ -2653,7 +2679,7 @@ Critical=Yes
     # So the FIRST host lever is CHEAP: drop the cached session (Remove-VmSessionFromCache)
     # so the next Invoke-VmCommand mints a FRESH logon token that now carries EA -- no
     # reboot. Only if a fresh session STILL fails do we reboot (also yields a fresh PAC).
-    $step2Args = $intCAName, $intCAServer, $domainName, $webURL, $webFolderPath, $rootCAName, $rootCAFilesPath, $intCAFilesPath
+    $step2Args = $intCAName, $intCAServer, $domainName, $webURL, $webFolderPath, $rootCAName, $rootCAFilesPath, $intCAFilesPath, $keyLength
     $refreshedSessionForStep2 = $false
     $rebootedForStep2 = $false
     # RANGE_CONSTRAINT (0x80072082) on the sub-CA publish is bound to the in-guest logon

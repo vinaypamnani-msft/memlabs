@@ -1,33 +1,50 @@
-function Get-MemLabsWsusTemplateOid {
+function Get-MemLabsCertificateTemplateOid {
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('ConfigMgrWebServerCertificate', 'ConfigMgrClientDistributionPointCertificate', 'ConfigMgrClientCertificate')]
+        [string]$TemplateName
+    )
+
     $searcher = New-Object DirectoryServices.DirectorySearcher
     try {
         $configDN = ([ADSI]'LDAP://RootDSE').configurationNamingContext
         $searcher.SearchRoot = [ADSI]"LDAP://CN=Certificate Templates,CN=Public Key Services,CN=Services,$configDN"
-        $searcher.Filter = '(cn=ConfigMgrWebServerCertificate)'
+        $searcher.Filter = "(cn=$TemplateName)"
         $searcher.ClientTimeout = [TimeSpan]::FromSeconds(15)
         $searcher.ServerTimeLimit = [TimeSpan]::FromSeconds(15)
         $null = $searcher.PropertiesToLoad.Add('msPKI-Cert-Template-OID')
         $template = $searcher.FindOne()
         $oid = if ($template) { [string]$template.Properties['mspki-cert-template-oid'][0] } else { '' }
-        if (-not $oid) { throw 'ConfigMgrWebServerCertificate was not found in AD.' }
+        if (-not $oid) { throw "$TemplateName was not found in AD." }
         return $oid
     }
     finally { $searcher.Dispose() }
 }
 
-function Test-MemLabsWsusCertificateIdentity {
-    param([object]$Certificate, [string]$Fqdn, [string]$TemplateOid)
+function Get-MemLabsWsusTemplateOid {
+    return Get-MemLabsCertificateTemplateOid -TemplateName ConfigMgrWebServerCertificate
+}
+
+function Test-MemLabsPkiCertificateIdentity {
+    param(
+        [object]$Certificate,
+        [string[]]$DnsName,
+        [string]$TemplateOid,
+        [string]$EnhancedKeyUsage = '1.3.6.1.5.5.7.3.1'
+    )
 
     if (-not $Certificate.HasPrivateKey -or $Certificate.NotBefore -gt (Get-Date) -or
         $Certificate.NotAfter -le (Get-Date) -or $Certificate.Issuer -eq $Certificate.Subject -or
-        $Certificate.EnhancedKeyUsageList.ObjectId -notcontains '1.3.6.1.5.5.7.3.1') { return $false }
+        $Certificate.EnhancedKeyUsageList.ObjectId -notcontains $EnhancedKeyUsage) { return $false }
     $san = $Certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
     if (-not $san) { return $false }
     $names = New-Object -ComObject X509Enrollment.CX509ExtensionAlternativeNames
     try {
         $names.InitializeDecode(1, [Convert]::ToBase64String($san.RawData))
         $dnsNames = @($names.AlternativeNames | Where-Object { $_.Type -eq 3 } | ForEach-Object { $_.strValue })
-        if ($dnsNames -notcontains $Fqdn) { return $false }
+        foreach ($name in $DnsName) {
+            if ($dnsNames -notcontains $name) { return $false }
+        }
     }
     finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($names) }
     $extension = $Certificate.Extensions | Where-Object { $_.Oid.Value -eq '1.3.6.1.4.1.311.21.7' } | Select-Object -First 1
@@ -38,6 +55,12 @@ function Test-MemLabsWsusCertificateIdentity {
         return $decoder.TemplateOid.Value -eq $TemplateOid
     }
     finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($decoder) }
+}
+
+function Test-MemLabsWsusCertificateIdentity {
+    param([object]$Certificate, [string]$Fqdn, [string]$TemplateOid)
+
+    return Test-MemLabsPkiCertificateIdentity -Certificate $Certificate -DnsName $Fqdn -TemplateOid $TemplateOid
 }
 
 function Get-MemLabsWsusHttpsCertificate {

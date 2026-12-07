@@ -24,6 +24,7 @@ if (-not $ConfigFilePath) {
 $deployConfig = Get-Content $ConfigFilePath | ConvertFrom-Json
 
 $DomainFullName = $deployConfig.vmOptions.domainName
+$pkiKeyLength = if ($null -eq $deployConfig.pkiOptions.KeyLength) { 2048 } else { $deployConfig.pkiOptions.KeyLength }
 
 # Service Broker port (memlabs hardcodes 4022 during site setup).
 $SSBPort = "4022"
@@ -1280,8 +1281,8 @@ IF IS_SRVROLEMEMBER('sysadmin', N'$mpLogin') <> 1
             $friendly = 'ConfigMgr SQL Server Identification Certificate'
             if ($t.CertOrdinal -gt 0) { $friendly = "ConfigMgr SQL Server Identification Certificate$($t.CertOrdinal)" }
             $skipDelete = ($t.CertOrdinal -gt 0)
-            $certResult = Invoke-Command -ComputerName $t.ReplicaShort -ArgumentList $t.ReplicaInstance, $friendly, $skipDelete -ScriptBlock {
-                param($SQLInstance, $FriendlyName, $SkipDelete)
+            $certResult = Invoke-Command -ComputerName $t.ReplicaShort -ArgumentList $t.ReplicaInstance, $friendly, $skipDelete, $pkiKeyLength -ScriptBlock {
+                param($SQLInstance, $FriendlyName, $SkipDelete, [ValidateSet(2048, 3072, 4096)][int]$KeyLength)
                 $sqlServerName = [System.Net.Dns]::GetHostByName("localhost").HostName
                 $sqlInstanceName = 'MSSQLSERVER'
                 $SQLServiceName = 'MSSQLSERVER'
@@ -1309,7 +1310,7 @@ IF IS_SRVROLEMEMBER('sysadmin', N'$mpLogin') <> 1
                     $key = New-Object -ComObject 'X509Enrollment.CX509PrivateKey.1'
                     $key.ProviderName = 'Microsoft RSA SChannel Cryptographic Provider'
                     $key.KeySpec = 1
-                    $key.Length = 2048
+                    $key.Length = $KeyLength
                     $key.SecurityDescriptor = 'D:PAI(A;;0xd01f01ff;;;SY)(A;;0xd01f01ff;;;BA)(A;;0x80120089;;;NS)'
                     $key.MachineContext = 1
                     $key.Create()

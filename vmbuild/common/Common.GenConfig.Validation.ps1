@@ -582,7 +582,7 @@ function Get-AdditionalValidations {
             if ($value -eq $true) {
                 if (-not $Global:Config.pkiOptions) {
                     $Global:Config | Add-Member -NotePropertyName pkiOptions -NotePropertyValue ([pscustomobject]@{
-                        EnablePKI = $false; IssuingCAVM = ''; UseOfflineRoot = $false; OfflineRootCAVM = ''
+                        EnablePKI = $false; IssuingCAVM = ''; UseOfflineRoot = $false; OfflineRootCAVM = ''; KeyLength = $null
                     })
                 }
                 $Global:Config.pkiOptions.EnablePKI = $true

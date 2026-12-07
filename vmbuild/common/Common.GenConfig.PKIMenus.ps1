@@ -9,6 +9,7 @@
 #   [2] IssuingCAVM        — VM hosting the Issuing CA (shown when EnablePKI = true)
 #   [3] UseOfflineRoot     — Two-tier PKI with offline root CA
 #   [4] OfflineRootCAVM    — VM hosting the Offline Root CA (shown when UseOfflineRoot = true)
+#   [5] KeyLength          — RSA bits for new certificates (default preserves legacy lengths)
 #   [C] UsePKI for CM      — Use HTTPS for CM roles (only shown when cmOptions exists)
 
 function Get-PKIOptionsSummary {
@@ -27,6 +28,10 @@ function Get-PKIOptionsSummary {
         # Issuing CA VM
         $caVM = if ($options.IssuingCAVM) { $options.IssuingCAVM } else { "(default DC)" }
         $tokens += (Format-OptionToken -Color "DimGray" -Text "Issuing ") + (Format-OptionToken -Color "LightSteelBlue" -Text $caVM)
+
+        if ($null -ne $options.KeyLength) {
+            $tokens += (Format-OptionToken -Color "DimGray" -Text "RSA ") + (Format-OptionToken -Color "LightSteelBlue" -Text "$($options.KeyLength)")
+        }
 
         # Offline Root
         $rootMark = if ($options.UseOfflineRoot) { "✓" } else { "✗" }
@@ -171,6 +176,9 @@ function Select-PKIOptions {
             # --- Item 2: IssuingCA ---
             $caVMText = if ($pkiOptions.IssuingCAVM) { $pkiOptions.IssuingCAVM } else { "(default DC)" }
             $null = Add-MenuItem -MenuName "PKI Settings" -MenuItems ([ref]$MenuItems) -ItemName "2" -ItemText "$("IssuingCA".PadRight($padding)) = $caVMText" -selectable $true -Color1 $Global:Common.Colors.GenConfigVMRemoteServer -HelpFunction "Get-PKIHelp"
+
+            $keyLengthText = if ($null -eq $pkiOptions.KeyLength) { "Default (2048; offline root 4096)" } else { "$($pkiOptions.KeyLength)" }
+            $null = Add-MenuItem -MenuName "PKI Settings" -MenuItems ([ref]$MenuItems) -ItemName "5" -ItemText "$("KeyLength".PadRight($padding)) = $keyLengthText" -selectable $true -Color1 $Global:Common.Colors.GenConfigVMRemoteServer -HelpFunction "Get-PKIHelp"
 
             # ── Section: Offline Root CA ──
             $null = Add-MenuItem -MenuName "PKI Settings" -MenuItems ([ref]$MenuItems) -ItemName "*B" -ItemText "" -selectable $false -Color1 $Global:Common.Colors.GenConfigHeader
@@ -317,6 +325,16 @@ function Select-PKIOptions {
                     }
                 }
             }
+            "5" {
+                if ($pkiOptions.EnablePKI) {
+                    $currentKeyLength = if ($null -eq $pkiOptions.KeyLength) { "Default" } else { "$($pkiOptions.KeyLength)" }
+                    $result = Get-Menu2 -MenuName "PKI RSA Key Length" -Prompt "Select key length for new certificates" -optionArray @("Default", "2048", "3072", "4096") -currentValue $currentKeyLength -test:$false
+                    if ($result -eq "Default" -or $result -in @("2048", "3072", "4096")) {
+                        $keyLength = if ($result -eq "Default") { $null } else { [int]$result }
+                        $pkiOptions | Add-Member -NotePropertyName KeyLength -NotePropertyValue $keyLength -Force
+                    }
+                }
+            }
             "4" {
                 if ($pkiOptions.EnablePKI -and $pkiOptions.UseOfflineRoot) {
                     $result = Select-OfflineRootCAVMMenu -ConfigToModify $Global:Config -CurrentValue $pkiOptions.OfflineRootCAVM
@@ -337,6 +355,7 @@ function Get-PKIHelp {
         "UsePKI for ConfigMgr" { "Use HTTPS for all ConfigMgr roles (DP/MP/SUP/RP). Automatically enables PKI infrastructure if not already enabled." }
         { $_ -like 'UsePKI on *' } { "Use HTTPS for all ConfigMgr roles on this site server (DP/MP/SUP/RP). Automatically enables PKI infrastructure if not already enabled." }
         "IssuingCA" { "The VM that will host the Issuing (Enterprise) CA. Defaults to the domain controller." }
+        "KeyLength" { "RSA key length for new CA, client, web server, and distribution-point certificates: 2048, 3072, or 4096 bits. Default preserves 2048 bits except the 4096-bit offline root. Does not rotate existing certificates or CA keys." }
         "UseOfflineRoot" { "Deploy a two-tier PKI: a Standalone Offline Root CA issues a certificate for an Enterprise Subordinate CA. The Root CA VM is powered off after setup." }
         "OfflineRootCA" { "The standalone workgroup VM that will host the Offline Root CA. Auto-created if not specified." }
         "Done with changes" { "Return to the main menu." }

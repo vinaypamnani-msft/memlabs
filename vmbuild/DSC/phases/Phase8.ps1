@@ -12,6 +12,7 @@
 
     # Read config
     $deployConfig = Get-Content -Path $DeployConfigPath | ConvertFrom-Json
+    $pkiKeyLength = if ($null -eq $deployConfig.pkiOptions.KeyLength) { 2048 } else { $deployConfig.pkiOptions.KeyLength }
 
     $compileVMNames = @($AllNodes | ForEach-Object { ("$($_.NodeName)" -split '\.')[0] })
     foreach ($scopedVM in @($deployConfig.virtualMachines | Where-Object {
@@ -240,20 +241,33 @@
             $nextDepend = "[Script]PkiRefreshTemplateCache"
 
             $subjectCert = $ThisVM.vmName + "." + $DomainName
-            CertReq PkiWebCert {
-                Subject             = $subjectCert
-                SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                KeyLength           = '2048'
-                Exportable          = $false
-                ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                CertificateTemplate = 'ConfigMgrWebServerCertificate'
-                AutoRenew           = $true
-                FriendlyName        = 'ConfigMgr WebServer Certificate'
-                KeyType             = 'RSA'
-                RequestType         = 'CMC'
-                DependsOn           = $nextDepend
+            if ($pkiKeyLength -eq 3072) {
+                PkiCertificateRequest PkiWebCert {
+                    Subject             = $subjectCert
+                    DnsName             = @($subjectCert, $ThisVM.vmName)
+                    KeyLength           = $pkiKeyLength
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[PkiCertificateRequest]PkiWebCert"
             }
-            $nextDepend = "[CertReq]PkiWebCert"
+            else {
+                CertReq PkiWebCert {
+                    Subject             = $subjectCert
+                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                    KeyLength           = "$pkiKeyLength"
+                    Exportable          = $false
+                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    AutoRenew           = $true
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    KeyType             = 'RSA'
+                    RequestType         = 'CMC'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[CertReq]PkiWebCert"
+            }
 
             WriteStatus PkiAddCerts {
                 Status    = "Adding IIS Certificate for PKI"
@@ -266,20 +280,33 @@
             $nextDepend = "[AddCertificateToIIS]PkiAddCert"
 
             if ($ThisVM.role -eq "Primary") {
-                CertReq PkiDpCert {
-                    Subject             = "Client DistributionPoint Cert"
-                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                    KeyLength           = '2048'
-                    Exportable          = $true
-                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                    CertificateTemplate = 'ConfigMgrClientDistributionPointCertificate'
-                    AutoRenew           = $true
-                    FriendlyName        = 'ConfigMgr Client DistributionPoint Certificate'
-                    KeyType             = 'RSA'
-                    RequestType         = 'CMC'
-                    DependsOn           = $nextDepend
+                if ($pkiKeyLength -eq 3072) {
+                    PkiCertificateRequest PkiDpCert {
+                        Subject             = "Client DistributionPoint Cert"
+                        DnsName             = @($subjectCert, $ThisVM.vmName)
+                        KeyLength           = $pkiKeyLength
+                        CertificateTemplate = 'ConfigMgrClientDistributionPointCertificate'
+                        FriendlyName        = 'ConfigMgr Client DistributionPoint Certificate'
+                        DependsOn           = $nextDepend
+                    }
+                    $nextDepend = "[PkiCertificateRequest]PkiDpCert"
                 }
-                $nextDepend = "[CertReq]PkiDpCert"
+                else {
+                    CertReq PkiDpCert {
+                        Subject             = "Client DistributionPoint Cert"
+                        SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                        KeyLength           = "$pkiKeyLength"
+                        Exportable          = $true
+                        ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                        CertificateTemplate = 'ConfigMgrClientDistributionPointCertificate'
+                        AutoRenew           = $true
+                        FriendlyName        = 'ConfigMgr Client DistributionPoint Certificate'
+                        KeyType             = 'RSA'
+                        RequestType         = 'CMC'
+                        DependsOn           = $nextDepend
+                    }
+                    $nextDepend = "[CertReq]PkiDpCert"
+                }
 
                 CertificateExport PkiDpCertExport {
                     Type         = 'PFX'
@@ -536,20 +563,33 @@
             $nextDepend = "[Script]PkiRefreshTemplateCache"
 
             $subjectCert = $ThisVM.vmName + "." + $DomainName
-            CertReq PkiWebCert {
-                Subject             = $subjectCert
-                SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                KeyLength           = '2048'
-                Exportable          = $false
-                ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                CertificateTemplate = 'ConfigMgrWebServerCertificate'
-                AutoRenew           = $true
-                FriendlyName        = 'ConfigMgr WebServer Certificate'
-                KeyType             = 'RSA'
-                RequestType         = 'CMC'
-                DependsOn           = $nextDepend
+            if ($pkiKeyLength -eq 3072) {
+                PkiCertificateRequest PkiWebCert {
+                    Subject             = $subjectCert
+                    DnsName             = @($subjectCert, $ThisVM.vmName)
+                    KeyLength           = $pkiKeyLength
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[PkiCertificateRequest]PkiWebCert"
             }
-            $nextDepend = "[CertReq]PkiWebCert"
+            else {
+                CertReq PkiWebCert {
+                    Subject             = $subjectCert
+                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                    KeyLength           = "$pkiKeyLength"
+                    Exportable          = $false
+                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    AutoRenew           = $true
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    KeyType             = 'RSA'
+                    RequestType         = 'CMC'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[CertReq]PkiWebCert"
+            }
 
             WriteStatus PkiAddCerts {
                 Status    = "Adding IIS Certificate for PKI"
@@ -893,20 +933,33 @@
             $nextDepend = "[Script]PkiRefreshTemplateCache"
 
             $subjectCert = $ThisVM.vmName + "." + $DomainName
-            CertReq PkiWebCert {
-                Subject             = $subjectCert
-                SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                KeyLength           = '2048'
-                Exportable          = $false
-                ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                CertificateTemplate = 'ConfigMgrWebServerCertificate'
-                AutoRenew           = $true
-                FriendlyName        = 'ConfigMgr WebServer Certificate'
-                KeyType             = 'RSA'
-                RequestType         = 'CMC'
-                DependsOn           = $nextDepend
+            if ($pkiKeyLength -eq 3072) {
+                PkiCertificateRequest PkiWebCert {
+                    Subject             = $subjectCert
+                    DnsName             = @($subjectCert, $ThisVM.vmName)
+                    KeyLength           = $pkiKeyLength
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[PkiCertificateRequest]PkiWebCert"
             }
-            $nextDepend = "[CertReq]PkiWebCert"
+            else {
+                CertReq PkiWebCert {
+                    Subject             = $subjectCert
+                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                    KeyLength           = "$pkiKeyLength"
+                    Exportable          = $false
+                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    AutoRenew           = $true
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    KeyType             = 'RSA'
+                    RequestType         = 'CMC'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[CertReq]PkiWebCert"
+            }
 
             WriteStatus PkiAddCerts {
                 Status    = "Adding IIS Certificate for PKI"
@@ -1102,20 +1155,33 @@
             $nextDepend = "[Script]PkiRefreshTemplateCache"
 
             $subjectCert = $ThisVM.vmName + "." + $DomainName
-            CertReq PkiWebCert {
-                Subject             = $subjectCert
-                SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                KeyLength           = '2048'
-                Exportable          = $false
-                ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                CertificateTemplate = 'ConfigMgrWebServerCertificate'
-                AutoRenew           = $true
-                FriendlyName        = 'ConfigMgr WebServer Certificate'
-                KeyType             = 'RSA'
-                RequestType         = 'CMC'
-                DependsOn           = $nextDepend
+            if ($pkiKeyLength -eq 3072) {
+                PkiCertificateRequest PkiWebCert {
+                    Subject             = $subjectCert
+                    DnsName             = @($subjectCert, $ThisVM.vmName)
+                    KeyLength           = $pkiKeyLength
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[PkiCertificateRequest]PkiWebCert"
             }
-            $nextDepend = "[CertReq]PkiWebCert"
+            else {
+                CertReq PkiWebCert {
+                    Subject             = $subjectCert
+                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                    KeyLength           = "$pkiKeyLength"
+                    Exportable          = $false
+                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    AutoRenew           = $true
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    KeyType             = 'RSA'
+                    RequestType         = 'CMC'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[CertReq]PkiWebCert"
+            }
 
             WriteStatus PkiAddCerts {
                 Status    = "Adding IIS Certificate for PKI"
@@ -1128,20 +1194,33 @@
             $nextDepend = "[AddCertificateToIIS]PkiAddCert"
 
             if ($ThisVM.role -eq "Primary") {
-                CertReq PkiDpCert {
-                    Subject             = "Client DistributionPoint Cert"
-                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                    KeyLength           = '2048'
-                    Exportable          = $true
-                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                    CertificateTemplate = 'ConfigMgrClientDistributionPointCertificate'
-                    AutoRenew           = $true
-                    FriendlyName        = 'ConfigMgr Client DistributionPoint Certificate'
-                    KeyType             = 'RSA'
-                    RequestType         = 'CMC'
-                    DependsOn           = $nextDepend
+                if ($pkiKeyLength -eq 3072) {
+                    PkiCertificateRequest PkiDpCert {
+                        Subject             = "Client DistributionPoint Cert"
+                        DnsName             = @($subjectCert, $ThisVM.vmName)
+                        KeyLength           = $pkiKeyLength
+                        CertificateTemplate = 'ConfigMgrClientDistributionPointCertificate'
+                        FriendlyName        = 'ConfigMgr Client DistributionPoint Certificate'
+                        DependsOn           = $nextDepend
+                    }
+                    $nextDepend = "[PkiCertificateRequest]PkiDpCert"
                 }
-                $nextDepend = "[CertReq]PkiDpCert"
+                else {
+                    CertReq PkiDpCert {
+                        Subject             = "Client DistributionPoint Cert"
+                        SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                        KeyLength           = "$pkiKeyLength"
+                        Exportable          = $true
+                        ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                        CertificateTemplate = 'ConfigMgrClientDistributionPointCertificate'
+                        AutoRenew           = $true
+                        FriendlyName        = 'ConfigMgr Client DistributionPoint Certificate'
+                        KeyType             = 'RSA'
+                        RequestType         = 'CMC'
+                        DependsOn           = $nextDepend
+                    }
+                    $nextDepend = "[CertReq]PkiDpCert"
+                }
 
                 CertificateExport PkiDpCertExport {
                     Type         = 'PFX'
@@ -1479,20 +1558,33 @@
             $nextDepend = "[Script]PkiRefreshTemplateCache"
 
             $subjectCert = $ThisVM.vmName + "." + $DomainName
-            CertReq PkiWebCert {
-                Subject             = $subjectCert
-                SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
-                KeyLength           = '2048'
-                Exportable          = $false
-                ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
-                CertificateTemplate = 'ConfigMgrWebServerCertificate'
-                AutoRenew           = $true
-                FriendlyName        = 'ConfigMgr WebServer Certificate'
-                KeyType             = 'RSA'
-                RequestType         = 'CMC'
-                DependsOn           = $nextDepend
+            if ($pkiKeyLength -eq 3072) {
+                PkiCertificateRequest PkiWebCert {
+                    Subject             = $subjectCert
+                    DnsName             = @($subjectCert, $ThisVM.vmName)
+                    KeyLength           = $pkiKeyLength
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[PkiCertificateRequest]PkiWebCert"
             }
-            $nextDepend = "[CertReq]PkiWebCert"
+            else {
+                CertReq PkiWebCert {
+                    Subject             = $subjectCert
+                    SubjectAltName      = "DNS=" + $subjectCert + "&DNS=" + $($ThisVM.VmName)
+                    KeyLength           = "$pkiKeyLength"
+                    Exportable          = $false
+                    ProviderName        = 'Microsoft RSA SChannel Cryptographic Provider'
+                    CertificateTemplate = 'ConfigMgrWebServerCertificate'
+                    AutoRenew           = $true
+                    FriendlyName        = 'ConfigMgr WebServer Certificate'
+                    KeyType             = 'RSA'
+                    RequestType         = 'CMC'
+                    DependsOn           = $nextDepend
+                }
+                $nextDepend = "[CertReq]PkiWebCert"
+            }
 
             WriteStatus PkiAddCerts {
                 Status    = "Adding IIS Certificate for PKI"

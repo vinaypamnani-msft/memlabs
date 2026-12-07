@@ -1029,6 +1029,7 @@ function New-UserConfig {
             IssuingCAVM     = ""
             UseOfflineRoot  = $false
             OfflineRootCAVM = ""
+            KeyLength       = $null
         }
         virtualMachines = $()
 

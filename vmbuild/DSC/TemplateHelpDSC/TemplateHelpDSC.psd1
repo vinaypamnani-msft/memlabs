@@ -46,6 +46,7 @@ DscResourcesToExport = @(
     'WSUSSync',
     'InstallPBIRS',
     'AddCertificateTemplate',
+    'PkiCertificateRequest',
     'AddCertificateToIIS',
     'RebootNow',
     'AddToAdminGroup',

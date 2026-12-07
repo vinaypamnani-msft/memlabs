@@ -10842,6 +10842,82 @@ class AddCertificateTemplate {
 }
 
 [DscResource()]
+class PkiCertificateRequest {
+    [DscProperty(Key)]
+    [string]$Subject
+
+    [DscProperty(Mandatory)]
+    [ValidateSet('ConfigMgrWebServerCertificate', 'ConfigMgrClientDistributionPointCertificate')]
+    [string]$CertificateTemplate
+
+    [DscProperty(Mandatory)]
+    [string[]]$DnsName
+
+    [DscProperty(Mandatory)]
+    [string]$FriendlyName
+
+    [DscProperty(Mandatory)]
+    [ValidateSet(2048, 3072, 4096)]
+    [uint32]$KeyLength
+
+    hidden [object] FindCertificate() {
+        $subjectName = $this.Subject
+        if ($subjectName -notmatch '=') { $subjectName = "CN=$subjectName" }
+        $templateOid = Get-MemLabsCertificateTemplateOid -TemplateName $this.CertificateTemplate
+        $eku = if ($this.CertificateTemplate -eq 'ConfigMgrClientDistributionPointCertificate') { '1.3.6.1.5.5.7.3.2' } else { '1.3.6.1.5.5.7.3.1' }
+        $candidates = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction Stop | Where-Object {
+            $_.Subject -eq $subjectName -and $_.NotAfter -gt (Get-Date).AddDays(30)
+        } | Sort-Object NotBefore -Descending)
+        $identityFound = $false
+        foreach ($cert in $candidates) {
+            if (Test-MemLabsPkiCertificateIdentity -Certificate $cert -DnsName $this.DnsName -TemplateOid $templateOid -EnhancedKeyUsage $eku) {
+                $identityFound = $true
+                if ($cert.PublicKey.Oid.Value -eq '1.2.840.113549.1.1.1' -and $cert.PublicKey.Key.KeySize -eq $this.KeyLength) {
+                    return $cert
+                }
+            }
+        }
+        if ($identityFound) {
+            throw "Existing certificate '$($this.FriendlyName)' does not use RSA $($this.KeyLength). It was not replaced; use a fresh lab or explicitly renew the certificate."
+        }
+        return $null
+    }
+
+    [bool] Test() {
+        $cert = $this.FindCertificate()
+        return ($null -ne $cert -and $cert.FriendlyName -eq $this.FriendlyName)
+    }
+
+    [void] Set() {
+        $cert = $this.FindCertificate()
+        if (-not $cert) {
+            $subjectName = $this.Subject
+            if ($subjectName -notmatch '=') { $subjectName = "CN=$subjectName" }
+            Write-Status "Enrolling RSA $($this.KeyLength) certificate '$($this.FriendlyName)' using $($this.CertificateTemplate)."
+            # CertificateDsc CertReq rejects 3072. Native enrollment uses the template's
+            # configured minimum key size and export/provider policy.
+            $enrollment = Get-Certificate -Template $this.CertificateTemplate -SubjectName $subjectName `
+                -DnsName $this.DnsName -CertStoreLocation Cert:\LocalMachine\My -ErrorAction Stop
+            $cert = $enrollment.Certificate
+            if ($enrollment.Status -ne 'Issued' -or -not $cert) {
+                throw "PKI enrollment did not issue '$($this.FriendlyName)' (status $($enrollment.Status))."
+            }
+            if ($cert.PublicKey.Oid.Value -ne '1.2.840.113549.1.1.1' -or $cert.PublicKey.Key.KeySize -ne $this.KeyLength) {
+                throw "PKI enrollment issued an unexpected key for '$($this.FriendlyName)'; expected RSA $($this.KeyLength). Check the certificate template key size."
+            }
+        }
+        $cert.FriendlyName = $this.FriendlyName
+        if (-not $this.Test()) {
+            throw "PKI enrollment readback failed for '$($this.FriendlyName)'."
+        }
+    }
+
+    [PkiCertificateRequest] Get() {
+        return $this
+    }
+}
+
+[DscResource()]
 class AddCertificateToIIS {
     [DscProperty(Key)]
     [string]$FriendlyName

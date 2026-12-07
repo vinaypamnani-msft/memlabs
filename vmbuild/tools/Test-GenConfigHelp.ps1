@@ -110,7 +110,7 @@ foreach ($pair in $defaultProperties.KeyValuePairs) {
 }
 Assert-Help -Label 'Done with changes' -HelpFunction 'Get-NewDomainConfigHelp'
 
-$pkiLabels = @('EnablePKI', 'IssuingCA', 'UseOfflineRoot', 'OfflineRootCA', 'UsePKI for ConfigMgr', 'UsePKI on PS1SITE', 'Done with changes')
+$pkiLabels = @('EnablePKI', 'IssuingCA', 'KeyLength', 'UseOfflineRoot', 'OfflineRootCA', 'UsePKI for ConfigMgr', 'UsePKI on PS1SITE', 'Done with changes')
 foreach ($label in $pkiLabels) {
     Assert-Help -Label $label -HelpFunction 'Get-PKIHelp'
 }
