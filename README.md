@@ -1372,6 +1372,26 @@ Validate with `vmbuild\tools\Test-WindowsOobeRecovery.ps1`. It uses mocked
 Hyper-V/guest operations and disposable files; live recovery viability must
 still be confirmed on the affected host.
 
+### Missing transient ISO recovery before VM startup
+
+The download cache is an optimization, not a prerequisite for powering on a
+retained VM. Phase 0 can start existing VMs before the current cache ISO is built.
+A restored checkpoint can still reference an older content-addressed ISO whose
+host file no longer exists; building a newer ISO does not repair that attachment.
+
+Before starting a stopped VM, MemLabs ejects only missing `cache-<hash>.iso`,
+`dsc-<hash>.iso`, and `tools-<hash>.iso` media from the configured cache-ISO
+directory. Existing media, OS/SQL/ConfigMgr installers, unrelated paths, hard
+disks, and already-running VMs are not changed. Inspection or ejection failures
+are reported without claiming recovery or changing unverified media; normal
+Hyper-V startup still determines whether the VM can run.
+Normal provisioning then resolves/builds the current media and verifies the
+path before mounting it; an unavailable download cache keeps the normal direct
+download fallback. Historical hashes are not recreated with different contents.
+
+Validate with `vmbuild\tools\Test-VmStartupMediaRecovery.ps1`. The regression uses
+mocked Hyper-V operations and does not change any live VMs.
+
 ### Phase 2 DSC staging recovery
 
 A healthy Hyper-V heartbeat does not guarantee that PowerShell Direct can open

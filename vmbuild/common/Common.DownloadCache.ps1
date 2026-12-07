@@ -1347,6 +1347,32 @@ function Dismount-IsoFromAllVMs {
     return $ejected
 }
 
+function Dismount-MissingMemlabsTransientIsosFromVm {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$VmName)
+
+    $isoRoot = $null
+    foreach ($drive in @(Get-VMDvdDrive -VMName $VmName -ErrorAction Stop)) {
+        if (-not $drive.Path) { continue }
+        $leaf = [System.IO.Path]::GetFileName($drive.Path)
+        if ($leaf -notmatch '^(cache|dsc|tools)-[0-9a-f]{12}\.iso$') { continue }
+        if (-not $isoRoot) {
+            $isoRoot = [System.IO.Path]::GetFullPath((Get-MemlabsCacheIsoDir)).TrimEnd('\')
+        }
+        $mediaPath = [System.IO.Path]::GetFullPath($drive.Path)
+        if ([System.IO.Path]::GetDirectoryName($mediaPath).TrimEnd('\') -ine $isoRoot) { continue }
+
+        try {
+            $null = Get-Item -LiteralPath $mediaPath -ErrorAction Stop
+        }
+        catch [System.Management.Automation.ItemNotFoundException] {
+            Set-VMDvdDrive -VMName $VmName -ControllerNumber $drive.ControllerNumber `
+                -ControllerLocation $drive.ControllerLocation -Path $null -ErrorAction Stop
+            Write-Log "${VmName}: ejected missing transient ISO '$mediaPath' before startup; current media will be resolved by the normal provisioning phase." -Warning
+        }
+    }
+}
+
 function Dismount-AllManagedIsosFromVm {
     # Guaranteed, idempotent end-of-build teardown of EVERY memlabs-managed ISO
     # from one VM's DVD drives. "Managed" = any mounted ISO whose file lives under

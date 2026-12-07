@@ -1094,6 +1094,13 @@ function Start-VM2 {
         }
 
         if ($vm) {
+            try {
+                Dismount-MissingMemlabsTransientIsosFromVm -VmName $Name | Out-Null
+            }
+            catch {
+                $mediaRecoveryError = ($_.Exception.Message -replace '\s*\r?\n\s*', ' ').Trim()
+                Write-Log "${Name}: could not verify or eject missing transient ISO media: $mediaRecoveryError. Attempting normal Hyper-V startup without claiming media recovery." -Warning
+            }
             $i = 0
             $running = $false
             # The retry loop can absorb minutes in OOM back-off and stray-mount sweeps
