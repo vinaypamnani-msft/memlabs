@@ -26,6 +26,91 @@ function Get-MemLabsDomainControllerReadinessProbe {
     }
 }
 
+function Wait-MemLabsPhase8DomainController {
+    param(
+        [Parameter(Mandatory)][string]$VmName,
+        [Parameter(Mandatory)][string]$DomainName,
+        [ValidateSet('DC', 'BDC')][string]$Role = 'DC'
+    )
+
+    $readinessProbe = Get-MemLabsDomainControllerReadinessProbe
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $detail = 'No readiness result returned.'
+    for ($attempt = 1; $attempt -le 30 -and $timer.Elapsed.TotalSeconds -lt 300; $attempt++) {
+        $result = Invoke-VmCommand -VmName $VmName -VmDomainName $DomainName -ScriptBlock $readinessProbe `
+            -ArgumentList $Role -AsJob -TimeoutSeconds 30 -SessionMaxRetries 1 -SkipDomainFallback `
+            -SuppressLog -DisplayName 'Phase8-DCReady'
+        if ($result -and $result.ScriptBlockFailed -is [bool] -and -not $result.ScriptBlockFailed) {
+            $snapshot = $result.ScriptBlockOutput
+            if ($snapshot.Ready -is [bool] -and $snapshot.Ready) {
+                Write-Log "[Phase 8] Domain controller $VmName services are ready: Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS)." -LogOnly
+                return $true
+            }
+            $detail = "Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS), Ready=$($snapshot.Ready)"
+        }
+        else {
+            $detail = if ($result) {
+                (@($result.ErrorDetails) + @($result.ScriptBlockOutput)) -join '; '
+            } else { 'No readiness result returned.' }
+        }
+        Write-Log "[Phase 8] Waiting for domain controller $VmName before trust repair (attempt $attempt/30): $detail" -LogOnly
+        $remaining = [int][Math]::Ceiling(300 - $timer.Elapsed.TotalSeconds)
+        if ($attempt -lt 30 -and $remaining -gt 0) { Start-Sleep -Seconds ([Math]::Min(10, $remaining)) }
+    }
+    Write-Log "[Phase 8] Domain controller $VmName did not become ready within the bounded startup wait. No SQL-host trust or membership changes were attempted. Last state: $detail" -Failure
+    return $false
+}
+
+function Get-MemLabsPhase8SqlAdminPreflightProbe {
+    {
+        param(
+            [string]$Account,
+            [pscredential]$RepairCredential,
+            [string]$DomainController,
+            [string]$ExpectedDomain
+        )
+
+        try {
+            $computer = Get-CimInstance -ClassName Win32_ComputerSystem -OperationTimeoutSec 15 -ErrorAction Stop
+            if ($computer.PartOfDomain -ne $true -or $computer.Domain -ine $ExpectedDomain -or
+                $null -eq $computer.DomainRole -or $computer.DomainRole -ge 4) {
+                return 'error: SQL host is not a member computer in the expected domain; refusing secure-channel repair.'
+            }
+            $secure = Test-ComputerSecureChannel -Server $DomainController -ErrorAction Stop
+            if ($secure -isnot [bool]) {
+                return 'error: secure-channel test returned an invalid result; no repair or membership change was attempted.'
+            }
+            $note = ''
+            if (-not $secure) {
+                if (-not $RepairCredential) { return 'error: explicit domain repair credentials are unavailable.' }
+                $repaired = Test-ComputerSecureChannel -Server $DomainController -Repair `
+                    -Credential $RepairCredential -Confirm:$false -ErrorAction Stop
+                if ($repaired -isnot [bool] -or -not $repaired) {
+                    return 'error: secure channel repair returned False or an invalid result; membership was not checked or changed.'
+                }
+                $verified = Test-ComputerSecureChannel -Server $DomainController -ErrorAction Stop
+                if ($verified -isnot [bool] -or -not $verified) {
+                    return 'error: secure channel repair did not pass independent verification; membership was not checked or changed.'
+                }
+                $note = ' (secure channel repaired and verified)'
+            }
+            $groups = @(Get-CimInstance -ClassName Win32_Group -Filter 'LocalAccount = True AND SID = "S-1-5-32-544"' -ErrorAction Stop)
+            if ($groups.Count -ne 1 -or [string]::IsNullOrWhiteSpace("$($groups[0].Name)")) {
+                return 'error: could not resolve one local Administrators group by SID.'
+            }
+            $grpName = $groups[0].Name
+            $g = [ADSI]"WinNT://$env:COMPUTERNAME/$grpName,group"
+            $parts = $Account.Split('\')
+            $path = "WinNT://$($parts[0])/$($parts[1])"
+            if ($g.IsMember($path)) { return "already-member$note" }
+            $g.Add($path)
+            if ($g.IsMember($path)) { return "added$note" }
+            return "error: Add returned success but IsMember still false$note"
+        }
+        catch { return "error: $($_.Exception.Message)" }
+    }
+}
+
 function Test-MemLabsIncludeHiddenVmForPhase {
     param(
         [object] $Vm,
@@ -2219,6 +2304,38 @@ function Start-PhaseJobs {
             ($_.role -eq 'CAS' -or $_.role -eq 'Primary') -and $_.remoteSQLVM
         })
         $preflightFailures = New-Object System.Collections.Generic.List[string]
+        $domainController = "$($deployConfig.parameters.ExistingDCName)"
+        if ($siteServers.Count -gt 0) {
+            if ([string]::IsNullOrWhiteSpace($domainController)) {
+                $domainControllers = @($deployConfig.virtualMachines | Where-Object {
+                        $_.role -eq 'DC' -and (-not $_.domain -or $_.domain -ieq $domain)
+                    })
+                if ($domainControllers.Count -eq 1) { $domainController = "$($domainControllers[0].vmName)" }
+            }
+            $controllerRecords = @($deployConfig.virtualMachines | Where-Object { $_.vmName -eq $domainController })
+            $controllerNodes = @($ConfigurationData.AllNodes | Where-Object { $_.NodeName -eq $domainController })
+            $controllerRole = if (@($controllerRecords | Where-Object Role -eq BDC).Count -gt 0 -or
+                @($controllerNodes | Where-Object Role -eq BDC).Count -gt 0) { 'BDC' } else { 'DC' }
+            if ([string]::IsNullOrWhiteSpace($domainController) -or [string]::IsNullOrWhiteSpace($domain) -or
+                $Common.LocalAdmin -isnot [pscredential]) {
+                $preflightFailures.Add('Could not resolve the domain controller and configured domain repair credentials.') | Out-Null
+            }
+            elseif (-not (Wait-MemLabsPhase8DomainController -VmName $domainController -DomainName $domain -Role $controllerRole)) {
+                $preflightFailures.Add("Domain controller $domainController is not ready for SQL-host trust preflight.") | Out-Null
+            }
+            if ($preflightFailures.Count -gt 0) {
+                foreach ($failure in $preflightFailures) { Write-Log "[Phase 8] Preflight FAILED: $failure" -Failure }
+                return [pscustomobject]@{
+                    Failed = $siteServers.Count; Success = 0; Jobs = 0
+                    Applicable = $true; AdditionalData = $null; PreflightFailed = $true
+                }
+            }
+            $repairUserName = Get-VmSessionCredentialUserName -VmName $domainController -VmDomainName $domain `
+                -AccountName $Common.LocalAdmin.UserName
+            $repairCredential = [pscredential]::new($repairUserName, $Common.LocalAdmin.Password)
+            $repairServer = if ($domainController.Contains('.')) { $domainController } else { "$domainController.$domain" }
+            $sqlAdminProbe = Get-MemLabsPhase8SqlAdminPreflightProbe
+        }
 
         foreach ($ss in $siteServers) {
             # Resolve SQL host set: the remoteSQLVM itself plus its OtherNode
@@ -2333,58 +2450,21 @@ function Start-PhaseJobs {
                 # password rotation, the channel is broken and the add
                 # throws "The trust relationship between this workstation
                 # and the primary domain failed". The scriptblock below
-                # detects that and runs Test-ComputerSecureChannel -Repair
-                # first (PSDirect authenticated us as the domain admin,
-                # which has rights to reset the machine password in AD).
+                # repairs against the selected DC with explicit configured
+                # domain credentials, then independently verifies trust.
+                # PSDirect can be using a local or cached logon token.
                 $attempts = 0
                 $maxAttempts = 3
                 $success = $false
                 $lastError = $null
                 while (-not $success -and $attempts -lt $maxAttempts) {
                     $attempts++
-                    $result = Invoke-VmCommand -VmName $sqlHost -VmDomainName $domain -DisplayName "Ensure $account in local Administrators" -ArgumentList @($account) -SuppressLog -ScriptBlock {
-                        param($acct)
-                        $scNote = ''
-                        # Repair secure channel first if needed -- without it,
-                        # ADSI WinNT://DOMAIN/USER below will throw "trust
-                        # relationship failed" because the principal resolve
-                        # walks NetLogon to a DC.
-                        try {
-                            $sc = Test-ComputerSecureChannel -ErrorAction Stop
-                            if (-not $sc) {
-                                try {
-                                    $sc = Test-ComputerSecureChannel -Repair -ErrorAction Stop
-                                    $scNote = if ($sc) { ' (secure channel repaired)' } else { ' (secure channel repair returned False)' }
-                                }
-                                catch { $scNote = " (secure channel repair threw: $($_.Exception.Message))" }
-                            }
-                        }
-                        catch {
-                            # Test-ComputerSecureChannel can itself throw
-                            # "trust relationship failed" -- treat as broken
-                            # and try -Repair to recover.
-                            try {
-                                $sc = Test-ComputerSecureChannel -Repair -ErrorAction Stop
-                                $scNote = if ($sc) { ' (secure channel repaired after Test threw)' } else { ' (secure channel repair returned False)' }
-                            }
-                            catch { $scNote = " (secure channel repair threw: $($_.Exception.Message))" }
-                        }
-                        try {
-                            $grpName = (Get-CimInstance -ClassName Win32_Group -Filter 'LocalAccount = True AND SID = "S-1-5-32-544"' -ErrorAction Stop).Name
-                            $g = [ADSI]"WinNT://$env:COMPUTERNAME/$grpName,group"
-                            $parts = $acct.Split('\')
-                            $path = "WinNT://$($parts[0])/$($parts[1])"
-                            if ($g.IsMember($path)) { return "already-member$scNote" }
-                            $g.Add($path)
-                            # Verify post-add so a silent ADSI no-op surfaces.
-                            if ($g.IsMember($path)) { return "added$scNote" }
-                            return "error: Add returned success but IsMember still false$scNote"
-                        }
-                        catch {
-                            return "error: $($_.Exception.Message)$scNote"
-                        }
-                    }
-                    if ($result -and -not $result.ScriptBlockFailed) {
+                    $result = Invoke-VmCommand -VmName $sqlHost -VmDomainName $domain `
+                        -DisplayName "Ensure $account in local Administrators" `
+                        -ArgumentList @($account, $repairCredential, $repairServer, $domain) `
+                        -AsJob -TimeoutSeconds 90 -SessionMaxRetries 1 -SkipDomainFallback `
+                        -FailOnRemoteError -SuppressLog -ScriptBlock $sqlAdminProbe
+                    if ($result -and $result.ScriptBlockFailed -is [bool] -and -not $result.ScriptBlockFailed) {
                         $out = "$($result.ScriptBlockOutput)".Trim()
                         if ($out -like 'added*') {
                             $note = if ($attempts -gt 1) { " (attempt $attempts)" } else { '' }
@@ -2584,7 +2664,7 @@ DROP TABLE #memlabs_idxprobe;
             foreach ($f in $preflightFailures) {
                 Write-Log "[Phase 8]   $f" -Failure
             }
-            Write-Log "[Phase 8] Remediation: ensure each listed SQL host is Running and reachable via PowerShell Direct, then re-run with -StartPhase 8. If the SQL host is up but the self-heal still fails, log in and inspect 'net localgroup Administrators' on it." -Failure
+            Write-Log "[Phase 8] Remediation: verify the selected DC is serving AD DS, DNS and Netlogon, then check each SQL host's domain/DNS and secure channel using the configured domain repair credential. Re-run with -StartPhase 8 after readiness/trust is restored; local group membership alone does not prove a healthy trust." -Failure
             return [PSCustomObject]@{
                 Failed          = $siteServers.Count
                 Success         = 0

@@ -1482,6 +1482,22 @@ partial-install/database safeguards still apply when resuming an earlier failure
 
 Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1`.
 
+### Phase 8 restored-domain trust preflight
+
+Before attempting SQL-host machine-account permissions, Phase 8 waits for the
+selected DC's AD DS, Netlogon, and applicable DNS services using bounded PowerShell Direct
+probes. Hyper-V `Running` alone does not satisfy this check. A DC that does not
+become ready stops the phase before trust repair, group changes, or setup jobs.
+
+Secure-channel repair targets that DC and explicitly supplies the configured
+domain credential rather than relying on a local/cached PSDirect logon token.
+Only a domain member in the expected domain is eligible, and a repair must pass
+a separate secure-channel test before Administrators membership is checked or
+changed. Failed/unknown trust cannot be hidden by an existing group membership.
+This path does not rejoin the domain, recreate accounts, or restart SQL.
+
+Validate with `vmbuild\tools\Test-DomainControllerReadinessContract.ps1`.
+
 ### SQLAO canary failure evidence
 
 The canary preserves its first failure in `C:\staging\DSC\SqlAoCanaryFailure.json`
