@@ -418,6 +418,45 @@ $global:Initialize_Disk = {
 }
 
 # Create VM script block
+function Invoke-MemLabsWindowsStartupPreparation {
+    param(
+        [Parameter(Mandatory)][string]$VmName,
+        [Parameter(Mandatory)][string]$VmDomainName,
+        [Parameter(Mandatory)][string]$RootPath
+    )
+
+    $source = [IO.File]::ReadAllText((Join-Path $RootPath 'DSC\phases\Complete-WindowsLa57Cleanup.ps1'))
+    for ($pass = 1; $pass -le 2; $pass++) {
+        $result = Invoke-VmCommand -VmName $VmName -VmDomainName $VmDomainName -AsJob -TimeoutSeconds 420 `
+            -FailOnRemoteError -SuppressLog -DisplayName 'Complete Windows LA57 startup cleanup' `
+            -ScriptBlock ([scriptblock]::Create($source)) -ArgumentList 'Complete'
+        if (-not $result -or $result.ScriptBlockFailed -isnot [bool] -or $result.ScriptBlockFailed -or
+            $result.ScriptBlockOutput.Status -notin @('Completed', 'NotRegistered', 'Disabled') -or
+            $result.ScriptBlockOutput.RebootRequired -isnot [bool]) {
+            $detail = if ($result) {
+                (@($result.ErrorDetails) + @($result.ScriptBlockOutput)) -join '; '
+            } else { 'No result returned.' }
+            Write-Log "$VmName`: Windows startup cleanup failed; role preparation will not continue. $detail" -Failure
+            return $false
+        }
+        Write-Log "$VmName`: Windows startup cleanup status=$($result.ScriptBlockOutput.Status); result=$($result.ScriptBlockOutput.LastTaskResult); rebootRequired=$($result.ScriptBlockOutput.RebootRequired)." -LogOnly
+        if (-not $result.ScriptBlockOutput.RebootRequired) { return $true }
+        if ($pass -eq 2) {
+            Write-Log "$VmName`: Windows servicing still requires a reboot after its single startup-preparation restart; refusing to continue." -Failure
+            return $false
+        }
+        if (-not (Restart-VM2Smart -Name $VmName -Reason 'Phase 1 Windows LA57 startup servicing requires reboot')) {
+            Write-Log "$VmName`: could not complete the required Windows startup-servicing reboot." -Failure
+            return $false
+        }
+        if (-not (Wait-ForVM -VmName $VmName -VmDomainName $VmDomainName -PathToVerify 'C:\Users') -or
+            -not (Wait-MemLabsWindowsClientSetup -VmName $VmName -VmDomainName $VmDomainName)) {
+            Write-Log "$VmName`: Windows did not become ready after its startup-servicing reboot." -Failure
+            return $false
+        }
+    }
+}
+
 $global:VM_Create = {
 
     # Suppress all progress in this child process. CIM cmdlets (Hyper-V,
@@ -1011,6 +1050,11 @@ $global:VM_Create = {
             if (-not $Migrate -and $currentItem.role -ne 'AADClient' -and
                 -not (Wait-MemLabsWindowsClientSetup -VmName $currentItem.vmName -VmDomainName $domainName)) {
                 Write-Log "[Phase $Phase]: $($currentItem.vmName): Windows client setup is not ready. Phase 1 will fail; use -KeepFailedVMs to prevent failed-build cleanup and preserve the VMs for diagnostics." -Failure -OutputStream
+                return
+            }
+            if (-not $Migrate -and $currentItem.role -ne 'AADClient' -and
+                -not (Invoke-MemLabsWindowsStartupPreparation -VmName $currentItem.vmName -VmDomainName $domainName -RootPath $rootPath)) {
+                Write-Log "[Phase $Phase]: $($currentItem.vmName): Windows startup servicing is not ready; refusing to finish new-VM preparation." -Failure -OutputStream
                 return
             }
         }

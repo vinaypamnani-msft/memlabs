@@ -1147,6 +1147,21 @@
             }
         }
 
+        Script CompleteWindowsStartupCleanup {
+            GetScript = { @{ Result = 'Existing Windows La57Cleanup task completion for the current boot' } }
+            TestScript = {
+                & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Test
+            }
+            SetScript = {
+                $result = & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Complete -Verbose
+                if ($result.Status -notin @('Completed', 'NotRegistered', 'Disabled')) {
+                    throw 'Windows startup cleanup did not return a verified result.'
+                }
+            }
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[Script]CompleteWindowsStartupCleanup"
+
         PendingReboot ConfigMgrSetupPrerequisites {
             Name      = 'ConfigMgrSetupPrerequisites'
             DependsOn = $nextDepend

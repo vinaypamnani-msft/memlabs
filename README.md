@@ -1460,8 +1460,21 @@ Validate with `vmbuild\tools\Test-OrphanRunspaceCleanup.ps1`.
 
 ### Phase 8 ConfigMgr prerequisite reboot
 
+New Windows VMs complete the existing Microsoft
+`\Microsoft\Windows\Kernel\La57Cleanup` task immediately after OOBE, before role
+installation and checkpoints. Windows retains the hardware-support decision;
+MemLabs does not force-remove LA57 or change the task definition. A proven CBS
+servicing reboot is completed once and rechecked before preparation succeeds.
+Linux, PXE-only, migration, and AAD OOBE paths are not changed.
+
 CAS and Primary nodes check `PendingReboot` after their prerequisite installers
-and before launching `ScriptWorkflow`. The existing DSC LCM owns the reboot and
+and before launching `ScriptWorkflow`. For restored older checkpoints, Phase 8
+first completes the same Windows startup cleanup so a delayed LA57 capability
+removal cannot introduce a new reboot request after the gate has passed.
+An already-running task is awaited, not restarted; absent/disabled tasks retain
+their existing policy. A failed, modified, unreadable, or timed-out task stops
+preparation explicitly. The wait is bounded to 180 polls/two seconds and six
+minutes, without stopping Windows servicing. The existing DSC LCM owns the reboot and
 configuration resume; no reboot flags are deleted and a node without pending
 servicing work is not rebooted by this check. This prevents setup from spending
 both attempts on a `Pending system restart` prerequisite failure. The existing
