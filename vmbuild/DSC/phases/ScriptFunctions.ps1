@@ -77,10 +77,17 @@ function Invoke-MemLabsDrsGroupSend {
 }
 
 function New-SqlAoNodeConnectionString {
-    param([string]$Server, [string]$Port)
+    param([string]$Server, [string]$Port, [string]$TemplateConnectionString)
 
     $target = $Server
     if ($Port -and $Port -ne '1433') { $target = "$Server,$Port" }
+    if ($TemplateConnectionString) {
+        $builder = [Data.Odbc.OdbcConnectionStringBuilder]::new($TemplateConnectionString)
+        $builder['Server'] = $target
+        $builder['Database'] = 'master'
+        $builder['Connection Timeout'] = 10
+        return $builder.ConnectionString
+    }
     return "Driver={SQL Server};AutoTranslate=no;Server=$target;Database=master;Trusted_Connection=yes;Encrypt=no;TrustServerCertificate=yes;Connection Timeout=10"
 }
 
@@ -112,6 +119,82 @@ function Invoke-SqlAoCommand {
         $connection.Close()
         $connection.Dispose()
     }
+}
+
+function Get-SqlAoCanaryErrorEvidence {
+    param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+
+    $chain = [Collections.Generic.List[object]]::new()
+    $exception = $ErrorRecord.Exception
+    while ($exception -and $chain.Count -lt 8) {
+        $native = [Collections.Generic.List[object]]::new()
+        if ($exception -is [System.Data.Odbc.OdbcException]) {
+            foreach ($errorItem in @($exception.Errors | Select-Object -First 8)) {
+                $message = "$($errorItem.Message)"
+                $native.Add([pscustomobject]@{
+                        SQLState = $errorItem.SQLState
+                        NativeError = $errorItem.NativeError
+                        Message = $message.Substring(0, [Math]::Min(2048, $message.Length))
+                        MessageTruncated = $message.Length -gt 2048
+                    })
+            }
+        }
+        elseif ($exception -is [System.Data.SqlClient.SqlException]) {
+            foreach ($errorItem in @($exception.Errors | Select-Object -First 8)) {
+                $message = "$($errorItem.Message)"
+                $native.Add([pscustomobject]@{
+                        NativeError = $errorItem.Number; State = $errorItem.State; Class = $errorItem.Class
+                        Server = $errorItem.Server; Procedure = $errorItem.Procedure; LineNumber = $errorItem.LineNumber
+                        Message = $message.Substring(0, [Math]::Min(2048, $message.Length))
+                        MessageTruncated = $message.Length -gt 2048
+                    })
+            }
+        }
+        $message = "$($exception.Message)"
+        $chain.Add([pscustomobject]@{
+                Type = $exception.GetType().FullName
+                HResult = $exception.HResult
+                Message = $message.Substring(0, [Math]::Min(2048, $message.Length))
+                MessageTruncated = $message.Length -gt 2048
+                NativeErrors = $native.ToArray()
+                NativeErrorsTruncated = ($exception -is [System.Data.Odbc.OdbcException] -or
+                    $exception -is [System.Data.SqlClient.SqlException]) -and $exception.Errors.Count -gt 8
+            })
+        $exception = $exception.InnerException
+    }
+    $summary = Get-MemLabsExceptionSummary -Exception $ErrorRecord.Exception
+    $stack = "$($ErrorRecord.ScriptStackTrace)"
+    [pscustomobject]@{
+        Summary = $summary.Substring(0, [Math]::Min(8192, $summary.Length))
+        SummaryTruncated = $summary.Length -gt 8192
+        FullyQualifiedErrorId = $ErrorRecord.FullyQualifiedErrorId
+        ScriptStackTrace = $stack.Substring(0, [Math]::Min(8192, $stack.Length))
+        ScriptStackTraceTruncated = $stack.Length -gt 8192
+        Exceptions = $chain.ToArray()
+        ExceptionChainTruncated = $null -ne $exception
+    }
+}
+
+function Test-SqlAoCanaryTransientFailure {
+    param([Parameter(Mandatory)][psobject]$Evidence)
+
+    if ($Evidence.ExceptionChainTruncated) { return $false }
+    $hasTransientError = $false
+    foreach ($exception in $Evidence.Exceptions) {
+        if ($exception.NativeErrorsTruncated) { return $false }
+        foreach ($nativeError in $exception.NativeErrors) {
+            if ($nativeError.PSObject.Properties['Class'] -and $nativeError.Class -ge 20) { return $false }
+            if ($nativeError.NativeError -in @(1205, 1222)) {
+                $hasTransientError = $true
+            }
+            elseif ($nativeError.NativeError -eq 3621 -or
+                ($nativeError.NativeError -eq 0 -and $nativeError.SQLState -like '01*')) {
+                continue
+            }
+            else { return $false }
+        }
+    }
+    return $hasTransientError
 }
 
 function Set-SqlAoLabMaxDop {
@@ -1544,7 +1627,7 @@ function Get-VmSqlConnectionTarget {
     }
 
     $target = if ($sqlServer -like '*.*') { $sqlServer } else { "$sqlServer.$DomainFullName" }
-    if ($sqlInstance -and $sqlInstance.ToUpper() -ne 'MSSQLSERVER') { $target = "$target\$sqlInstance" }
+    if ($sqlInstance -and $sqlInstance.ToUpperInvariant() -ne 'MSSQLSERVER') { $target = "$target\$sqlInstance" }
     if ($sqlPort -and "$sqlPort" -ne '1433') { $target = "$target,$sqlPort" }
     return $target
 }

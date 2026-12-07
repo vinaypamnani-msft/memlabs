@@ -53,6 +53,76 @@ $workDir = Join-Path ([IO.Path]::GetTempPath()) "MemLabs-RoleDiagnostics-$([guid
 $null = New-Item -ItemType Directory -Path $workDir
 try {
     & {
+        $snapshotLoops = @($setupDefinition.FindAll({
+                    param($node)
+                    $node -is [Management.Automation.Language.ForEachStatementAst] -and
+                        $node.Variable.Extent.Text -eq '$snapshotPath' -and
+                        $node.Condition.Extent.Text.Contains('SqlAoCanaryFailure.json')
+                }, $true))
+        Assert-True ($snapshotLoops.Count -eq 1) 'The canary failure snapshot is not in the actual automatic artifact loop.'
+        $capture = [scriptblock]::Create($snapshotLoops[0].Extent.Text)
+        $snapshotFile = Join-Path $workDir 'SqlAoCanaryFailure.json'
+        $snapshotFixture = [pscustomobject]@{ Path = $snapshotFile; RunId = [guid]::NewGuid().ToString() }
+        function Get-Item {
+            [CmdletBinding()]param($LiteralPath)
+            if ($LiteralPath -eq 'C:\staging\DSC\SqlAoCanaryFailure.json') {
+                return Microsoft.PowerShell.Management\Get-Item -LiteralPath $snapshotFixture.Path
+            }
+            throw [Management.Automation.ItemNotFoundException]::new('fixture snapshot absent')
+        }
+        function Get-Content {
+            [CmdletBinding()]param($LiteralPath, [switch]$Raw)
+            if ($LiteralPath -eq 'C:\staging\DSC\ScriptWorkflow.expected.runid') { return $snapshotFixture.RunId }
+            Microsoft.PowerShell.Management\Get-Content -LiteralPath $LiteralPath -Raw
+        }
+        function Test-Path {
+            [CmdletBinding()]param($LiteralPath, $PathType)
+            if ($LiteralPath -eq 'C:\staging\DSC\DRSReadinessFailure.json') { return $false }
+            if ($LiteralPath -eq 'C:\staging\DSC\SqlAoCanaryFailure.json') { return $true }
+            Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+        }
+        $cmArtifacts = [Collections.Generic.List[object]]::new()
+        $productLogInventory = [Collections.Generic.List[object]]::new()
+        $prefix = '{"RunId":"' + $snapshotFixture.RunId + '","Marker":"'
+        $suffix = '"}'
+        [IO.File]::WriteAllText($snapshotFile, ($prefix + ('x' * (4MB - $prefix.Length - $suffix.Length)) + $suffix),
+            [Text.UTF8Encoding]::new($false))
+        & $capture
+        Assert-True ($cmArtifacts.Count -eq 1 -and $cmArtifacts[0].Bytes -eq 4MB) 'The exact 4 MiB current-run snapshot was not captured.'
+        $cmArtifacts.Clear(); $productLogInventory.Clear()
+        [IO.File]::AppendAllText($snapshotFile, ' ')
+        & $capture
+        Assert-True ($cmArtifacts.Count -eq 0 -and
+            ($productLogInventory | Where-Object SourcePath -like '*SqlAoCanaryFailure.json').Error -match 'capture bound') `
+            'An oversized canary snapshot bypassed its measurable capture limit.'
+        $cmArtifacts.Clear(); $productLogInventory.Clear()
+        [IO.File]::WriteAllText($snapshotFile, '{"RunId":"stale"}')
+        & $capture
+        Assert-True ($cmArtifacts.Count -eq 0 -and
+            ($productLogInventory | Where-Object SourcePath -like '*SqlAoCanaryFailure.json').Error -match 'current workflow RunId') `
+            'Stale canary evidence was attributed to the current deployment.'
+
+        $materialize = @($setupDefinition.Body.EndBlock.Statements | Where-Object {
+                ($_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$sqlEvidenceSinceUtc') -or
+                ($_ -is [Management.Automation.Language.IfStatementAst] -and
+                    $_.Clauses[0].Item1.Extent.Text.Contains('$cmEvidence') -and
+                    $_.Clauses[0].Item1.Extent.Text.Contains("'CmArtifacts'"))
+            })
+        Assert-True ($materialize.Count -eq 2) 'Cannot locate snapshot materialization and its event-window initialization.'
+        $failedUtc = [datetime]::UtcNow.AddHours(-1)
+        $cmEvidence = [pscustomobject]@{ CmArtifacts = @([pscustomobject]@{
+                    Name = 'SqlAoCanaryFailure.json'; Bytes = 100; TailLines = 0
+                    Content = (@{ RunId = $snapshotFixture.RunId; FailedAtUtc = $failedUtc.ToString('o') } | ConvertTo-Json)
+                }) }
+        function Protect-MemLabsLogText { param($Text) $Text }
+        function Write-Log { param($Message, [switch]$Warning, [switch]$OutputStream) }
+        $logDir = $workDir; $base = 'snapshot-fixture'; $Phase = 8; $VmName = 'CAS'
+        . ([scriptblock]::Create(($materialize.Extent.Text -join "`n")))
+        Assert-True ([Math]::Abs(($sqlEvidenceSinceUtc - $failedUtc.AddMinutes(-5)).TotalSeconds) -lt 1 -and
+            (Test-Path -LiteralPath (Join-Path $workDir 'snapshot-fixture-SqlAoCanaryFailure.json'))) `
+            'Host materialization omitted the snapshot or moved the event window past a delayed failure.'
+    }
+    & {
         . (Get-TestFunction $mpAst 'Invoke-ManagementPointDiagnosticNative')
         $text = Invoke-ManagementPointDiagnosticNative -FilePath $env:ComSpec -Arguments @('/d', '/c', 'echo success&echo stderr 1>&2&exit /b 0')
         Assert-True ($text -match 'success' -and $text -match 'stderr') 'Native stderr disrupted a successful diagnostic.'
@@ -188,6 +258,7 @@ try {
             $transportFixture.Messages.Add("$Text")
             if ($OutputStream) { [pscustomobject]@{ Text = "$Text"; LogLevel = 2 } }
         }
+        function Protect-MemLabsLogText { param($Text) $Text.Replace('fixture-known-secret', '[REDACTED]') }
         function Invoke-VmCommand {
             param($VmName, $VmDomainName, $ScriptBlock, $ArgumentList, [switch]$AsJob, $TimeoutSeconds,
                 $SessionMaxRetries, [switch]$SuppressLog, [switch]$RequireDomainIdentity, [switch]$FailOnRemoteError, $DisplayName)
@@ -199,10 +270,11 @@ try {
                 return [pscustomobject]@{ CommandResult = $true; ScriptBlockFailed = $false }
             }
             $role = ($DisplayName -split ' ')[1]
-            $expectedTimeout = if ($role -eq 'RP') { 600 } else { 180 }
+            $expectedTimeout = if ($role -eq 'RP') { 600 } elseif ($role -eq 'SqlServer') { 90 } else { 180 }
             Assert-True ($TimeoutSeconds -eq $expectedTimeout -and $ArgumentList[1].AsJson) 'Role capture lost its documented budget or JSON mode.'
             if (($transportFixture.Mode -eq 'TransportFailure' -and $VmName -eq 'MP') -or
-                ($transportFixture.Mode -eq 'PeerFailure' -and $VmName -eq 'PRI')) {
+                ($transportFixture.Mode -eq 'PeerFailure' -and $VmName -eq 'PRI') -or
+                ($transportFixture.Mode -eq 'SqlPeerFailure' -and $VmName -eq 'SQLAO2')) {
                 return [pscustomobject]@{ CommandResult = $false; ScriptBlockFailed = $true; TimedOut = $true; ErrorDetails = @('synthetic timeout') }
             }
             $document = [ordered]@{
@@ -210,6 +282,9 @@ try {
                 CollectionErrors = @(); Logs = @(); SiteCode = $ArgumentList[1].SiteCode
             }
             if ($role -eq 'RP') { $document.Endpoints = @() } else { $document.Probes = @() }
+            if ($role -eq 'SqlServer') {
+                $document.Logs = @([pscustomobject]@{ Content = 'captured SQL failure fixture-known-secret' })
+            }
             if ($transportFixture.Mode -eq 'ProbeFailure' -and $VmName -eq 'MP') { $document.CollectionErrors = @('synthetic probe failure') }
             if ($transportFixture.Mode -eq 'IdentityMismatch' -and $VmName -eq 'MP') { $document.ComputerName = 'WRONG' }
             $json = $document | ConvertTo-Json -Depth 5
@@ -308,6 +383,43 @@ if (-not (Get-Command Test-RoleBootstrapMarker -ErrorAction Ignore) -or
         Assert-True ($status.CaptureStatus -eq 'Partial' -and
             @($status.Targets | Where-Object { $_.CaptureStatus -eq 'Completed' }).Count -eq 2 -and
             @($status.Targets | Where-Object { $_.VmName -eq 'PRI' -and $_.CaptureStatus -eq 'Failed' }).Count -eq 1) 'A failed peer collection suppressed successful source/sibling evidence or lost its failure status.'
+
+        $transportFixture.Mode = 'Success'
+        $cas | Add-Member NoteProperty remoteSQLVM SQLAO1
+        $sql1 = [pscustomobject]@{ vmName = 'SQLAO1'; role = 'SQLAO'; OtherNode = 'SQLAO2'; sqlInstanceName = 'MSSQLSERVER' }
+        $sql2 = [pscustomobject]@{ vmName = 'SQLAO2'; role = 'SQLAO'; OtherNode = 'SQLAO1'; sqlInstanceName = 'LAB' }
+        $unrelatedSql = [pscustomobject]@{ vmName = 'UNRELATEDSQL'; role = 'SQLAO'; OtherNode = 'SQLAO1' }
+        $hierarchy.virtualMachines += @($sql1, $sql2, $unrelatedSql)
+        $transportFixture.Calls.Clear()
+        $sqlSince = [datetime]::UtcNow.AddHours(-1)
+        $null = Save-CMRoleFailureDiagnostics -VmName CAS -DomainName example.test -Phase 8 -DeployConfig $hierarchy -Roles @() -SqlEvidenceSinceUtc $sqlSince
+        $sqlCalls = @($transportFixture.Calls | Where-Object DisplayName -eq 'Capture SqlServer role diagnostics')
+        Assert-True (($sqlCalls.VmName -join ',') -eq 'SQLAO1,SQLAO2' -and
+            $sqlCalls[0].Arguments[1].InstanceName -eq 'MSSQLSERVER' -and
+            $sqlCalls[1].Arguments[1].InstanceName -eq 'LAB' -and
+            @($sqlCalls | Where-Object { $_.Arguments[1].SinceUtc -ne $sqlSince }).Count -eq 0) `
+            'SQL evidence crossed instance/hierarchy/time boundaries or missed the configured AG peer.'
+        $statusFile = Get-ChildItem -LiteralPath $workDir -Filter 'CAS-Phase8-*-RoleDiagnostics.json' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        $status = Get-Content -LiteralPath $statusFile.FullName -Raw | ConvertFrom-Json
+        foreach ($sqlTarget in @($status.Targets | Where-Object Role -eq SqlServer)) {
+            Assert-True ((Get-Content -LiteralPath $sqlTarget.HostPath -Raw) -notmatch 'fixture-known-secret') `
+                'SQL evidence bypassed the host known-credential redactor.'
+        }
+        $transportFixture.Mode = 'SqlPeerFailure'
+        $null = Save-CMRoleFailureDiagnostics -VmName CAS -DomainName example.test -Phase 8 -DeployConfig $hierarchy -Roles @()
+        $statusFile = Get-ChildItem -LiteralPath $workDir -Filter 'CAS-Phase8-*-RoleDiagnostics.json' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        $status = Get-Content -LiteralPath $statusFile.FullName -Raw | ConvertFrom-Json
+        Assert-True ($status.CaptureStatus -eq 'Partial' -and
+            @($status.Targets | Where-Object { $_.VmName -eq 'SQLAO1' -and $_.CaptureStatus -eq 'Completed' }).Count -eq 1 -and
+            @($status.Targets | Where-Object { $_.VmName -eq 'SQLAO2' -and $_.CaptureStatus -eq 'Failed' }).Count -eq 1) `
+            'An unavailable SQL peer suppressed the other replica or was reported as clean evidence.'
+        $transportFixture.Mode = 'Success'
+        $transportFixture.Calls.Clear()
+        $sql2 | Add-Member NoteProperty domain 'other.test'
+        $null = Save-CMRoleFailureDiagnostics -VmName CAS -DomainName example.test -Phase 8 -DeployConfig $hierarchy -Roles @()
+        Assert-True (@($transportFixture.Calls | Where-Object VmName -eq SQLAO2).Count -eq 0 -and
+            ($transportFixture.Messages -join '; ') -match "same-domain SQLAO diagnostic target 'SQLAO2'") `
+            'Foreign-domain SQL metadata was contacted or excluded without an explicit diagnostic.'
     }
 
     & {

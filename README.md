@@ -1469,6 +1469,57 @@ partial-install/database safeguards still apply when resuming an earlier failure
 
 Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1`.
 
+### SQLAO canary failure evidence
+
+The canary preserves its first failure in `C:\staging\DSC\SqlAoCanaryFailure.json`
+before attempting recovery. The snapshot records the workflow RunId, UTC times,
+stage, target, nested exception types, ODBC SQLSTATE/native error numbers, and
+SQL-client severity/state where available. Recovery and both table-cleanup
+outcomes are recorded separately rather than replacing that original error.
+At most two attempts are allowed. A single whole-canary rerun, after a 30-second
+backoff, is permitted only for native SQL deadlock/lock-timeout errors 1205/1222,
+with complete provider evidence, verified original ownership and replica/database
+readiness, successful cleanup, and a durable failure snapshot. Unknown connection
+failures, other/fatal SQL errors, failed recovery/cleanup, and truncated diagnostic
+chains do not qualify. Both attempts remain in the snapshot even if the rerun
+passes; the first error remains authoritative at the top level. SQL, cluster
+services, and VMs are not automatically restarted.
+Known fatal, permission, authentication, and query-shape SQL errors also stop
+readiness polling immediately rather than being hidden by a later healthy probe.
+
+Immediately after the canary writes and before each failover/failback, both
+physical replicas must be healthy and in synchronous-commit mode, and every AG
+database must be joined, online, synchronized, and healthy. The target databases
+must also report failover readiness. Recovery uses the same pre-transition
+checks; it never forces a failover to an unready target. Physical canary
+connections inherit the listener's successfully tested ODBC driver and TLS
+settings while retaining each node's own target/port. No driver is installed or
+silently downgraded.
+
+The host includes the snapshot beside the setup logs, with an explicit 4 MiB
+capture limit. Error evidence retains up to eight exceptions and eight native
+records per exception, with explicit truncation flags and bounded text fields.
+The canary still fails closed; a generic disabled-connection
+message is not automatically accepted as a harmless disconnect.
+
+Phase 8 failures on SQLAO-backed CAS/Primary sites also collect evidence from
+only the configured SQL owner and its same-domain AG peer. The read-only
+collector discovers each instance's ERRORLOG from its registry startup
+parameters, so capture does not require the SQL engine to be running. It retains
+the current and previous logs' last 1000 lines (2048 characters per line), up to
+100 SQL application and cluster system events per channel, and metadata for at
+most 10 dump files. The event window normally starts 30 minutes before capture
+and extends back to five minutes before the captured failure if recovery or
+collection was delayed. Stale failure snapshots are rejected by workflow RunId.
+Dump bodies are not exported.
+Credential-bearing log entries/events are omitted, and the host applies its
+known-credential redactor. Missing or inaccessible evidence is reported as
+partial capture without suppressing available evidence from the other node.
+
+Validate with `vmbuild\tools\Test-SqlAoSetupCanaryRecovery.ps1`,
+`vmbuild\tools\Test-SqlServerFailureDiagnostics.ps1`, and
+`vmbuild\tools\Test-CmRoleFailureDiagnostics.ps1`.
+
 ### Phase 8 ConfigMgr proxy scope
 
 ConfigMgr proxy enable/disable runs against the connected site's systems only.

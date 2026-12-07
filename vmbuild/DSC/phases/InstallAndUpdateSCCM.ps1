@@ -166,7 +166,7 @@ END
     return $true
 }
 
-function Invoke-SqlAoSetupCanary {
+function Invoke-SqlAoSetupCanaryAttempt {
     param(
         [Parameter(Mandatory)][string]$ListenerConnectionString,
         [Parameter(Mandatory)][string]$ListenerName,
@@ -175,7 +175,12 @@ function Invoke-SqlAoSetupCanary {
         [Parameter(Mandatory)][string]$Node1Port,
         [Parameter(Mandatory)][string]$Node2Port,
         [Parameter(Mandatory)][string]$AvailabilityGroupName,
-        [hashtable]$TestHooks
+        [Parameter(Mandatory)][string]$DiagnosticPath,
+        [string]$RunId,
+        [hashtable]$TestHooks,
+        [Parameter(Mandatory)][int]$AttemptNumber,
+        [object[]]$PreviousAttempts = @(),
+        [string]$ExpectedOriginalPrimary
     )
 
     $databaseName = 'TESTDB'
@@ -192,6 +197,20 @@ function Invoke-SqlAoSetupCanary {
     $secondaryConnectionString = $null
     $roleTransitionStarted = $false
     $returnedToOriginalPrimary = $false
+    $startedAtUtc = [DateTime]::UtcNow
+    $stage = 'Initialization'
+    $target = $ListenerName
+    $failedStage = $null
+    $failedTarget = $null
+    $failedAtUtc = $null
+    $failureEvidence = $null
+    $recoveryFinished = $false
+    $retryAllowed = $false
+    $retryReason = 'Not evaluated'
+    $evidenceBeforeRecoveryWritten = $false
+    $snapshotWritten = $false
+    $recoveryErrors = [Collections.Generic.List[object]]::new()
+    $cleanupResults = [Collections.Generic.List[object]]::new()
     $pollAttempts = if ($TestHooks -and $TestHooks.ContainsKey('PollAttempts')) { [int]$TestHooks.PollAttempts } else { 45 }
     $pollSeconds = if ($TestHooks -and $TestHooks.ContainsKey('PollSeconds')) { [int]$TestHooks.PollSeconds } else { 20 }
     $stabilizationSeconds = if ($TestHooks -and $TestHooks.ContainsKey('StabilizationSeconds')) {
@@ -199,6 +218,69 @@ function Invoke-SqlAoSetupCanary {
     }
     else {
         15 * 60
+    }
+
+    function Get-CanaryAttemptEvidence {
+        [pscustomobject]@{
+            Number = $AttemptNumber
+            Status = if ($failed) { 'Failed' } else { 'Passed' }
+            StartedAtUtc = $startedAtUtc.ToString('o')
+            FailedAtUtc = if ($failedAtUtc) { $failedAtUtc.ToString('o') } else { $null }
+            Stage = $failedStage; Target = $failedTarget; OriginalPrimary = $primaryNode
+            Failure = $failureEvidence
+            Recovery = [pscustomobject]@{
+                Status = if (-not $roleTransitionStarted) { 'NotRequired' }
+                    elseif (-not $recoveryFinished) { 'Pending' }
+                    elseif ($returnedToOriginalPrimary) { 'Restored' }
+                    else { 'Failed' }
+                Errors = $recoveryErrors.ToArray()
+            }
+            Cleanup = $cleanupResults.ToArray()
+            Retry = [pscustomobject]@{ Allowed = $retryAllowed; Reason = $retryReason }
+        }
+    }
+
+    function Write-CanaryFailureEvidence {
+        $temporaryPath = "$DiagnosticPath.$([guid]::NewGuid().ToString('N')).tmp"
+        $written = $false
+        try {
+            $attemptEvidence = @($PreviousAttempts) + @((Get-CanaryAttemptEvidence))
+            $firstFailure = @($attemptEvidence | Where-Object Status -eq 'Failed')[0]
+            $document = [ordered]@{
+                SchemaVersion = 2; CapturedAtUtc = [DateTime]::UtcNow.ToString('o')
+                StartedAtUtc = $attemptEvidence[0].StartedAtUtc; FailedAtUtc = $firstFailure.FailedAtUtc
+                RunId = $RunId; ComputerName = $env:COMPUTERNAME
+                AvailabilityGroup = $AvailabilityGroupName; Listener = $ListenerName
+                Nodes = @([pscustomobject]@{ Name = $Node1; Port = $Node1Port },
+                    [pscustomobject]@{ Name = $Node2; Port = $Node2Port })
+                Stage = $firstFailure.Stage; Target = $firstFailure.Target; OriginalPrimary = $firstFailure.OriginalPrimary
+                Failure = $firstFailure.Failure; Recovery = $firstFailure.Recovery; Cleanup = $firstFailure.Cleanup
+                Outcome = if ($failed) { 'Failed' } else { 'PassedAfterRetry' }
+                Attempts = $attemptEvidence
+            }
+            $json = $document | ConvertTo-Json -Depth 16 -ErrorAction Stop
+            if ([Text.Encoding]::UTF8.GetByteCount($json) + 5 -gt 4MB) {
+                throw 'SQLAO failure snapshot exceeds the 4 MiB capture bound.'
+            }
+            $json | Set-Content -LiteralPath $temporaryPath -Encoding UTF8 -ErrorAction Stop
+            if (Test-Path -LiteralPath $DiagnosticPath -ErrorAction Stop) {
+                [IO.File]::Replace($temporaryPath, $DiagnosticPath, [System.Management.Automation.Language.NullString]::Value)
+            }
+            else { [IO.File]::Move($temporaryPath, $DiagnosticPath) }
+            $written = $true
+        }
+        catch {
+            Write-DscStatus "SQLAO canary: could not persist failure evidence '$DiagnosticPath': $($_.Exception.Message). The original SQL failure remains authoritative." -Warning
+        }
+        finally {
+            try {
+                if (Test-Path -LiteralPath $temporaryPath -ErrorAction Stop) {
+                    Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+                }
+            }
+            catch { Write-DscStatus "SQLAO canary: diagnostic temporary-file cleanup failed: $($_.Exception.Message)" -Warning }
+        }
+        return $written
     }
 
     function New-CanaryStageDeadline {
@@ -213,6 +295,23 @@ function Invoke-SqlAoSetupCanary {
             [switch]$Scalar
         )
         Invoke-SqlAoCommand @PSBoundParameters -TestHooks $TestHooks
+    }
+
+    function Test-CanaryProbeMustStop {
+        param([Parameter(Mandatory)][Management.Automation.ErrorRecord]$ErrorRecord)
+
+        $evidence = Get-SqlAoCanaryErrorEvidence -ErrorRecord $ErrorRecord
+        if ($evidence.ExceptionChainTruncated) { return $true }
+        foreach ($exception in $evidence.Exceptions) {
+            if ($exception.NativeErrorsTruncated) { return $true }
+            foreach ($nativeError in $exception.NativeErrors) {
+                if (($nativeError.PSObject.Properties['Class'] -and $nativeError.Class -ge 20) -or
+                    $nativeError.NativeError -in @(102, 105, 207, 208, 229, 297, 300, 596, 823, 824, 825, 832, 3624, 9001, 18456)) {
+                    return $true
+                }
+            }
+        }
+        return $false
     }
 
     function Wait-CanaryReplicaReady {
@@ -248,7 +347,8 @@ WHERE ag.name = N'$($AvailabilityGroupName.Replace("'", "''"))'
                 }
             }
             catch {
-                $lastState = $_.Exception.Message
+                if (Test-CanaryProbeMustStop -ErrorRecord $_) { throw }
+                $lastState = Get-MemLabsExceptionSummary -Exception $_.Exception
             }
             if ($attempt -eq 1 -or $attempt % 5 -eq 0) {
                 Write-DscStatus "SQLAO canary: replica [$NodeName] readiness attempt $attempt/$pollAttempts expected=$ExpectedRole; observed=$lastState"
@@ -271,7 +371,10 @@ WHERE ag.name = N'$($AvailabilityGroupName.Replace("'", "''"))'
                 $lastOwner = "$(Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 30 -Scalar -CommandText "SELECT CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(128))")"
                 if ($lastOwner.Split('.')[0] -ieq $ExpectedNode.Split('.')[0]) { return $true }
             }
-            catch {}
+            catch {
+                if (Test-CanaryProbeMustStop -ErrorRecord $_) { throw }
+                $lastOwner = Get-MemLabsExceptionSummary -Exception $_.Exception
+            }
             if ($attempt -eq 1 -or $attempt % 5 -eq 0) {
                 Write-DscStatus "SQLAO canary: listener [$ListenerName] owner attempt $attempt/$pollAttempts expected=$ExpectedNode; observed=$lastOwner"
             }
@@ -285,6 +388,79 @@ WHERE ag.name = N'$($AvailabilityGroupName.Replace("'", "''"))'
         return $false
     }
 
+    function Wait-CanaryTransitionReady {
+        param(
+            [string]$SourceNode,
+            [string]$SourceConnectionString,
+            [string]$TargetNode,
+            [string]$TargetConnectionString,
+            [DateTime]$DeadlineUtc
+        )
+        if (-not (Wait-CanaryReplicaReady -NodeName $SourceNode -ConnectionString $SourceConnectionString `
+                    -ExpectedRole 'PRIMARY' -DeadlineUtc $DeadlineUtc) -or
+            -not (Wait-CanaryReplicaReady -NodeName $TargetNode -ConnectionString $TargetConnectionString `
+                    -ExpectedRole 'SECONDARY' -DeadlineUtc $DeadlineUtc)) {
+            return $false
+        }
+        foreach ($replica in @(
+                @{ Name = $SourceNode; ConnectionString = $SourceConnectionString; RequireFailoverReady = 0 },
+                @{ Name = $TargetNode; ConnectionString = $TargetConnectionString; RequireFailoverReady = 1 }
+            )) {
+            $ready = $false
+            $lastState = ''
+            for ($attempt = 1; $attempt -le $pollAttempts; $attempt++) {
+                if ([DateTime]::UtcNow -ge $DeadlineUtc) { break }
+                try {
+                    $lastState = "$(Invoke-CanaryCommand -ConnectionString $replica.ConnectionString -TimeoutSeconds 30 -Scalar -CommandText @"
+SELECT ar.availability_mode_desc + N'|' +
+       CONVERT(nvarchar(12), (SELECT COUNT(*) FROM sys.availability_databases_cluster WHERE group_id = ag.group_id)) + N'|' +
+       CONVERT(nvarchar(12), (
+           SELECT COUNT(*)
+           FROM sys.availability_databases_cluster adb
+           JOIN sys.dm_hadr_database_replica_states drs ON drs.group_database_id = adb.group_database_id
+           JOIN sys.dm_hadr_database_replica_cluster_states cs ON cs.group_database_id = adb.group_database_id
+               AND cs.replica_id = drs.replica_id
+           WHERE adb.group_id = ag.group_id AND drs.replica_id = ar.replica_id AND drs.is_local = 1
+             AND drs.database_state = 0 AND drs.is_suspended = 0
+             AND drs.synchronization_state_desc = N'SYNCHRONIZED'
+             AND drs.synchronization_health_desc = N'HEALTHY' AND cs.is_database_joined = 1
+             AND ($($replica.RequireFailoverReady) = 0 OR cs.is_failover_ready = 1)))
+FROM sys.availability_groups ag
+JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = ar.replica_id AND rs.is_local = 1
+WHERE ag.name = N'$($AvailabilityGroupName.Replace("'", "''"))'
+"@)"
+                    $parts = $lastState -split '\|'
+                    $databaseCount = 0
+                    $readyCount = 0
+                    if ($parts.Count -eq 3 -and $parts[0] -eq 'SYNCHRONOUS_COMMIT' -and
+                        [int]::TryParse($parts[1], [ref]$databaseCount) -and $databaseCount -gt 0 -and
+                        [int]::TryParse($parts[2], [ref]$readyCount) -and $readyCount -eq $databaseCount) {
+                        $ready = $true
+                        break
+                    }
+                }
+                catch {
+                    if (Test-CanaryProbeMustStop -ErrorRecord $_) { throw }
+                    $lastState = Get-MemLabsExceptionSummary -Exception $_.Exception
+                }
+                if ($attempt -eq 1 -or $attempt % 5 -eq 0) {
+                    Write-DscStatus "SQLAO canary: all-database readiness [$($replica.Name)] attempt $attempt/$pollAttempts; observed=$lastState"
+                }
+                $remainingSeconds = [int][Math]::Ceiling(($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds)
+                if ($remainingSeconds -le 0) { break }
+                if ($attempt -lt $pollAttempts -and $pollSeconds -gt 0) {
+                    Start-Sleep -Seconds ([Math]::Min($pollSeconds, $remainingSeconds))
+                }
+            }
+            if (-not $ready) {
+                Write-DscStatus "SQLAO canary: [$($replica.Name)] did not reach synchronous-commit readiness for every AG database. Last state: $lastState"
+                return $false
+            }
+        }
+        return $true
+    }
+
     function Restore-CanaryOriginalPrimary {
         if (-not $roleTransitionStarted -or -not $primaryNode -or -not $primaryConnectionString) {
             return $true
@@ -293,44 +469,52 @@ WHERE ag.name = N'$($AvailabilityGroupName.Replace("'", "''"))'
         try {
             $owner = "$(Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 30 -Scalar -CommandText "SELECT CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(128))")"
             if ($owner.Split('.')[0] -ieq $primaryNode.Split('.')[0]) {
+                if (-not (Wait-CanaryTransitionReady -SourceNode $primaryNode -SourceConnectionString $primaryConnectionString `
+                            -TargetNode $secondaryNode -TargetConnectionString $secondaryConnectionString `
+                            -DeadlineUtc (New-CanaryStageDeadline))) {
+                    Write-DscStatus "SQLAO canary recovery: listener reports the original primary [$primaryNode], but the replicas are not ready."
+                    return $false
+                }
                 Write-DscStatus "SQLAO canary recovery: original primary [$primaryNode] is already restored."
                 return $true
             }
         }
         catch {
+            $recoveryErrors.Add((Get-SqlAoCanaryErrorEvidence -ErrorRecord $_))
             Write-DscStatus "SQLAO canary recovery: could not confirm the listener owner before failback: $($_.Exception.Message)"
+            if (Test-CanaryProbeMustStop -ErrorRecord $_) { return $false }
         }
 
         try {
             $recoveryDeadline = New-CanaryStageDeadline
-            if (-not (Wait-CanaryReplicaReady -NodeName $primaryNode -ConnectionString $primaryConnectionString `
-                        -ExpectedRole 'SECONDARY' -DeadlineUtc $recoveryDeadline)) {
-                throw "Original primary [$primaryNode] is not a synchronized secondary."
+            if (-not (Wait-CanaryTransitionReady -SourceNode $secondaryNode -SourceConnectionString $secondaryConnectionString `
+                        -TargetNode $primaryNode -TargetConnectionString $primaryConnectionString -DeadlineUtc $recoveryDeadline)) {
+                throw "The replicas are not ready to restore original primary [$primaryNode]."
             }
             Write-DscStatus "SQLAO canary recovery: attempting failback to original primary [$primaryNode]."
             Invoke-CanaryCommand -ConnectionString $primaryConnectionString -TimeoutSeconds 180 `
                 -CommandText "ALTER AVAILABILITY GROUP $agIdentifier FAILOVER"
             if (-not (Wait-CanaryListenerOwner -ExpectedNode $primaryNode -DeadlineUtc $recoveryDeadline) -or
-                -not (Wait-CanaryReplicaReady -NodeName $primaryNode -ConnectionString $primaryConnectionString `
-                        -ExpectedRole 'PRIMARY' -DeadlineUtc $recoveryDeadline) -or
-                -not (Wait-CanaryReplicaReady -NodeName $secondaryNode -ConnectionString $secondaryConnectionString `
-                        -ExpectedRole 'SECONDARY' -DeadlineUtc $recoveryDeadline)) {
+                -not (Wait-CanaryTransitionReady -SourceNode $primaryNode -SourceConnectionString $primaryConnectionString `
+                        -TargetNode $secondaryNode -TargetConnectionString $secondaryConnectionString -DeadlineUtc $recoveryDeadline)) {
                 throw "Failback to original primary [$primaryNode] did not stabilize."
             }
             Write-DscStatus "SQLAO canary recovery: restored original primary [$primaryNode]."
             return $true
         }
         catch {
+            $recoveryErrors.Add((Get-SqlAoCanaryErrorEvidence -ErrorRecord $_))
             Write-DscStatus "SQLAO canary recovery failed to restore original primary [$primaryNode]: $($_.Exception.Message)"
             return $false
         }
     }
 
     try {
-        $node1ConnectionString = New-SqlAoNodeConnectionString -Server $Node1 -Port $Node1Port
-        $node2ConnectionString = New-SqlAoNodeConnectionString -Server $Node2 -Port $Node2Port
+        $node1ConnectionString = New-SqlAoNodeConnectionString -Server $Node1 -Port $Node1Port -TemplateConnectionString $ListenerConnectionString
+        $node2ConnectionString = New-SqlAoNodeConnectionString -Server $Node2 -Port $Node2Port -TemplateConnectionString $ListenerConnectionString
         Write-DscStatus "SQLAO canary: listener checks use [$ListenerName]; physical replica checks and failover commands use [$Node1,$Node1Port] and [$Node2,$Node2Port]."
 
+        $stage = 'Replica timeout tuning'
         Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 120 -CommandText @"
 DECLARE @sql nvarchar(max) = N'';
 SELECT @sql = @sql +
@@ -361,20 +545,23 @@ IF EXISTS
 "@
         Write-DscStatus "SQLAO canary: slow-host tolerance verified (replica session timeout >=30s; health check timeout >=60s)."
 
+        $stage = 'Initial listener owner and replica health'
         $currentOwner = "$(Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 30 -Scalar -CommandText "SELECT CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(128))")"
         $primaryNode = if ($currentOwner.Split('.')[0] -ieq $Node1.Split('.')[0]) { $Node1 } elseif ($currentOwner.Split('.')[0] -ieq $Node2.Split('.')[0]) { $Node2 } else { throw "Listener owner '$currentOwner' is not either configured SQLAO node." }
         $secondaryNode = if ($primaryNode -ieq $Node1) { $Node2 } else { $Node1 }
         $secondaryConnectionString = if ($secondaryNode -ieq $Node1) { $node1ConnectionString } else { $node2ConnectionString }
         $primaryConnectionString = if ($primaryNode -ieq $Node1) { $node1ConnectionString } else { $node2ConnectionString }
+        if ($ExpectedOriginalPrimary -and $primaryNode -ine $ExpectedOriginalPrimary) {
+            throw "Listener ownership changed between canary attempts; expected original primary [$ExpectedOriginalPrimary], observed [$primaryNode]."
+        }
 
         $initialDeadline = New-CanaryStageDeadline
-        if (-not (Wait-CanaryReplicaReady -NodeName $primaryNode -ConnectionString $primaryConnectionString `
-                    -ExpectedRole 'PRIMARY' -DeadlineUtc $initialDeadline) -or
-            -not (Wait-CanaryReplicaReady -NodeName $secondaryNode -ConnectionString $secondaryConnectionString `
-                    -ExpectedRole 'SECONDARY' -DeadlineUtc $initialDeadline)) {
+        if (-not (Wait-CanaryTransitionReady -SourceNode $primaryNode -SourceConnectionString $primaryConnectionString `
+                    -TargetNode $secondaryNode -TargetConnectionString $secondaryConnectionString -DeadlineUtc $initialDeadline)) {
             throw 'The existing TESTDB AG was not stable before the rehearsal.'
         }
 
+        $stage = 'Pre-failover TESTDB DDL'
         Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 180 -CommandText @"
 USE [$databaseName];
 CREATE TABLE dbo.[$beforeTable] (CanaryId int NOT NULL, Payload char(200) NOT NULL);
@@ -390,19 +577,29 @@ ALTER TABLE dbo.[$beforeTable] ADD CONSTRAINT [PK_$beforeTable] PRIMARY KEY CLUS
 "@
         Write-DscStatus "SQLAO canary: clustered-key DDL passed on TESTDB before failover."
 
+        $stage = 'Pre-failover readiness after TESTDB DDL'
+        $target = $secondaryNode
+        if (-not (Wait-CanaryTransitionReady -SourceNode $primaryNode -SourceConnectionString $primaryConnectionString `
+                    -TargetNode $secondaryNode -TargetConnectionString $secondaryConnectionString `
+                    -DeadlineUtc (New-CanaryStageDeadline))) {
+            throw 'The replicas were not failover-ready after the pre-failover TESTDB writes.'
+        }
+        $stage = 'Failover request'
+        $target = "$secondaryNode,$(if ($secondaryNode -ieq $Node1) { $Node1Port } else { $Node2Port })"
         $roleTransitionStarted = $true
         Invoke-CanaryCommand -ConnectionString $secondaryConnectionString -TimeoutSeconds 180 `
             -CommandText "ALTER AVAILABILITY GROUP $agIdentifier FAILOVER"
+        $stage = 'Post-failover listener and replica health'
+        $target = $ListenerName
         $failoverDeadline = New-CanaryStageDeadline
         if (-not (Wait-CanaryListenerOwner -ExpectedNode $secondaryNode -DeadlineUtc $failoverDeadline) -or
-            -not (Wait-CanaryReplicaReady -NodeName $secondaryNode -ConnectionString $secondaryConnectionString `
-                    -ExpectedRole 'PRIMARY' -DeadlineUtc $failoverDeadline) -or
-            -not (Wait-CanaryReplicaReady -NodeName $primaryNode -ConnectionString $primaryConnectionString `
-                    -ExpectedRole 'SECONDARY' -DeadlineUtc $failoverDeadline)) {
+            -not (Wait-CanaryTransitionReady -SourceNode $secondaryNode -SourceConnectionString $secondaryConnectionString `
+                    -TargetNode $primaryNode -TargetConnectionString $primaryConnectionString -DeadlineUtc $failoverDeadline)) {
             throw 'The first SQLAO canary failover did not stabilize.'
         }
         Write-DscStatus "SQLAO canary: controlled failover to [$secondaryNode] completed."
 
+        $stage = 'Post-failover TESTDB DDL and MERGE'
         Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 180 `
             -CommandText @"
 USE [$databaseName];
@@ -427,14 +624,23 @@ DBCC CHECKTABLE (N'dbo.$beforeTable') WITH NO_INFOMSGS;
 "@
         Write-DscStatus "SQLAO canary: clustered-key DDL and synchronized MERGE passed on TESTDB after failover."
 
+        $stage = 'Pre-failback readiness after TESTDB DDL and MERGE'
+        $target = $primaryNode
+        if (-not (Wait-CanaryTransitionReady -SourceNode $secondaryNode -SourceConnectionString $secondaryConnectionString `
+                    -TargetNode $primaryNode -TargetConnectionString $primaryConnectionString `
+                    -DeadlineUtc (New-CanaryStageDeadline))) {
+            throw 'The replicas were not failback-ready after the post-failover TESTDB writes.'
+        }
+        $stage = 'Failback request'
+        $target = "$primaryNode,$(if ($primaryNode -ieq $Node1) { $Node1Port } else { $Node2Port })"
         Invoke-CanaryCommand -ConnectionString $primaryConnectionString -TimeoutSeconds 180 `
             -CommandText "ALTER AVAILABILITY GROUP $agIdentifier FAILOVER"
+        $stage = 'Post-failback listener and replica health'
+        $target = $ListenerName
         $failbackDeadline = New-CanaryStageDeadline
         if (-not (Wait-CanaryListenerOwner -ExpectedNode $primaryNode -DeadlineUtc $failbackDeadline) -or
-            -not (Wait-CanaryReplicaReady -NodeName $primaryNode -ConnectionString $primaryConnectionString `
-                    -ExpectedRole 'PRIMARY' -DeadlineUtc $failbackDeadline) -or
-            -not (Wait-CanaryReplicaReady -NodeName $secondaryNode -ConnectionString $secondaryConnectionString `
-                    -ExpectedRole 'SECONDARY' -DeadlineUtc $failbackDeadline)) {
+            -not (Wait-CanaryTransitionReady -SourceNode $primaryNode -SourceConnectionString $primaryConnectionString `
+                    -TargetNode $secondaryNode -TargetConnectionString $secondaryConnectionString -DeadlineUtc $failbackDeadline)) {
             throw 'The SQLAO canary failback did not stabilize.'
         }
         $returnedToOriginalPrimary = $true
@@ -442,6 +648,13 @@ DBCC CHECKTABLE (N'dbo.$beforeTable') WITH NO_INFOMSGS;
     }
     catch {
         $failed = $_
+        $failedStage = $stage
+        $failedTarget = $target
+        $failedAtUtc = [DateTime]::UtcNow
+        $failureEvidence = Get-SqlAoCanaryErrorEvidence -ErrorRecord $failed
+        $evidenceBeforeRecoveryWritten = Write-CanaryFailureEvidence
+        Write-DscStatus "SQLAO canary failed at '$failedStage' on '$failedTarget': $($failureEvidence.Summary). Capturing the original error before recovery." -Warning
+        Write-MemLabsExceptionDetails -ErrorRecord $failed -Component 'SQLAOCanary' -Type 2
     }
     finally {
         if ($listener) {
@@ -456,26 +669,113 @@ DBCC CHECKTABLE (N'dbo.$beforeTable') WITH NO_INFOMSGS;
                     'SqlAoCanaryFailbackFailed',
                     [System.Management.Automation.ErrorCategory]::InvalidOperation,
                     $primaryNode)
+                $failedStage = 'Original-primary recovery'
+                $failedTarget = $primaryNode
+                $failedAtUtc = [DateTime]::UtcNow
+                $failureEvidence = Get-SqlAoCanaryErrorEvidence -ErrorRecord $failed
             }
         }
+        $recoveryFinished = $true
         foreach ($table in $tables) {
             try {
                 Invoke-CanaryCommand -ConnectionString $ListenerConnectionString -TimeoutSeconds 180 `
                     -CommandText "USE [$databaseName]; IF OBJECT_ID(N'dbo.$table', N'U') IS NOT NULL DROP TABLE dbo.[$table];"
+                $cleanupResults.Add([pscustomobject]@{ Table = $table; Status = 'RemovedOrAbsent'; Error = $null })
             }
             catch {
-                if (-not $failed) { $failed = $_ }
+                $cleanupError = Get-SqlAoCanaryErrorEvidence -ErrorRecord $_
+                $cleanupResults.Add([pscustomobject]@{ Table = $table; Status = 'Failed'; Error = $cleanupError })
+                if (-not $failed) {
+                    $failed = $_
+                    $failedStage = 'Canary table cleanup'
+                    $failedTarget = $ListenerName
+                    $failedAtUtc = [DateTime]::UtcNow
+                    $failureEvidence = $cleanupError
+                }
                 Write-DscStatus "SQLAO canary cleanup failed for [$table]: $($_.Exception.Message)"
             }
         }
+        if ($failed -or $PreviousAttempts.Count -gt 0) { $snapshotWritten = Write-CanaryFailureEvidence }
     }
 
     if ($failed) {
-        Write-DscStatus "SQLAO failover/DDL canary failed before ConfigMgr setup: $($failed.Exception.Message). Refusing to launch setup.exe." -Failure
+        $retryReason = 'Failure is not an explicitly retryable native SQL deadlock/lock timeout.'
+        if ($AttemptNumber -eq 1 -and (Test-SqlAoCanaryTransientFailure -Evidence $failureEvidence)) {
+            $retryReason = 'Recovery, cleanup, ownership, or durable evidence did not permit a safe rerun.'
+            if ($primaryNode -and $returnedToOriginalPrimary -and $recoveryErrors.Count -eq 0 -and
+                $cleanupResults.Count -eq 2 -and @($cleanupResults | Where-Object Status -ne 'RemovedOrAbsent').Count -eq 0 -and
+                $evidenceBeforeRecoveryWritten -and $snapshotWritten) {
+                $retryDeadline = New-CanaryStageDeadline
+                if ((Wait-CanaryListenerOwner -ExpectedNode $primaryNode -DeadlineUtc $retryDeadline) -and
+                    (Wait-CanaryTransitionReady -SourceNode $primaryNode -SourceConnectionString $primaryConnectionString `
+                        -TargetNode $secondaryNode -TargetConnectionString $secondaryConnectionString -DeadlineUtc $retryDeadline)) {
+                    $retryAllowed = $true
+                    $retryReason = 'Native SQL deadlock/lock timeout; original owner, both replicas, all AG databases, cleanup, and durable evidence verified.'
+                }
+            }
+        }
+        elseif ($AttemptNumber -eq 2) { $retryReason = 'The two-attempt canary budget is exhausted.' }
+        $snapshotWritten = Write-CanaryFailureEvidence
+        if (-not $snapshotWritten) {
+            $retryAllowed = $false
+            $retryReason = 'Could not persist the retry decision; rerunning is disabled.'
+        }
+    }
+    [pscustomobject]@{
+        Success = -not $failed -and ($PreviousAttempts.Count -eq 0 -or $snapshotWritten)
+        RetryAllowed = $retryAllowed
+        Evidence = Get-CanaryAttemptEvidence
+        FailureMessage = if ($failed) { "stage='$failedStage'; target='$failedTarget'; $($failureEvidence.Summary)" }
+            else { 'Could not persist the successful retry outcome; the first failure remains authoritative.' }
+    }
+}
+
+function Invoke-SqlAoSetupCanary {
+    param(
+        [Parameter(Mandatory)][string]$ListenerConnectionString,
+        [Parameter(Mandatory)][string]$ListenerName,
+        [Parameter(Mandatory)][string]$Node1,
+        [Parameter(Mandatory)][string]$Node2,
+        [Parameter(Mandatory)][string]$Node1Port,
+        [Parameter(Mandatory)][string]$Node2Port,
+        [Parameter(Mandatory)][string]$AvailabilityGroupName,
+        [Parameter(Mandatory)][string]$DiagnosticPath,
+        [string]$RunId,
+        [hashtable]$TestHooks
+    )
+    try {
+        if (Test-Path -LiteralPath $DiagnosticPath -ErrorAction Stop) {
+            Remove-Item -LiteralPath $DiagnosticPath -Force -ErrorAction Stop
+        }
+    }
+    catch {
+        Write-DscStatus "SQLAO canary: could not clear previous diagnostic '$DiagnosticPath': $($_.Exception.Message). Prior evidence may remain stale." -Warning
+    }
+    $attempts = [Collections.Generic.List[object]]::new()
+    $expectedOriginalPrimary = $null
+    $retryDelaySeconds = if ($TestHooks -and $TestHooks.ContainsKey('RetryDelaySeconds')) {
+        [int]$TestHooks.RetryDelaySeconds
+    } else { 30 }
+    for ($attemptNumber = 1; $attemptNumber -le 2; $attemptNumber++) {
+        $result = Invoke-SqlAoSetupCanaryAttempt @PSBoundParameters -AttemptNumber $attemptNumber `
+            -PreviousAttempts $attempts.ToArray() -ExpectedOriginalPrimary $expectedOriginalPrimary
+        if ($result.Success) {
+            if ($attemptNumber -gt 1) {
+                Write-DscStatus "SQLAO canary passed on attempt $attemptNumber/2 after a classified transient error. Both attempts remain in '$DiagnosticPath'." -Warning
+            }
+            Write-DscStatus "SQLAO failover/DDL canary completed and removed its TESTDB tables."
+            return $true
+        }
+        $attempts.Add($result.Evidence)
+        if ($attemptNumber -eq 1 -and $result.RetryAllowed) {
+            $expectedOriginalPrimary = $result.Evidence.OriginalPrimary
+            Write-DscStatus "SQLAO canary attempt 1/2 failed with a native SQL deadlock/lock timeout. Recovery, cleanup, and evidence are verified; rerunning the whole canary in $retryDelaySeconds seconds, not replaying the failed command." -Warning
+            if ($retryDelaySeconds -gt 0) { Start-Sleep -Seconds $retryDelaySeconds }
+            continue
+        }
+        Write-DscStatus "SQLAO failover/DDL canary failed before ConfigMgr setup on attempt $attemptNumber/2: $($result.FailureMessage). Refusing to launch setup.exe." -Failure
         return $false
     }
-    Write-DscStatus "SQLAO failover/DDL canary completed and removed its TESTDB tables."
-    return $true
 }
 
 function Format-CmUpdateErrorRecord {
@@ -728,7 +1028,7 @@ if ($Configuration.InstallSCCM.Status -eq 'Running') {
         # Breadcrumb present. Probe the site DB to decide whether setup.exe
         # got far enough to do real damage.
         $cmDbName = "CM_$SiteCode"
-        if ($sqlInstanceName -and $sqlInstanceName.ToUpper() -ne 'MSSQLSERVER') {
+        if ($sqlInstanceName -and $sqlInstanceName.ToUpperInvariant() -ne 'MSSQLSERVER') {
             $sqlDataSource = "$sqlServerName\$sqlInstanceName"
         }
         else {
@@ -865,7 +1165,7 @@ if ($Configuration.InstallSCCM.Status -eq 'Completed') {
         $dbExists = $false
         $sqlReachable = $false
         $cmDbName = "CM_$SiteCode"
-        if ($sqlInstanceName -and $sqlInstanceName.ToUpper() -ne 'MSSQLSERVER') {
+        if ($sqlInstanceName -and $sqlInstanceName.ToUpperInvariant() -ne 'MSSQLSERVER') {
             $sqlDataSource = "$sqlServerName\$sqlInstanceName"
         }
         else {
@@ -1087,11 +1387,11 @@ CurrentBranch=1
         }
     }
 
-    if ($sqlInstanceName.ToUpper() -eq "MSSQLSERVER" -or $installToAO) {
+    if ($sqlInstanceName.ToUpperInvariant() -eq "MSSQLSERVER" -or $installToAO) {
         $cmini = $cmini.Replace('%SQLInstance%', "")
     }
     else {
-        $tinstance = $sqlInstanceName.ToUpper() + "\"
+        $tinstance = $sqlInstanceName.ToUpperInvariant() + "\"
         $cmini = $cmini.Replace('%SQLInstance%', $tinstance)
     }
 
@@ -1677,7 +1977,7 @@ WHERE drs.is_suspended = 1
 
     $sqlCanaryConnectionString = $sqlPreCheckCs
     if (-not $sqlCanaryConnectionString) {
-        $localSqlTarget = if ($sqlInstanceName -and $sqlInstanceName.ToUpper() -ne 'MSSQLSERVER') {
+        $localSqlTarget = if ($sqlInstanceName -and $sqlInstanceName.ToUpperInvariant() -ne 'MSSQLSERVER') {
             "$env:COMPUTERNAME\$sqlInstanceName"
         }
         else {
@@ -1695,7 +1995,8 @@ WHERE drs.is_suspended = 1
         if (-not (Invoke-SqlAoSetupCanary -ListenerConnectionString $sqlCanaryConnectionString `
                     -ListenerName $sqlServerName -Node1 $sqlNode1 -Node2 $sqlNode2 `
                     -Node1Port "$sqlNode1Port" -Node2Port "$sqlNode2Port" `
-                    -AvailabilityGroupName $sqlAOGroupName)) {
+                    -AvailabilityGroupName $sqlAOGroupName -RunId "$ScriptWorkflowRunId" `
+                    -DiagnosticPath (Join-Path $LogPath 'SqlAoCanaryFailure.json'))) {
             return
         }
     }
@@ -3113,7 +3414,7 @@ ORDER BY rd.ID
         # CAS's own site DB data source (for the SQL ground-truth health check below). Mirrors the CAS SQL
         # resolution used elsewhere in this script (honors named instance / non-default or SQLAO port).
         $casSqlDataSource = $sqlServerName
-        if ($sqlInstanceName -and $sqlInstanceName.ToUpper() -ne 'MSSQLSERVER') { $casSqlDataSource = "$sqlServerName\$sqlInstanceName" }
+        if ($sqlInstanceName -and $sqlInstanceName.ToUpperInvariant() -ne 'MSSQLSERVER') { $casSqlDataSource = "$sqlServerName\$sqlInstanceName" }
         if ($sqlPort -and $sqlPort -ne 1433) { $casSqlDataSource = "$sqlServerName,$sqlPort" }
         $casDbName = "CM_$SiteCode"
 
