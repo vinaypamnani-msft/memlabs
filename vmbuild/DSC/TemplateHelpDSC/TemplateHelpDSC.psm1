@@ -3002,6 +3002,29 @@ class WaitForWorkflowReceipt {
     }
 }
 
+function Get-MemLabsConfigMgrSchemaState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SchemaNamingContext)
+
+    $requiredAttributes = @('MS-SMS-Site-Code', 'mS-SMS-Assignment-Site-Code', 'MS-SMS-Site-Boundaries',
+        'MS-SMS-Roaming-Boundaries', 'MS-SMS-Default-MP', 'mS-SMS-Device-Management-Point',
+        'MS-SMS-MP-Name', 'MS-SMS-MP-Address', 'mS-SMS-Health-State', 'mS-SMS-Source-Forest',
+        'MS-SMS-Ranged-IP-Low', 'MS-SMS-Ranged-IP-High', 'mS-SMS-Version', 'mS-SMS-Capabilities')
+    $requiredClasses = @('MS-SMS-Management-Point', 'MS-SMS-Server-Locator-Point',
+        'MS-SMS-Site', 'MS-SMS-Roaming-Boundary-Range')
+    $objects = @(Get-ADObject -SearchBase $SchemaNamingContext `
+            -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction Stop)
+    $attributes = @($objects | Where-Object ObjectClass -eq attributeSchema | Select-Object -ExpandProperty Name)
+    $classes = @($objects | Where-Object ObjectClass -eq classSchema | Select-Object -ExpandProperty Name)
+    $missingAttributes = @($requiredAttributes | Where-Object { $attributes -notcontains $_ })
+    $missingClasses = @($requiredClasses | Where-Object { $classes -notcontains $_ })
+    [pscustomobject]@{
+        Complete = $missingAttributes.Count -eq 0 -and $missingClasses.Count -eq 0
+        MissingAttributes = $missingAttributes
+        MissingClasses = $missingClasses
+    }
+}
+
 [DscResource()]
 class WaitForExtendSchemaFile {
     [DscProperty(Key)]
@@ -3099,7 +3122,7 @@ class WaitForExtendSchemaFile {
             Where-Object { Test-Path $_ } | Select-Object -First 1
 
         if (-not $extExe) {
-            Write-Status "WARNING: extadsch.exe not found in any expected path"
+            throw 'extadsch.exe disappeared from all expected source paths before schema extension.'
         }
         else {
             # --- Pre-flight checks ---
@@ -3107,10 +3130,11 @@ class WaitForExtendSchemaFile {
             $schemaOk = $false
             try {
                 Import-Module ActiveDirectory -ErrorAction Stop
-                $schemaNC = (Get-ADRootDSE).schemaNamingContext
+                $schemaNC = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
+                if ([string]::IsNullOrWhiteSpace($schemaNC)) { throw 'AD returned no schema naming context.' }
             }
             catch {
-                Write-Status "WARNING: Could not query AD schema naming context: $($_.Exception.Message)"
+                throw "Could not query AD schema naming context: $($_.Exception.Message)"
             }
 
             # Verify Schema Admin membership (extadsch.exe requires it)
@@ -3145,19 +3169,10 @@ class WaitForExtendSchemaFile {
             }
 
             # Check if schema is already fully extended (skip extadsch if so)
-            if ($schemaNC) {
-                try {
-                    $existingObjs = @(Get-ADObject -SearchBase $schemaNC `
-                        -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction SilentlyContinue)
-                    if ($existingObjs.Count -ge 18) {
-                        Write-Status "CM schema already extended ($($existingObjs.Count) SMS objects found) - skipping extadsch.exe"
-                        $schemaOk = $true
-                    }
-                    elseif ($existingObjs.Count -gt 0) {
-                        Write-Status "Partial CM schema detected ($($existingObjs.Count)/18 objects) - will attempt to complete"
-                    }
-                }
-                catch {}
+            $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+            if ($schemaState.Complete) {
+                Write-Status 'All required ConfigMgr schema attributes and classes are present; skipping extadsch.exe.'
+                $schemaOk = $true
             }
 
             # Wait for replication convergence before schema extension (multi-DC only)
@@ -3197,19 +3212,28 @@ class WaitForExtendSchemaFile {
                 }
 
                 Write-Status "Running extadsch.exe (attempt $attempt/$maxAttempts): $extExe"
-                $extOutput = & $extExe 2>&1
+                $extOutput = @()
+                $extExitCode = $null
+                $previousPreference = Get-Variable -Name ErrorActionPreference -ValueOnly
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    $extOutput = & $extExe 2>&1
+                    $extExitCode = $LASTEXITCODE
+                }
+                finally { $ErrorActionPreference = $previousPreference }
                 Start-Sleep -Seconds 2
+                Write-Status "extadsch.exe exited with code $extExitCode; verifying the required schema objects."
 
                 # Parse ExtADSch.log for success/failure
                 if (Test-Path $logFile) {
                     $logContent = Get-Content $logFile -Raw
                     if ($logContent -match 'Successfully extended the Active Directory schema') {
-                        Write-Status "Schema extension succeeded (attempt $attempt)"
-                        $schemaOk = $true
-                        break
+                        Write-Status "extadsch.exe reported success (attempt $attempt); independent directory verification is required."
                     }
-                    $failLines = ($logContent -split "`r?`n") | Where-Object { $_ -match 'Failed|Error code' } | Select-Object -First 5
-                    Write-Status "Schema extension failed (attempt $attempt): $($failLines -join ' | ')"
+                    else {
+                        $failLines = ($logContent -split "`r?`n") | Where-Object { $_ -match 'Failed|Error code' } | Select-Object -First 5
+                        Write-Status "Schema extension failed (attempt $attempt): $($failLines -join ' | ')"
+                    }
                 }
                 else {
                     # extadsch.exe ran but didn't produce a log -- likely a
@@ -3222,6 +3246,13 @@ class WaitForExtendSchemaFile {
                     Write-Status "Schema extension (attempt $attempt): extadsch.exe produced no log at $logFile -- check C:\ filesystem permissions. Console: $consoleOut"
                 }
 
+                $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+                if ($schemaState.Complete) {
+                    Write-Status "Schema extension independently verified (attempt $attempt)."
+                    $schemaOk = $true
+                    break
+                }
+                Write-Status "Required schema objects are still missing: attributes=[$($schemaState.MissingAttributes -join ',')]; classes=[$($schemaState.MissingClasses -join ',')]."
                 if ($attempt -lt $maxAttempts) {
                     $delay = 30 * $attempt
                     Write-Status "Retrying schema extension in ${delay}s..."
@@ -3236,41 +3267,9 @@ class WaitForExtendSchemaFile {
                 }
             }
 
-            # Verify all required SMS schema attributes and classes exist.
-            # Catches both fresh extensions and re-runs where extadsch.exe
-            # reports "Failed" but the objects were created by a prior deployment.
-            if (-not $schemaOk -and $schemaNC) {
-                try {
-                    $reqAttrs = @('MS-SMS-Site-Code','mS-SMS-Assignment-Site-Code','MS-SMS-Site-Boundaries',
-                        'MS-SMS-Roaming-Boundaries','MS-SMS-Default-MP','mS-SMS-Device-Management-Point',
-                        'MS-SMS-MP-Name','MS-SMS-MP-Address','mS-SMS-Health-State','mS-SMS-Source-Forest',
-                        'MS-SMS-Ranged-IP-Low','MS-SMS-Ranged-IP-High','mS-SMS-Version','mS-SMS-Capabilities')
-                    $reqClasses = @('MS-SMS-Management-Point','MS-SMS-Server-Locator-Point',
-                        'MS-SMS-Site','MS-SMS-Roaming-Boundary-Range')
-
-                    $found = @(Get-ADObject -SearchBase $schemaNC `
-                        -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction SilentlyContinue |
-                        Select-Object -ExpandProperty Name)
-
-                    $missingA = @($reqAttrs | Where-Object { $found -notcontains $_ })
-                    $missingC = @($reqClasses | Where-Object { $found -notcontains $_ })
-
-                    if ($missingA.Count -eq 0 -and $missingC.Count -eq 0) {
-                        Write-Status "All $($reqAttrs.Count) attributes and $($reqClasses.Count) classes present in schema"
-                        $schemaOk = $true
-                    }
-                    else {
-                        if ($missingA.Count -gt 0) { Write-Status "Missing schema attributes ($($missingA.Count)): $($missingA -join ', ')" }
-                        if ($missingC.Count -gt 0) { Write-Status "Missing schema classes ($($missingC.Count)): $($missingC -join ', ')" }
-                    }
-                }
-                catch {
-                    Write-Status "WARNING: Could not verify schema objects: $($_.Exception.Message)"
-                }
-            }
-
-            if (-not $schemaOk) {
-                Write-Status "WARNING: Schema extension incomplete. AD publishing for ConfigMgr will not work. Check C:\ExtADSch.log on the DC."
+            $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+            if (-not $schemaState.Complete) {
+                throw "ConfigMgr schema extension incomplete after $maxAttempts attempts. Missing attributes=[$($schemaState.MissingAttributes -join ',')]; classes=[$($schemaState.MissingClasses -join ',')]. Check C:\ExtADSch.log on the DC."
             }
         }
         Write-Status "Done Extending Schema"
@@ -3289,12 +3288,12 @@ class WaitForExtendSchemaFile {
             Import-Module ActiveDirectory -ErrorAction Stop
             $schemaNC = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
             if ($schemaNC) {
-                $smsObjs = @(Get-ADObject -SearchBase $schemaNC -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction Stop)
-                if ($smsObjs.Count -ge 18) {
-                    Write-Status "CM AD schema already extended ($($smsObjs.Count) MS-SMS-* objects present) -- skipping the extadsch.exe media wait/re-run."
+                $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+                if ($schemaState.Complete) {
+                    Write-Status 'All required ConfigMgr schema attributes and classes are present; skipping the extadsch.exe media wait/re-run.'
                     return $true
                 }
-                Write-Status "CM AD schema not yet extended ($($smsObjs.Count)/18 MS-SMS-* objects) -- will wait for media and run extadsch."
+                Write-Status "CM AD schema is incomplete: attributes=[$($schemaState.MissingAttributes -join ',')]; classes=[$($schemaState.MissingClasses -join ',')]."
             }
         }
         catch {

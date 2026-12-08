@@ -714,17 +714,17 @@
 
         $nextDepend = $waitOnDependency
 
-        if ($CSName -or $PSName) {
+        $dcDomain = if ($ThisVM.Domain) { $ThisVM.Domain } else { $deployConfig.parameters.domainName }
+        $domainTops = @($deployConfig.virtualMachines | Where-Object {
+                $_.Role -in 'CAS', 'Primary' -and -not $_.parentSiteCode -and
+                (-not $_.Domain -or $_.Domain -eq $dcDomain)
+            })
+        if ($domainTops.Count -gt 0 -or $CSName -or $PSName) {
             # AD schema extensions are cumulative -- a single extension by the
             # highest-version top-level site server in this domain covers every
             # hierarchy. Prefer tech-preview (newer schema) over current-branch.
-            # Falls back to legacy $CSName/$PSName if no top-levels are visible
+            # Falls back to legacy $CSName/$PSName if no top-levels are present
             # in this deployConfig snapshot.
-            $dcDomain = if ($ThisVM.Domain) { $ThisVM.Domain } else { $deployConfig.parameters.domainName }
-            $domainTops = @($deployConfig.virtualMachines | Where-Object {
-                    $_.Role -in 'CAS', 'Primary' -and -not $_.parentSiteCode -and
-                    (-not $_.Domain -or $_.Domain -eq $dcDomain)
-                })
             $schemaServer = $domainTops | Where-Object {
                 $vmCmo = if ($_.cmOptions) { $_.cmOptions } else { $deployConfig.cmOptions }
                 $vmCmo.version -eq 'tech-preview'
@@ -754,6 +754,7 @@
                 DependsOn            = "[WriteStatus]WaitExtSchema"
                 PsDscRunAsCredential = $DomainCreds
             }
+            $nextDepend = "[WaitForExtendSchemaFile]WaitForExtendSchemaFile"
         }
 
         WriteStatus Complete {

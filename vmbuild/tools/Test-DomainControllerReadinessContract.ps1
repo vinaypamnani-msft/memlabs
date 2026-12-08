@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Verifies domain-controller readiness handles exact-main BDCs without DNS.
+    Verifies bounded authenticated Phase 8 directory readiness and safe member trust repair.
 #>
 [CmdletBinding()]
 param()
@@ -58,6 +58,95 @@ function Assert-True {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw $Message }
 }
+$fixtureCredential = [pscredential]::new('operator@example.test',
+    (ConvertTo-SecureString 'fixture-only-not-a-real-password' -AsPlainText -Force))
+$directoryProbeText = (Get-MemLabsDomainControllerReadinessProbe).ToString()
+$ldapAdapter = '[DirectoryServices.Protocols.LdapConnection]::new($DomainController)'
+Assert-True ($directoryProbeText.Contains($ldapAdapter)) 'The expected native LDAP dependency was not found.'
+$directoryProbeText = $directoryProbeText.Replace($ldapAdapter, '(New-FixtureDirectoryConnection -Server $DomainController)')
+function Invoke-DirectoryReadinessFixture {
+    param([Parameter(Mandatory)][string]$Scenario)
+
+    & {
+        $script:ServiceStates = @{ Netlogon = 'Running'; NTDS = 'Running'; DNS = 'Running' }
+        if ($Scenario -eq 'LegacyBDC') { $script:ServiceStates.Remove('DNS') }
+        if ($Scenario -eq 'ServicesStopped') { $script:ServiceStates.NTDS = 'Stopped' }
+        $fixtureState = @{ Binds = 0; Searches = 0; Disposals = 0; Connection = $null }
+        function New-FixtureDirectoryConnection {
+            param($Server)
+            Assert-True ($Server -eq 'DC1.example.test') 'LDAP did not target the selected DC FQDN.'
+            $connection = [pscustomobject]@{
+                AuthType = $null; Credential = $null; Timeout = $null
+                SessionOptions = [pscustomobject]@{
+                    ProtocolVersion = 2; Signing = $false; Sealing = $false; ReferralChasing = $null
+                }
+                State = $fixtureState
+            }
+            $connection | Add-Member ScriptMethod Bind {
+                $this.State.Binds++
+                if ($Scenario -eq 'BadCredential') {
+                    throw [DirectoryServices.Protocols.LdapException]::new(49, 'Fixture credential rejected.')
+                }
+                if ($Scenario -eq 'DirectoryUnavailable') {
+                    throw [DirectoryServices.Protocols.LdapException]::new(81, 'Fixture directory not available yet.')
+                }
+            }
+            $connection | Add-Member ScriptMethod SendRequest {
+                param($Request, $Timeout)
+                $this.State.Searches++
+                Assert-True ($Timeout.TotalSeconds -eq 10 -and
+                    $Request.Scope -eq [DirectoryServices.Protocols.SearchScope]::Base -and
+                    $Request.DistinguishedName -eq '' -and
+                    $Request.Attributes.Contains('defaultNamingContext') -and
+                    $Request.Attributes.Contains('dnsHostName') -and
+                    $Request.Attributes.Contains('isSynchronized')) 'LDAP lost its bounded RootDSE proof.'
+                $domain = if ($Scenario -eq 'WrongDomain') { 'DC=other,DC=test' } else { 'DC=example,DC=test' }
+                $server = if ($Scenario -eq 'WrongDC') { 'DC2.example.test' } else { 'DC1.example.test' }
+                $synchronized = if ($Scenario -eq 'NotSynchronized') { 'FALSE' } else { 'TRUE' }
+                $attributes = @{
+                    defaultNamingContext = [DirectoryServices.Protocols.DirectoryAttribute]::new('defaultNamingContext', $domain)
+                    dnsHostName = [DirectoryServices.Protocols.DirectoryAttribute]::new('dnsHostName', $server)
+                    isSynchronized = [DirectoryServices.Protocols.DirectoryAttribute]::new('isSynchronized', $synchronized)
+                }
+                if ($Scenario -eq 'MissingProof') { $attributes.Remove('isSynchronized') }
+                [pscustomobject]@{
+                    ResultCode = if ($Scenario -eq 'AccessDenied') { 50 } else { 0 }
+                    Entries = @([pscustomobject]@{ Attributes = $attributes })
+                }
+            }
+            $connection | Add-Member ScriptMethod Dispose { $this.State.Disposals++ }
+            $fixtureState.Connection = $connection
+            return $connection
+        }
+        $role = if ($Scenario -eq 'LegacyBDC') { 'BDC' } else { 'DC' }
+        $output = & ([scriptblock]::Create($directoryProbeText)) $role example.test DC1.example.test $fixtureCredential
+        [pscustomobject]@{ Output = $output; State = $fixtureState }
+    }
+}
+foreach ($scenario in @('Healthy', 'LegacyBDC')) {
+    $case = Invoke-DirectoryReadinessFixture -Scenario $scenario
+    Assert-True ($case.Output.Ready -eq $true -and $case.Output.DirectoryChecked -eq $true -and
+        $case.Output.DirectoryReady -eq $true -and $case.State.Binds -eq 1 -and $case.State.Searches -eq 1 -and
+        $case.State.Disposals -eq 1 -and $case.State.Connection.SessionOptions.Signing -and
+        $case.State.Connection.SessionOptions.Sealing -and $case.State.Connection.SessionOptions.ProtocolVersion -eq 3 -and
+        $case.State.Connection.SessionOptions.ReferralChasing -eq [DirectoryServices.Protocols.ReferralChasingOptions]::None -and
+        $case.State.Connection.AuthType -eq [DirectoryServices.Protocols.AuthType]::Negotiate -and
+        $case.State.Connection.Credential.UserName -eq 'operator@example.test' -and
+        $case.State.Connection.Timeout.TotalSeconds -eq 10) `
+        "$scenario lost authenticated, signed/sealed, bounded directory readiness."
+}
+foreach ($scenario in @('DirectoryUnavailable', 'NotSynchronized', 'MissingProof', 'WrongDomain', 'WrongDC',
+        'BadCredential', 'AccessDenied')) {
+    $case = Invoke-DirectoryReadinessFixture -Scenario $scenario
+    $permanent = $scenario -in @('WrongDomain', 'WrongDC', 'BadCredential', 'AccessDenied')
+    Assert-True ($case.Output.Ready -eq $false -and $case.Output.DirectoryReady -eq $false -and
+        $case.Output.PermanentFailure -eq $permanent -and $case.Output.DirectoryError -and $case.State.Disposals -eq 1) `
+        "$scenario was accepted as ready, lost its diagnostic, or misclassified a permanent failure."
+}
+$case = Invoke-DirectoryReadinessFixture -Scenario ServicesStopped
+Assert-True ($case.Output.Ready -eq $false -and $case.Output.DirectoryChecked -eq $false -and
+    $case.State.Binds -eq 0) 'Stopped directory services were accepted or caused an unnecessary LDAP operation.'
+
 function Invoke-Phase8DcWaitFixture {
     param([Parameter(Mandatory)][string]$Scenario, [string]$Role = 'DC')
 
@@ -68,13 +157,21 @@ function Invoke-Phase8DcWaitFixture {
                 $SessionMaxRetries, [switch]$SkipDomainFallback, [switch]$SuppressLog, $DisplayName)
             $fixtureState.Calls++
             Assert-True ($AsJob -and $TimeoutSeconds -eq 30 -and $SessionMaxRetries -eq 1 -and
-                $SkipDomainFallback -and $ArgumentList -eq $Role) 'DC startup probes lost their bounded transport or actual DC role.'
+                $SkipDomainFallback -and $ArgumentList.Count -eq 4 -and $ArgumentList[0] -eq $Role -and
+                $ArgumentList[1] -eq 'example.test' -and $ArgumentList[2] -eq 'DC1.example.test' -and
+                $ArgumentList[3] -is [pscredential] -and
+                $ArgumentList[3].UserName -eq 'operator@example.test') `
+                'DC startup probes lost their bounded transport, actual DC role, or explicit directory identity.'
             [pscustomobject]@{
                 ScriptBlockFailed = $Scenario -eq 'TransportFailure'
                 ScriptBlockOutput = [pscustomobject]@{
                     Ready = if ($Scenario -eq 'Malformed') { 'True' }
-                        else { $Scenario -eq 'Ready' -and $fixtureState.Calls -ge 3 }
+                        else { ($Scenario -eq 'Ready' -and $fixtureState.Calls -ge 3) -or $Scenario -eq 'NoDirectoryProof' }
                     Netlogon = 'Running'; NTDS = 'Running'; DNS = 'Running'
+                    DirectoryChecked = $Scenario -ne 'NoDirectoryProof'
+                    DirectoryReady = ($Scenario -eq 'Ready' -and $fixtureState.Calls -ge 3) -or $Scenario -eq 'Malformed'
+                    DirectoryError = 'Fixture directory state.'
+                    PermanentFailure = $Scenario -eq 'PermanentFailure'
                 }
                 ErrorDetails = @()
             }
@@ -87,7 +184,8 @@ function Invoke-Phase8DcWaitFixture {
             param($Message, [switch]$LogOnly, [switch]$Failure)
             if ($Failure) { $fixtureState.Failures.Add("$Message") }
         }
-        $ready = Wait-MemLabsPhase8DomainController -VmName DC1 -DomainName example.test -Role $Role
+        $ready = Wait-MemLabsPhase8DomainController -VmName DC1 -DomainName example.test `
+            -Credential $fixtureCredential -Role $Role
         [pscustomobject]@{ Ready = $ready; State = $fixtureState }
     }
 }
@@ -96,12 +194,16 @@ Assert-True ($case.Ready -eq $true -and $case.State.Calls -eq 3 -and $case.State
     'Phase 8 did not wait for the DC instead of trusting its Running VM state.'
 $case = Invoke-Phase8DcWaitFixture -Scenario Ready -Role BDC
 Assert-True ($case.Ready -eq $true) 'Phase 8 replaced a legacy no-DNS BDC role with a primary-DC DNS requirement.'
-foreach ($scenario in @('NotReady', 'Malformed', 'TransportFailure')) {
+foreach ($scenario in @('NotReady', 'Malformed', 'TransportFailure', 'NoDirectoryProof')) {
     $case = Invoke-Phase8DcWaitFixture -Scenario $scenario
     Assert-True ($case.Ready -eq $false -and $case.State.Calls -eq 30 -and
         $case.State.Sleeps -eq 29 -and $case.State.Failures.Count -eq 1) `
         "$scenario did not fail closed after the bounded DC readiness wait."
 }
+$case = Invoke-Phase8DcWaitFixture -Scenario PermanentFailure
+Assert-True ($case.Ready -eq $false -and $case.State.Calls -eq 1 -and
+    $case.State.Sleeps -eq 0 -and $case.State.Failures.Count -eq 1) `
+    'Known credential/scope failures consumed retries instead of stopping before any trust repair.'
 
 $probeText = (Get-MemLabsPhase8SqlAdminPreflightProbe).ToString()
 $nativeAdapter = '[ADSI]"WinNT://$env:COMPUTERNAME/$grpName,group"'
@@ -180,4 +282,4 @@ $case = Invoke-SqlTrustFixture -Scenario AddNoOp
 Assert-True ($case.Output -like 'error:*IsMember still false*' -and $case.State.Adds -eq 1) `
     'An ADSI no-op was accepted without verifying the resulting membership.'
 
-Write-Host 'PASS -- Phase8 waits for bounded DC service readiness, repairs only verified member trust with explicit credentials, verifies repair before localized group changes, and preserves fail-closed behavior.'
+Write-Host 'PASS -- Phase8 requires bounded authenticated/synchronized RootDSE readiness, rejects wrong scope/credentials, repairs only verified member trust, and preserves localized group behavior.'

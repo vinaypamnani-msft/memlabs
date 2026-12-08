@@ -1504,7 +1504,12 @@ Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1` and
 
 Before attempting SQL-host machine-account permissions, Phase 8 waits for the
 selected DC's AD DS, Netlogon, and applicable DNS services using bounded PowerShell Direct
-probes. Hyper-V `Running` alone does not satisfy this check. A DC that does not
+probes, then binds to that controller with the configured domain credential using
+signed/sealed LDAP. RootDSE must identify the expected domain and controller and
+report completed initial synchronization. Each directory bind/search has a
+10-second timeout. Wrong scope, invalid credentials, and denied directory access
+stop immediately; transient startup states retain the bounded wait.
+Hyper-V `Running` or service state alone does not satisfy this check. A DC that does not
 become ready stops the phase before trust repair, group changes, or setup jobs.
 
 Secure-channel repair targets that DC and explicitly supplies the configured
@@ -1515,6 +1520,21 @@ changed. Failed/unknown trust cannot be hidden by an existing group membership.
 This path does not rejoin the domain, recreate accounts, or restart SQL.
 
 Validate with `vmbuild\tools\Test-DomainControllerReadinessContract.ps1`.
+
+### ConfigMgr AD schema completion
+
+Phase 8 selects schema media from same-domain top-level sites even when restore
+metadata marks them hidden. Tech-preview media retains priority when present.
+The DC cannot report `Complete!` before its schema resource succeeds.
+
+Schema readiness requires all 14 required ConfigMgr attributes and four classes
+with their correct schema object types. A count of SMS-prefixed objects or a
+success line in `ExtADSch.log` is not proof. Every extension attempt is followed
+by independent directory readback; missing objects after three attempts or a
+directory query failure stops DSC with the actual error. An already complete
+schema remains a read-only success without waiting for installation media.
+
+Validate with `vmbuild\tools\Test-ConfigMgrSchemaExtension.ps1`.
 
 ### SQLAO canary failure evidence
 

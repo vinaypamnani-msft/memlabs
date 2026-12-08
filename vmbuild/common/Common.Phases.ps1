@@ -2,7 +2,12 @@
 
 function Get-MemLabsDomainControllerReadinessProbe {
     {
-        param([string] $Role)
+        param(
+            [string]$Role,
+            [string]$ExpectedDomain,
+            [string]$DomainController,
+            [pscredential]$Credential
+        )
 
         $netlogonService = Get-Service -Name Netlogon -ErrorAction SilentlyContinue
         $dnsService = Get-Service -Name DNS -ErrorAction SilentlyContinue
@@ -12,16 +17,83 @@ function Get-MemLabsDomainControllerReadinessProbe {
         $netlogonState = if ($netlogonService) { "$($netlogonService.Status)" } else { 'NotInstalled' }
         $dnsState = if ($dnsService) { "$($dnsService.Status)" } else { 'NotInstalled' }
         $ntdsState = if ($ntdsService) { "$($ntdsService.Status)" } else { 'NotInstalled' }
+        $servicesReady = $netlogonState -eq 'Running' -and $ntdsState -eq 'Running' -and
+            (-not $dnsRequired -or $dnsState -eq 'Running')
+        $requiresDirectory = -not [string]::IsNullOrWhiteSpace($ExpectedDomain)
+        $directoryChecked = $false
+        $directoryReady = -not $requiresDirectory
+        $directoryError = $null
+        $permanentFailure = $false
+        if ($requiresDirectory -and $servicesReady) {
+            $directoryChecked = $true
+            $connection = $null
+            try {
+                if (-not $Credential -or [string]::IsNullOrWhiteSpace($DomainController)) {
+                    $permanentFailure = $true
+                    throw 'Explicit directory credentials and a selected controller are required.'
+                }
+                Add-Type -AssemblyName System.DirectoryServices.Protocols -ErrorAction Stop
+                $connection = [DirectoryServices.Protocols.LdapConnection]::new($DomainController)
+                $connection.AuthType = [DirectoryServices.Protocols.AuthType]::Negotiate
+                $connection.Credential = $Credential.GetNetworkCredential()
+                $connection.Timeout = [TimeSpan]::FromSeconds(10)
+                $connection.SessionOptions.ProtocolVersion = 3
+                $connection.SessionOptions.Signing = $true
+                $connection.SessionOptions.Sealing = $true
+                $connection.SessionOptions.ReferralChasing = [DirectoryServices.Protocols.ReferralChasingOptions]::None
+                $connection.Bind()
+                $request = [DirectoryServices.Protocols.SearchRequest]::new(
+                    '', '(objectClass=*)', [DirectoryServices.Protocols.SearchScope]::Base,
+                    [string[]]@('defaultNamingContext', 'dnsHostName', 'isSynchronized'))
+                $reply = $connection.SendRequest($request, [TimeSpan]::FromSeconds(10))
+                if ([int]$reply.ResultCode -in @(49, 50)) { $permanentFailure = $true }
+                if ($reply.ResultCode -ne [DirectoryServices.Protocols.ResultCode]::Success -or
+                    $reply.Entries.Count -ne 1) { throw 'RootDSE returned no unique successful directory response.' }
+                $entry = $reply.Entries[0]
+                foreach ($attributeName in @('defaultNamingContext', 'dnsHostName', 'isSynchronized')) {
+                    if (-not $entry.Attributes[$attributeName]) { throw "RootDSE omitted $attributeName." }
+                }
+                $namingContext = $entry.Attributes['defaultNamingContext'].GetValues([string])[0]
+                $dnsHostName = $entry.Attributes['dnsHostName'].GetValues([string])[0]
+                $synchronized = $entry.Attributes['isSynchronized'].GetValues([string])[0]
+                $expectedNamingContext = ($ExpectedDomain.TrimEnd('.').Split('.') |
+                    ForEach-Object { "DC=$_" }) -join ','
+                if ($namingContext -ine $expectedNamingContext -or
+                    $dnsHostName.TrimEnd('.') -ine $DomainController.TrimEnd('.')) {
+                    $permanentFailure = $true
+                    throw "RootDSE identity mismatch: domain=$namingContext; controller=$dnsHostName."
+                }
+                $directoryReady = $synchronized -ieq 'TRUE'
+                if (-not $directoryReady) { $directoryError = 'The selected directory has not completed initial synchronization.' }
+            }
+            catch {
+                $directoryError = "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
+                $cause = $_.Exception
+                while ($cause) {
+                    $ldapResultCode = $null
+                    if ($cause.GetType().FullName -eq 'System.DirectoryServices.Protocols.LdapException') {
+                        $ldapResultCode = $cause.ErrorCode
+                    }
+                    elseif ($cause.GetType().FullName -eq 'System.DirectoryServices.Protocols.DirectoryOperationException' -and
+                        $cause.Response) { $ldapResultCode = [int]$cause.Response.ResultCode }
+                    if ($ldapResultCode -in @(49, 50)) { $permanentFailure = $true }
+                    $cause = $cause.InnerException
+                }
+            }
+            finally { if ($connection) { $connection.Dispose() } }
+        }
 
         [pscustomobject]@{
-            Ready = $netlogonState -eq 'Running' -and
-                $ntdsState -eq 'Running' -and
-                (-not $dnsRequired -or $dnsState -eq 'Running')
+            Ready = $servicesReady -and $directoryReady
             Role = $Role
             Netlogon = $netlogonState
             DNS = $dnsState
             NTDS = $ntdsState
             DNSRequired = $dnsRequired
+            DirectoryChecked = $directoryChecked
+            DirectoryReady = $directoryReady
+            DirectoryError = $directoryError
+            PermanentFailure = $permanentFailure
         }
     }
 }
@@ -30,23 +102,32 @@ function Wait-MemLabsPhase8DomainController {
     param(
         [Parameter(Mandatory)][string]$VmName,
         [Parameter(Mandatory)][string]$DomainName,
+        [Parameter(Mandatory)][pscredential]$Credential,
         [ValidateSet('DC', 'BDC')][string]$Role = 'DC'
     )
 
     $readinessProbe = Get-MemLabsDomainControllerReadinessProbe
+    $controllerFqdn = if ($VmName.Contains('.')) { $VmName } else { "$VmName.$DomainName" }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $detail = 'No readiness result returned.'
     for ($attempt = 1; $attempt -le 30 -and $timer.Elapsed.TotalSeconds -lt 300; $attempt++) {
         $result = Invoke-VmCommand -VmName $VmName -VmDomainName $DomainName -ScriptBlock $readinessProbe `
-            -ArgumentList $Role -AsJob -TimeoutSeconds 30 -SessionMaxRetries 1 -SkipDomainFallback `
+            -ArgumentList @($Role, $DomainName, $controllerFqdn, $Credential) `
+            -AsJob -TimeoutSeconds 30 -SessionMaxRetries 1 -SkipDomainFallback `
             -SuppressLog -DisplayName 'Phase8-DCReady'
         if ($result -and $result.ScriptBlockFailed -is [bool] -and -not $result.ScriptBlockFailed) {
             $snapshot = $result.ScriptBlockOutput
-            if ($snapshot.Ready -is [bool] -and $snapshot.Ready) {
-                Write-Log "[Phase 8] Domain controller $VmName services are ready: Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS)." -LogOnly
+            if ($snapshot.Ready -is [bool] -and $snapshot.Ready -and
+                $snapshot.DirectoryChecked -is [bool] -and $snapshot.DirectoryChecked -and
+                $snapshot.DirectoryReady -is [bool] -and $snapshot.DirectoryReady) {
+                Write-Log "[Phase 8] Domain controller $VmName services and authenticated RootDSE are ready: Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS)." -LogOnly
                 return $true
             }
-            $detail = "Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS), Ready=$($snapshot.Ready)"
+            $detail = "Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS), directory=$($snapshot.DirectoryReady), error=$($snapshot.DirectoryError)"
+            if ($snapshot.PermanentFailure -is [bool] -and $snapshot.PermanentFailure) {
+                Write-Log "[Phase 8] Domain readiness cannot be established with the selected identity/controller: $detail. No trust repair was attempted." -Failure
+                return $false
+            }
         }
         else {
             $detail = if ($result) {
@@ -2320,8 +2401,15 @@ function Start-PhaseJobs {
                 $Common.LocalAdmin -isnot [pscredential]) {
                 $preflightFailures.Add('Could not resolve the domain controller and configured domain repair credentials.') | Out-Null
             }
-            elseif (-not (Wait-MemLabsPhase8DomainController -VmName $domainController -DomainName $domain -Role $controllerRole)) {
-                $preflightFailures.Add("Domain controller $domainController is not ready for SQL-host trust preflight.") | Out-Null
+            else {
+                $repairUserName = Get-VmSessionCredentialUserName -VmName $domainController -VmDomainName $domain `
+                    -AccountName $Common.LocalAdmin.UserName
+                $repairCredential = [pscredential]::new($repairUserName, $Common.LocalAdmin.Password)
+                $repairServer = if ($domainController.Contains('.')) { $domainController } else { "$domainController.$domain" }
+                if (-not (Wait-MemLabsPhase8DomainController -VmName $domainController -DomainName $domain `
+                            -Credential $repairCredential -Role $controllerRole)) {
+                    $preflightFailures.Add("Domain controller $domainController is not ready for SQL-host trust preflight.") | Out-Null
+                }
             }
             if ($preflightFailures.Count -gt 0) {
                 foreach ($failure in $preflightFailures) { Write-Log "[Phase 8] Preflight FAILED: $failure" -Failure }
@@ -2330,10 +2418,6 @@ function Start-PhaseJobs {
                     Applicable = $true; AdditionalData = $null; PreflightFailed = $true
                 }
             }
-            $repairUserName = Get-VmSessionCredentialUserName -VmName $domainController -VmDomainName $domain `
-                -AccountName $Common.LocalAdmin.UserName
-            $repairCredential = [pscredential]::new($repairUserName, $Common.LocalAdmin.Password)
-            $repairServer = if ($domainController.Contains('.')) { $domainController } else { "$domainController.$domain" }
             $sqlAdminProbe = Get-MemLabsPhase8SqlAdminPreflightProbe
         }
 
