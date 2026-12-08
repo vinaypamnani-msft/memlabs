@@ -2594,7 +2594,14 @@ function Confirm-CMRoleTargetPrerequisites {
     }
 
     Write-CMRoleProvisioningDiagnostics -RoleName "$RoleName prerequisite" -ServerFQDN $ServerFQDN
-    Write-DscStatus "$RoleName producer prerequisites failed on $ServerFQDN after 2 bounded attempts ($($state.Detail)). Role configuration was not requested; rerun from Phase 3 after correcting the target." -Failure
+    $nextAction = 'rerun from Phase 3 after correcting the target.'
+    if (@($state.PendingReboot | Where-Object { $_ }).Count -gt 0) {
+        $nextAction = 'complete producer preparation and the target''s required Windows servicing reboot, correct any other reported prerequisite failures, then retry Phase 8. Do not clear reboot flags.'
+        if (@($state.MissingFeatures | Where-Object { $_ }).Count -gt 0) {
+            $nextAction += ' Rerun Phase 3 to repair the missing prerequisite features.'
+        }
+    }
+    Write-DscStatus "$RoleName producer prerequisites failed on $ServerFQDN after 2 bounded attempts ($($state.Detail)). Role configuration was not requested; $nextAction" -Failure
     return $false
 }
 

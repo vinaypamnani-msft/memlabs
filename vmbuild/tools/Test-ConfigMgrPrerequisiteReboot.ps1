@@ -10,29 +10,75 @@ function Assert-True {
 }
 
 $phase = [IO.File]::ReadAllText((Join-Path $root 'DSC\phases\Phase8.ps1'))
-$gate = [regex]::Match($phase,
+$nodeSources = @{}
+foreach ($nodeMatch in [regex]::Matches($phase,
+        '(?ms)^    Node (?<Selector>[^\r\n]+)\r?\n    \{\r?\n(?<Body>.*?)^    \}')) {
+    foreach ($role in @('SiteSystem', 'WSUS', 'CAS')) {
+        if ($nodeMatch.Groups['Selector'].Value.Contains("'$role'")) {
+            $nodeSources[$role] = $nodeMatch.Groups['Body'].Value
+        }
+    }
+}
+Assert-True ($nodeSources.ContainsKey('CAS') -and $nodeSources.ContainsKey('SiteSystem') -and
+    $nodeSources.ContainsKey('WSUS')) 'Expected distinct site-server and producer node blocks.'
+$casPhase = $nodeSources.CAS
+$gate = [regex]::Match($casPhase,
     '(?ms)^\s*PendingReboot\s+(\w+)\s*\{(.*?)^\s*\}\s*\$nextDepend\s*=\s*"\[PendingReboot\]\1"')
 Assert-True $gate.Success 'CAS/Primary setup has no pending-reboot dependency gate.'
 $body = $gate.Groups[2].Value
 $name = [regex]::Match($body, "Name\s*=\s*'([^']+)'").Groups[1].Value
-$odbc = $phase.LastIndexOf('$nextDepend = "[InstallODBCDriver]ODBCDriverInstall"', $gate.Index)
+$odbc = $casPhase.LastIndexOf('$nextDepend = "[InstallODBCDriver]ODBCDriverInstall"', $gate.Index)
 Assert-True ($name -and $odbc -ge 0 -and $gate.Index -gt $odbc -and
     $body -match 'DependsOn\s*=\s*\$nextDepend' -and
     $body -notmatch 'SkipComponentBasedServicing\s*=\s*\$true') `
     'The reboot gate does not follow prerequisite installation or bypasses CBS reboot requests.'
-$following = $phase.Substring($gate.Index + $gate.Length)
+$following = $casPhase.Substring($gate.Index + $gate.Length)
 Assert-True ($following -match '(?s)^\s*WriteStatus RunScriptWorkflow\s*\{\s*DependsOn\s*=\s*\$nextDepend' -and
     $following -match '(?s)WriteFileOnce CMSvc\s*\{.*?DependsOn\s*=\s*"\[WriteStatus\]RunScriptWorkflow"' -and
     $following -match '(?s)RegisterTaskScheduler RunScriptWorkflow\s*\{.*?DependsOn\s*=\s*"\[WriteFileOnce\]CMSvc"') `
     'The workflow task can start before the reboot gate completes.'
 
-$startup = [regex]::Match($phase,
+$startup = [regex]::Match($casPhase,
     '(?ms)^\s*Script CompleteWindowsStartupCleanup\s*\{(.*?)^\s{8}\}\s*\$nextDepend\s*=\s*"\[Script\]CompleteWindowsStartupCleanup"')
 Assert-True ($startup.Success -and $startup.Index -lt $gate.Index -and
     $startup.Groups[1].Value -match 'Complete-WindowsLa57Cleanup\.ps1.+?-Mode Test' -and
     $startup.Groups[1].Value -match 'Complete-WindowsLa57Cleanup\.ps1.+?-Mode Complete') `
     'Phase 8 does not complete the shared Windows cleanup before checking reboot state.'
 $startupBody = $startup.Groups[1].Value
+$gateFixtures = @(@{
+        Label = 'CASPrimary'; GateName = $gate.Groups[1].Value
+        GateBody = $body; StartupBody = $startupBody
+    })
+foreach ($role in @('SiteSystem', 'WSUS')) {
+    $producer = $nodeSources[$role]
+    $producerStartup = [regex]::Match($producer,
+        '(?ms)^\s*Script CompleteWindowsStartupCleanup\s*\{(.*?)^\s{8}\}\s*\$nextDepend\s*=\s*"\[Script\]CompleteWindowsStartupCleanup"')
+    $producerGate = [regex]::Match($producer,
+        '(?ms)^\s*PendingReboot\s+(ConfigMgrProducerPrerequisites)\s*\{(.*?)^\s*\}\s*\$nextDepend\s*=\s*"\[PendingReboot\]\1"')
+    Assert-True ($producerStartup.Success -and $producerGate.Success -and
+        $producerStartup.Index -lt $producerGate.Index -and
+        $producerStartup.Groups[1].Value -match 'Complete-WindowsLa57Cleanup\.ps1.+?-Mode Test' -and
+        $producerStartup.Groups[1].Value -match 'Complete-WindowsLa57Cleanup\.ps1.+?-Mode Complete' -and
+        $producerGate.Groups[2].Value -match 'DependsOn\s*=\s*\$nextDepend' -and
+        $producerGate.Groups[2].Value -notmatch 'SkipComponentBasedServicing\s*=\s*\$true') `
+        "$role can finish without ordered startup cleanup and an unsuppressed CBS reboot gate."
+    $afterGate = $producer.Substring($producerGate.Index + $producerGate.Length)
+    if ($role -eq 'SiteSystem') {
+        Assert-True ($producerGate.Index -lt $producer.IndexOf('WriteStatus ImportWsusBaselineStatus') -and
+            $producerGate.Index -lt $producer.IndexOf('WaitForWorkflowReceipt WaitSCCM')) `
+            'A SiteSystem can wait for its consumer or WSUS import before completing its own servicing.'
+    }
+    else {
+        Assert-True ($afterGate -match '(?s)^\s*WriteStatus Complete\s*\{\s*DependsOn\s*=\s*\$nextDepend') `
+            'Standalone WSUS completion does not depend on its servicing gate.'
+    }
+    Assert-True ($afterGate -match '(?s)WriteStatus Complete\s*\{\s*DependsOn\s*=\s*\$nextDepend') `
+        "$role completion bypasses its producer dependency chain."
+    $gateFixtures += @{
+        Label = $role; GateName = $producerGate.Groups[1].Value
+        GateBody = $producerGate.Groups[2].Value; StartupBody = $producerStartup.Groups[1].Value
+    }
+}
 $cleanupSource = [IO.File]::ReadAllText((Join-Path $root 'DSC\phases\Complete-WindowsLa57Cleanup.ps1'))
 
 function Invoke-La57Fixture {
@@ -277,7 +323,7 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $root 'DSC\DSC.zip'), $moduleRoot)
         $env:PSModulePath = "$moduleRoot;$(Join-Path $PSHOME 'Modules')"
-        $configuration = @'
+        $configurationTemplate = @'
 configuration MemLabsRebootGateFixture {
     Import-DscResource -ModuleName PSDesiredStateConfiguration -Name Script
     Import-DscResource -ModuleName ComputerManagementDsc -Name PendingReboot
@@ -298,15 +344,18 @@ __BODY__
     }
 }
 '@
-        $configuration = $configuration.Replace('__STARTUP_BODY__', $startupBody)
-        $configuration = $configuration.Replace('__GATE__', $gate.Groups[1].Value).Replace('__BODY__', $body)
-        . ([scriptblock]::Create($configuration))
-        $null = MemLabsRebootGateFixture -OutputPath (Join-Path $fixtureRoot 'Mof')
-        $mof = [IO.File]::ReadAllText((Join-Path $fixtureRoot 'Mof\localhost.mof'))
-        Assert-True ($mof -match ('ResourceID\s*=\s*"\[PendingReboot\]' + $gate.Groups[1].Value + '"') -and
-            $mof -match 'DependsOn\s*=\s*\{\s*"\[Script\]CompleteWindowsStartupCleanup"\s*\}' -and
-            $mof -match 'ResourceID\s*=\s*"\[Script\]CompleteWindowsStartupCleanup"') `
-            'The shipped gate did not compile with its prerequisite dependency.'
+        foreach ($fixture in $gateFixtures) {
+            $configuration = $configurationTemplate.Replace('__STARTUP_BODY__', $fixture.StartupBody)
+            $configuration = $configuration.Replace('__GATE__', $fixture.GateName).Replace('__BODY__', $fixture.GateBody)
+            . ([scriptblock]::Create($configuration))
+            $mofPath = Join-Path $fixtureRoot "Mof-$($fixture.Label)"
+            $null = MemLabsRebootGateFixture -OutputPath $mofPath
+            $mof = [IO.File]::ReadAllText((Join-Path $mofPath 'localhost.mof'))
+            Assert-True ($mof -match ('ResourceID\s*=\s*"\[PendingReboot\]' + $fixture.GateName + '"') -and
+                $mof -match 'DependsOn\s*=\s*\{\s*"\[Script\]CompleteWindowsStartupCleanup"\s*\}' -and
+                $mof -match 'ResourceID\s*=\s*"\[Script\]CompleteWindowsStartupCleanup"') `
+                "$($fixture.Label) did not compile with its shipped startup/reboot dependency."
+        }
     }
     finally {
         $env:PSModulePath = $oldModulePath
@@ -314,4 +363,4 @@ __BODY__
     }
 }
 
-Write-Host 'PASS -- early Windows cleanup is bounded and hardware-aware; first boot honors one verified servicing restart and Phase 8 gates restored checkpoints before workflow startup.'
+Write-Host 'PASS -- early Windows cleanup is bounded and hardware-aware; Phase8 site servers, SiteSystem and WSUS producers gate required servicing reboots before consumer waits or completion.'

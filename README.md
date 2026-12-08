@@ -1468,9 +1468,13 @@ servicing reboot is completed once and rechecked before preparation succeeds.
 Linux, PXE-only, migration, and AAD OOBE paths are not changed.
 
 CAS and Primary nodes check `PendingReboot` after their prerequisite installers
-and before launching `ScriptWorkflow`. For restored older checkpoints, Phase 8
-first completes the same Windows startup cleanup so a delayed LA57 capability
-removal cannot introduce a new reboot request after the gate has passed.
+and before launching `ScriptWorkflow`. SiteSystem and standalone WSUS producers
+use the same startup-cleanup/reboot ordering before background imports, parent
+workflow waits, or their `Complete!` status. This covers remote DP/MP/SUP/RP
+targets restored from older checkpoints, not only the site servers.
+For restored older checkpoints, Phase 8 first completes the same Windows startup
+cleanup so a delayed LA57 capability removal cannot introduce a new reboot
+request after the gate has passed.
 An already-running task is awaited, not restarted; absent/disabled tasks retain
 their existing policy. A failed, modified, unreadable, or timed-out task stops
 preparation explicitly. The wait is bounded to 180 polls/two seconds and six
@@ -1479,8 +1483,14 @@ configuration resume; no reboot flags are deleted and a node without pending
 servicing work is not rebooted by this check. This prevents setup from spending
 both attempts on a `Pending system restart` prerequisite failure. The existing
 partial-install/database safeguards still apply when resuming an earlier failure.
+Consumer role checks remain fail-closed when a producer still reports CBS or
+another reboot requirement. Reboot-specific failures identify the required
+servicing restart; Phase 3 feature repair is still requested when features are
+missing. Adding role configuration or waiting repeatedly does not clear a CBS
+reboot requirement.
 
-Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1`.
+Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1` and
+`vmbuild\tools\Test-CmRolePhysicalReadiness.ps1`.
 
 ### Phase 8 restored-domain trust preflight
 

@@ -240,6 +240,27 @@
             }
         }
 
+        Script CompleteWindowsStartupCleanup {
+            GetScript = { @{ Result = 'Existing Windows La57Cleanup task completion for the current boot' } }
+            TestScript = {
+                & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Test
+            }
+            SetScript = {
+                $result = & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Complete -Verbose
+                if ($result.Status -notin @('Completed', 'NotRegistered', 'Disabled')) {
+                    throw 'Windows startup cleanup did not return a verified result.'
+                }
+            }
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[Script]CompleteWindowsStartupCleanup"
+
+        PendingReboot ConfigMgrProducerPrerequisites {
+            Name      = 'ConfigMgrProducerPrerequisites'
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[PendingReboot]ConfigMgrProducerPrerequisites"
+
         # WSUS categories baseline cab import for a REMOTE SUP site system.
         # When the SUP/WSUS role lives on a dedicated site system (this box)
         # rather than co-located on the site server, nobody else imports the
@@ -501,6 +522,27 @@
             }
             $nextDepend = "[AddCertificateToIIS]PkiAddCert"
         }
+
+        Script CompleteWindowsStartupCleanup {
+            GetScript = { @{ Result = 'Existing Windows La57Cleanup task completion for the current boot' } }
+            TestScript = {
+                & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Test
+            }
+            SetScript = {
+                $result = & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Complete -Verbose
+                if ($result.Status -notin @('Completed', 'NotRegistered', 'Disabled')) {
+                    throw 'Windows startup cleanup did not return a verified result.'
+                }
+            }
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[Script]CompleteWindowsStartupCleanup"
+
+        PendingReboot ConfigMgrProducerPrerequisites {
+            Name      = 'ConfigMgrProducerPrerequisites'
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[PendingReboot]ConfigMgrProducerPrerequisites"
 
         WriteStatus Complete {
             DependsOn = $nextDepend

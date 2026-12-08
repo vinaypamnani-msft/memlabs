@@ -189,6 +189,59 @@ $siteInstallerText = Get-Content -LiteralPath $siteInstallerPath -Raw
 $targetCommandText = Get-TestFunctionText -Path $functionsPath -Name 'Invoke-CMRoleTargetCommand'
 $prerequisiteStateText = Get-TestFunctionText -Path $functionsPath -Name 'Get-CMRoleTargetPrerequisiteState'
 $confirmPrerequisitesText = Get-TestFunctionText -Path $functionsPath -Name 'Confirm-CMRoleTargetPrerequisites'
+& {
+    . ([scriptblock]::Create($confirmPrerequisitesText))
+    $fixtureState = @{
+        Probes = 0; Sleeps = 0; Diagnostics = 0
+        Failures = [Collections.Generic.List[string]]::new()
+        Pending = @('CBS'); Missing = @(); Ready = $false
+    }
+    function Get-CMRoleTargetPrerequisiteState {
+        param($ServerFQDN, $RoleName)
+        $fixtureState.Probes++
+        [pscustomobject]@{
+            Ready = $fixtureState.Ready; Detail = 'fixture producer state'
+            PendingReboot = @($fixtureState.Pending); MissingFeatures = @($fixtureState.Missing)
+        }
+    }
+    function Write-DscStatus {
+        param($Message, [switch]$Warning, [switch]$Failure)
+        if ($Failure) { $fixtureState.Failures.Add("$Message") }
+    }
+    function Write-CMRoleProvisioningDiagnostics {
+        param($RoleName, $ServerFQDN)
+        $fixtureState.Diagnostics++
+    }
+    function Start-Sleep {
+        param($Seconds)
+        Assert-True ($Seconds -eq 10) 'Consumer prerequisite retry delay changed unexpectedly.'
+        $fixtureState.Sleeps++
+    }
+    function Restart-Computer { throw 'A consumer must not restart its producer as a shortcut.' }
+
+    foreach ($role in @('DP', 'SUP')) {
+        $fixtureState.Probes = 0; $fixtureState.Sleeps = 0; $fixtureState.Diagnostics = 0
+        $fixtureState.Failures.Clear()
+        $result = Confirm-CMRoleTargetPrerequisites -ServerFQDN producer.contoso.test -RoleName $role
+        Assert-False $result "$role accepted a CBS-pending producer."
+        Assert-True ($fixtureState.Probes -eq 2 -and $fixtureState.Sleeps -eq 1 -and
+            $fixtureState.Diagnostics -eq 1 -and $fixtureState.Failures.Count -eq 1 -and
+            $fixtureState.Failures[0] -match 'required Windows servicing reboot' -and
+            $fixtureState.Failures[0] -match 'retry Phase 8' -and
+            $fixtureState.Failures[0] -notmatch 'Phase 3') `
+            "$role lost bounded fail-closed behavior or misdiagnosed verified features as missing."
+    }
+    $fixtureState.Missing = @('Web-WMI')
+    $fixtureState.Failures.Clear()
+    $null = Confirm-CMRoleTargetPrerequisites -ServerFQDN producer.contoso.test -RoleName DP
+    Assert-True ($fixtureState.Failures[0] -match 'servicing reboot' -and $fixtureState.Failures[0] -match 'Phase 3') `
+        'Combined feature/reboot failures omitted one of their required repairs.'
+    $fixtureState.Ready = $true; $fixtureState.Pending = @(); $fixtureState.Missing = @()
+    $fixtureState.Probes = 0; $fixtureState.Failures.Clear()
+    $result = Confirm-CMRoleTargetPrerequisites -ServerFQDN producer.contoso.test -RoleName DP
+    Assert-True ($result -and $fixtureState.Probes -eq 1 -and $fixtureState.Failures.Count -eq 0) `
+        'An already-ready producer no longer passes without retry or failure.'
+}
 $installDpText = Get-TestFunctionText -Path $functionsPath -Name 'Install-DP'
 $installPullDpText = Get-TestFunctionText -Path $functionsPath -Name 'Install-PullDP'
 $installMpText = Get-TestFunctionText -Path $functionsPath -Name 'Install-MP'
