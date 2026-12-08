@@ -82,20 +82,51 @@ foreach ($role in @('SiteSystem', 'WSUS')) {
 $cleanupSource = [IO.File]::ReadAllText((Join-Path $root 'DSC\phases\Complete-WindowsLa57Cleanup.ps1'))
 
 function Invoke-La57Fixture {
-    param([Parameter(Mandatory)][string]$Scenario, [string]$Mode = 'Complete')
+    param(
+        [Parameter(Mandatory)][string]$Scenario,
+        [string]$Mode = 'Complete',
+        [string]$SourceText = $cleanupSource
+    )
 
     & {
+        $caseRoot = Join-Path ([IO.Path]::GetTempPath()) "memlabs-la57-$([guid]::NewGuid().ToString('N'))"
+        $oldProgramData = $env:ProgramData
+        $env:ProgramData = $caseRoot
         $fixtureState = @{
             Starts = 0; Reads = 0; ActiveReads = 0; Sleeps = 0
+            TaskStarts = 0; Disposals = 0; Retest = $null
             State = 'Ready'; LastResult = 0; Boot = [datetime]'2026-12-07T10:00:00'
             LastRun = [datetime]'2026-12-07T09:00:00'
+            Timeout = $Scenario -eq 'NativeTimeout'
         }
         if ($Scenario -eq 'Complete') { $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1) }
         if ($Scenario -eq 'Disabled') { $fixtureState.State = 'Disabled' }
-        if ($Scenario -eq 'Running') {
+        if ($Scenario -like 'Queued*' -or $Scenario -in @('StaleReceipt', 'BadHashReceipt', 'CorruptReceipt')) {
+            $fixtureState.State = 'Queued'
+        }
+        if ($Scenario -eq 'QueuedCurrentZero') { $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1) }
+        if ($Scenario -in @('Running', 'RunningTimeout')) {
             $fixtureState.State = 'Running'
             $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1)
             $fixtureState.LastResult = 267009
+        }
+        $caseReceiptPath = Join-Path $caseRoot 'MemLabs\La57StartupCleanup.json'
+        if ($Scenario -in @('QueuedReceipt', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt')) {
+            $null = New-Item -ItemType Directory -Path (Split-Path $caseReceiptPath -Parent) -Force
+            $fixtureReceipt = @{
+                SchemaVersion = 1; ExitCode = 0
+                BootTimeUtc = $fixtureState.Boot.ToUniversalTime().ToString('o')
+                BootTimeUtcTicks = $fixtureState.Boot.ToUniversalTime().Ticks
+                ExecutablePath = Join-Path $env:windir 'System32\la57setup.exe'
+                ExecutableSha256 = 'FIXTURE-HASH'
+            }
+            if ($Scenario -eq 'StaleReceipt') {
+                $fixtureReceipt.BootTimeUtc = $fixtureState.Boot.AddDays(-1).ToUniversalTime().ToString('o')
+                $fixtureReceipt.BootTimeUtcTicks = $fixtureState.Boot.AddDays(-1).ToUniversalTime().Ticks
+            }
+            if ($Scenario -eq 'BadHashReceipt') { $fixtureReceipt.ExecutableSha256 = 'OLD-BINARY' }
+            $fixtureReceipt | ConvertTo-Json | Set-Content -LiteralPath $caseReceiptPath -Encoding UTF8
+            if ($Scenario -eq 'CorruptReceipt') { '{invalid' | Set-Content -LiteralPath $caseReceiptPath }
         }
         function Get-ScheduledTask {
             [CmdletBinding()]
@@ -107,13 +138,12 @@ function Invoke-La57Fixture {
                         'CmdletizationQuery_NotFound', 'ObjectNotFound', $TaskName))
             }
             if ($Scenario -eq 'Denied') { throw 'Fixture task lookup denied.' }
-            if (($fixtureState.Starts -gt 0 -or $Scenario -eq 'Running') -and
-                $Scenario -notin @('Timeout', 'NeverStarts')) {
+            if ($Scenario -eq 'Running') {
                 $fixtureState.ActiveReads++
                 if ($fixtureState.ActiveReads -ge 3) {
                     $fixtureState.State = 'Ready'
                     $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(2)
-                    $fixtureState.LastResult = if ($Scenario -eq 'Failed') { 5 } else { 0 }
+                    $fixtureState.LastResult = 0
                 }
             }
             [pscustomobject]@{
@@ -139,11 +169,39 @@ function Invoke-La57Fixture {
         function Start-ScheduledTask {
             [CmdletBinding()]
             param($InputObject)
+            $fixtureState.TaskStarts++
+            throw 'First-boot cleanup must not depend on maintenance-task demand scheduling.'
+        }
+        function Get-FileHash {
+            [CmdletBinding()]
+            param($LiteralPath, $Algorithm)
+            Assert-True ($LiteralPath -eq (Join-Path $env:windir 'System32\la57setup.exe') -and
+                $Algorithm -eq 'SHA256') 'The receipt was not bound to the validated Windows utility.'
+            [pscustomobject]@{ Hash = 'FIXTURE-HASH' }
+        }
+        function Start-Process {
+            [CmdletBinding()]
+            param($FilePath, $WorkingDirectory, [switch]$NoNewWindow, [switch]$PassThru,
+                $RedirectStandardOutput, $RedirectStandardError)
+            Assert-True ($FilePath -eq (Join-Path $env:windir 'System32\la57setup.exe') -and
+                $PassThru -and $NoNewWindow) 'Cleanup launched an unexpected process or delegated completion.'
             $fixtureState.Starts++
-            if ($Scenario -ne 'NeverStarts') {
-                $fixtureState.State = 'Running'
-                $fixtureState.LastResult = 267009
+            'native fixture stdout' | Set-Content -LiteralPath $RedirectStandardOutput
+            'native fixture stderr' | Set-Content -LiteralPath $RedirectStandardError
+            $process = [pscustomobject]@{
+                Id = 12345; Handle = [IntPtr]1
+                ExitCode = if ($Scenario -eq 'NativeFailed') { 5 } else { 0 }
+                State = $fixtureState
             }
+            $process | Add-Member ScriptMethod WaitForExit {
+                param($Milliseconds)
+                if ($null -eq $Milliseconds) { return }
+                if ($Milliseconds -le 0 -or $Milliseconds -gt 360000) { throw 'Invalid native wait bound.' }
+                return -not $this.State.Timeout
+            }
+            $process | Add-Member ScriptMethod Refresh {}
+            $process | Add-Member ScriptMethod Dispose { $this.State.Disposals++ }
+            return $process
         }
         function Start-Sleep {
             param($Seconds)
@@ -152,46 +210,129 @@ function Invoke-La57Fixture {
         function Test-Path {
             [CmdletBinding()]
             param($LiteralPath)
-            if ($LiteralPath -notlike '*Component Based Servicing\RebootPending') {
-                throw "Unexpected registry probe: $LiteralPath"
+            if ($LiteralPath -like '*Component Based Servicing\RebootPending') {
+                return $Scenario -eq 'Reboot'
             }
-            return $Scenario -eq 'Reboot'
+            return Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -ErrorAction Stop
         }
         function Stop-ScheduledTask { throw 'Cleanup must not stop servicing.' }
         function Remove-WindowsCapability { throw 'Cleanup must not force a capability-removal policy.' }
         function Restart-Computer { throw 'The guest cleanup helper must not own a reboot.' }
 
         try {
-            $output = & ([scriptblock]::Create($cleanupSource)) -Mode $Mode
-            [pscustomobject]@{ Output = $output; Error = $null; State = $fixtureState }
+            $fixtureWarnings = @()
+            $output = & ([scriptblock]::Create($SourceText)) -Mode $Mode `
+                -WarningVariable fixtureWarnings -WarningAction SilentlyContinue
+            if ($Scenario -eq 'Queued' -and $Mode -eq 'Complete') {
+                $fixtureState.Retest = & ([scriptblock]::Create($SourceText)) -Mode Test
+            }
+            [pscustomobject]@{
+                Output = $output; Error = $null; State = $fixtureState
+                ReceiptExists = Microsoft.PowerShell.Management\Test-Path -LiteralPath $caseReceiptPath
+                Warnings = @($fixtureWarnings)
+            }
         }
-        catch { [pscustomobject]@{ Output = $null; Error = $_.Exception.Message; State = $fixtureState } }
+        catch {
+            [pscustomobject]@{
+                Output = $null; Error = $_.Exception.Message; State = $fixtureState
+                ReceiptExists = Microsoft.PowerShell.Management\Test-Path -LiteralPath $caseReceiptPath
+            }
+        }
+        finally {
+            $env:ProgramData = $oldProgramData
+            if (Microsoft.PowerShell.Management\Test-Path -LiteralPath $caseRoot) {
+                Remove-Item -LiteralPath $caseRoot -Recurse -Force
+            }
+        }
     }
 }
 
-foreach ($scenario in @('Complete', 'Missing', 'Disabled')) {
+foreach ($scenario in @('Complete', 'Missing', 'Disabled', 'QueuedReceipt')) {
     $case = Invoke-La57Fixture -Scenario $scenario -Mode Test
     Assert-True ($case.Output -eq $true -and -not $case.Error -and $case.State.Starts -eq 0) `
         "$scenario did not preserve an already-ready, absent, or disabled Windows task."
 }
-$case = Invoke-La57Fixture -Scenario OldSuccess -Mode Test
-Assert-True ($case.Output -eq $false -and $case.State.Starts -eq 0) `
-    'A successful task result from an earlier boot was accepted, or a Test operation started maintenance.'
-foreach ($scenario in @('OldSuccess', 'Reboot', 'Running')) {
+foreach ($scenario in @('OldSuccess', 'Queued', 'QueuedCurrentZero', 'StaleReceipt', 'BadHashReceipt')) {
+    $case = Invoke-La57Fixture -Scenario $scenario -Mode Test
+    Assert-True ($case.Output -eq $false -and $case.State.Starts -eq 0) `
+        "$scenario accepted stale scheduler/receipt success or started work during Test."
+}
+foreach ($scenario in @('OldSuccess', 'Reboot', 'Running', 'Queued', 'QueuedCurrentZero', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt')) {
     $case = Invoke-La57Fixture -Scenario $scenario
     $expectedStarts = if ($scenario -eq 'Running') { 0 } else { 1 }
     Assert-True (-not $case.Error -and $case.Output.Status -eq 'Completed' -and
-        $case.State.Starts -eq $expectedStarts -and $case.Output.RebootRequired -eq ($scenario -eq 'Reboot')) `
-        "$scenario did not wait for successful current-boot cleanup and report its real reboot requirement."
+        $case.State.Starts -eq $expectedStarts -and $case.State.TaskStarts -eq 0 -and
+        $case.Output.RebootRequired -eq ($scenario -eq 'Reboot')) `
+        "$scenario did not establish actual Windows completion independently of the maintenance queue."
+    if ($expectedStarts -gt 0) {
+        Assert-True ($case.Output.CompletionMethod -eq 'Foreground' -and
+            $case.Output.ProcessExitCode -eq 0 -and $case.ReceiptExists -and $case.State.Disposals -eq 1) `
+            "$scenario did not retain an observed successful process outcome."
+    }
+    if ($scenario -eq 'Queued') {
+        Assert-True ($case.State.Retest -eq $true -and $case.State.State -eq 'Queued') `
+            'A completed foreground cleanup still depends on the maintenance task leaving its queue.'
+    }
+    if ($scenario -eq 'CorruptReceipt') {
+        Assert-True ($case.Warnings.Count -gt 0) 'Invalid receipt recovery was silently hidden.'
+    }
 }
-foreach ($scenario in @('Denied', 'Modified', 'Failed', 'Timeout', 'NeverStarts')) {
+foreach ($scenario in @('Denied', 'Modified', 'NativeFailed', 'NativeTimeout', 'RunningTimeout')) {
     $case = Invoke-La57Fixture -Scenario $scenario
     Assert-True ($case.Error -and $null -eq $case.Output) "$scenario was converted into successful Windows readiness."
-    if ($scenario -in @('Timeout', 'NeverStarts')) {
+    if ($scenario -eq 'RunningTimeout') {
         Assert-True ($case.Error -match 'bounded wait' -and $case.State.Reads -eq 181 -and
-            $case.State.Starts -eq 1 -and $case.State.Sleeps -eq 179) `
-            "$scenario was not bounded or accepted stale task success before the requested cleanup ran."
+            $case.State.Starts -eq 0 -and $case.State.Sleeps -eq 180) `
+            'An actually running Windows instance was duplicated, stopped, or awaited without a bound.'
     }
+    if ($scenario -in @('NativeFailed', 'NativeTimeout')) {
+        Assert-True (-not $case.ReceiptExists -and $case.State.Disposals -eq 1) `
+            "$scenario published successful completion or failed to release its process handle."
+        if ($scenario -eq 'NativeFailed') {
+            Assert-True ($case.Error -match 'exited with code 5' -and $case.Error -match 'native fixture stderr') `
+                'A real native failure lost its exit code or redirected diagnostic output.'
+        }
+    }
+}
+
+$cleanupTokens = $null; $cleanupErrors = $null
+$cleanupAst = [Management.Automation.Language.Parser]::ParseInput($cleanupSource, [ref]$cleanupTokens, [ref]$cleanupErrors)
+Assert-True ($cleanupErrors.Count -eq 0) 'The shared cleanup helper has parser errors.'
+$nativeDefinition = @($cleanupAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Invoke-La57CleanupProcess'
+        }, $true))
+Assert-True ($nativeDefinition.Count -eq 1) 'Expected one native cleanup process adapter.'
+. ([scriptblock]::Create($nativeDefinition[0].Extent.Text))
+$nativeFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) "memlabs-la57-native-$([guid]::NewGuid().ToString('N'))"
+try {
+    $null = New-Item -ItemType Directory -Path $nativeFixtureRoot -Force
+    $compiler = "`$ErrorActionPreference = 'Stop'`n"
+    foreach ($exitCode in @(0, 5)) {
+        $executablePath = Join-Path $nativeFixtureRoot "OwnedNative$exitCode.exe"
+        $escapedPath = $executablePath.Replace("'", "''")
+        $compiler += "Add-Type -OutputType ConsoleApplication -OutputAssembly '$escapedPath' -TypeDefinition 'public static class OwnedNative$exitCode { public static int Main() { System.Console.WriteLine(`"owned native fixture`"); return $exitCode; } }'`n"
+    }
+    $encodedCompiler = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($compiler))
+    & (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCompiler
+    Assert-True ($LASTEXITCODE -eq 0) 'Could not compile the owned native-process fixtures.'
+    $nativeResult = Invoke-La57CleanupProcess -ExecutablePath (Join-Path $nativeFixtureRoot 'OwnedNative0.exe') `
+        -LogDirectory (Join-Path $nativeFixtureRoot 'SuccessLogs') -TimeoutMilliseconds 15000
+    Assert-True ($nativeResult.ExitCode -eq 0 -and $nativeResult.ProcessId -gt 0) `
+        'The actual process API did not return observed native completion and exit status.'
+    $nativeFailure = $null
+    try {
+        $null = Invoke-La57CleanupProcess -ExecutablePath (Join-Path $nativeFixtureRoot 'OwnedNative5.exe') `
+            -LogDirectory (Join-Path $nativeFixtureRoot 'FailureLogs') -TimeoutMilliseconds 15000
+    }
+    catch { $nativeFailure = $_.Exception.Message }
+    Assert-True ($nativeFailure -match 'exited with code 5' -and $nativeFailure -match 'owned native fixture') `
+        'The actual native-process failure lost its exit code or captured output.'
+}
+finally {
+    if (Test-Path -LiteralPath $nativeFixtureRoot) { Remove-Item -LiteralPath $nativeFixtureRoot -Recurse -Force }
 }
 
 $commonPath = Join-Path $root 'common\Common.ScriptBlocks.ps1'
@@ -221,6 +362,7 @@ function Invoke-StartupPreparationFixture {
                 ErrorDetails = if ($Scenario -eq 'RemoteFailure') { @('Fixture remote failure.') } else { @() }
                 ScriptBlockOutput = [pscustomobject]@{
                     Status = 'Completed'; LastTaskResult = 0
+                    CompletionMethod = 'Foreground'; ProcessExitCode = 0
                     RebootRequired = if ($Scenario -eq 'Malformed') { 'false' }
                         else { $Scenario -in @('Reboot', 'Persistent', 'RestartFailure') -and
                             ($fixtureState.Calls -eq 1 -or $Scenario -eq 'Persistent') }
@@ -244,8 +386,8 @@ function Invoke-StartupPreparationFixture {
             param($VmName, $VmDomainName)
             return $true
         }
-        $success = Invoke-MemLabsWindowsStartupPreparation -VmName NODE1 -VmDomainName example.test -RootPath $root
-        [pscustomobject]@{ Success = $success; State = $fixtureState }
+        $preparationResult = Invoke-MemLabsWindowsStartupPreparation -VmName NODE1 -VmDomainName example.test -RootPath $root
+        [pscustomobject]@{ Success = $preparationResult.Success; Error = $preparationResult.Error; State = $fixtureState }
     }
 }
 $case = Invoke-StartupPreparationFixture -Scenario Ready
@@ -258,6 +400,30 @@ foreach ($scenario in @('Persistent', 'RemoteFailure', 'Malformed', 'RestartFail
     $case = Invoke-StartupPreparationFixture -Scenario $scenario
     Assert-True ($case.Success -eq $false -and $case.State.Restarts -le 1 -and $case.State.Failures.Count -gt 0) `
         "$scenario was reported ready or entered an unbounded restart loop."
+    Assert-True (-not [string]::IsNullOrWhiteSpace($case.Error)) "$scenario lost its caller-visible failure detail."
+}
+$case = Invoke-StartupPreparationFixture -Scenario RemoteFailure
+Assert-True ($case.Error -match 'Fixture remote failure') 'The preparation result discarded the underlying guest error.'
+$startupFailureGuard = @($commonAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text.Contains('$startupPreparation.Success -isnot [bool]')
+        }, $true))
+Assert-True ($startupFailureGuard.Count -eq 1) 'Expected one Phase1 startup-failure presentation boundary.'
+& {
+    $fixtureMessages = [Collections.Generic.List[string]]::new()
+    $startupPreparation = [pscustomobject]@{ Success = $false; Error = 'Observed native fixture detail.' }
+    $currentItem = [pscustomobject]@{ vmName = 'NODE1' }
+    $Phase = 1
+    function Write-Log {
+        param($Message, [switch]$Failure, [switch]$OutputStream)
+        Assert-True ($Failure -and $OutputStream) 'The underlying startup failure was not sent to the human-visible stream.'
+        $fixtureMessages.Add("$Message")
+    }
+    . ([scriptblock]::Create("function Invoke-SourceStartupFailureGuard {`n$($startupFailureGuard[0].Extent.Text)`n}"))
+    Invoke-SourceStartupFailureGuard
+    Assert-True ($fixtureMessages.Count -eq 1 -and $fixtureMessages[0] -match 'Observed native fixture detail') `
+        'Phase1 still displayed only a generic failure instead of the actual cause.'
 }
 $earlyCalls = @($commonAst.FindAll({
             param($node)
@@ -363,4 +529,4 @@ __BODY__
     }
 }
 
-Write-Host 'PASS -- early Windows cleanup is bounded and hardware-aware; Phase8 site servers, SiteSystem and WSUS producers gate required servicing reboots before consumer waits or completion.'
+Write-Host 'PASS -- queued maintenance is completed through observed foreground exit/current-boot proof; native process APIs, visible failures, required-reboot rechecks and all Phase8 producer MOF chains are verified.'

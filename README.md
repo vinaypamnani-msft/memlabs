@@ -1460,10 +1460,14 @@ Validate with `vmbuild\tools\Test-OrphanRunspaceCleanup.ps1`.
 
 ### Phase 8 ConfigMgr prerequisite reboot
 
-New Windows VMs complete the existing Microsoft
-`\Microsoft\Windows\Kernel\La57Cleanup` task immediately after OOBE, before role
-installation and checkpoints. Windows retains the hardware-support decision;
-MemLabs does not force-remove LA57 or change the task definition. A proven CBS
+New Windows VMs complete Windows' hardware-aware LA57 cleanup immediately after
+OOBE, before role installation and checkpoints. An already-running Windows
+instance is awaited; a merely queued maintenance task is not treated as active
+work or successful completion. When cleanup has not completed, MemLabs runs the
+validated Microsoft `la57setup.exe` action directly and observes its actual exit
+instead of depending on maintenance scheduling. Windows retains the
+hardware-support decision; MemLabs does not force-remove LA57 or change the task
+definition. A proven CBS
 servicing reboot is completed once and rechecked before preparation succeeds.
 Linux, PXE-only, migration, and AAD OOBE paths are not changed.
 
@@ -1475,10 +1479,14 @@ targets restored from older checkpoints, not only the site servers.
 For restored older checkpoints, Phase 8 first completes the same Windows startup
 cleanup so a delayed LA57 capability removal cannot introduce a new reboot
 request after the gate has passed.
-An already-running task is awaited, not restarted; absent/disabled tasks retain
-their existing policy. A failed, modified, unreadable, or timed-out task stops
-preparation explicitly. The wait is bounded to 180 polls/two seconds and six
-minutes, without stopping Windows servicing. The existing DSC LCM owns the reboot and
+Absent/disabled tasks retain their existing policy. A current-boot completion
+receipt is bound to the utility's SHA256 and an observed successful process exit;
+old scheduler result `0` and stale receipts do not satisfy readiness. Native
+stdout/stderr logs and the receipt are kept under `%ProgramData%\MemLabs`.
+An invalid action, failed native process, unreadable state, or exhausted wait is
+reported with its actual cause in the host log and Phase 1 failure message.
+The six-minute overall execution window remains bounded, without killing
+Windows servicing. The existing DSC LCM owns the reboot and
 configuration resume; no reboot flags are deleted and a node without pending
 servicing work is not rebooted by this check. This prevents setup from spending
 both attempts on a `Pending system restart` prerequisite failure. The existing
