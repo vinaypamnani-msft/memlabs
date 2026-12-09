@@ -10729,10 +10729,13 @@ function Get-ClientScriptValidationProbe {
                     param([string]$ScheduleId)
                     $response = Invoke-CimMethod -Namespace 'root\ccm' -ClassName SMS_Client -MethodName TriggerSchedule `
                         -Arguments @{ sScheduleID = $ScheduleId } -OperationTimeoutSec 10 -ErrorAction Stop
+                    $value = if ($response -is [uint32] -or $response -is [int] -or $response -is [long]) { $response }
+                        else { $response.ReturnValue }
                     $returnValue = -1
-                    if (-not $response -or
-                        -not [int]::TryParse("$($response.ReturnValue)", [ref]$returnValue) -or $returnValue -ne 0) {
-                        throw "Machine-policy schedule $ScheduleId returned '$($response.ReturnValue)'."
+                    if ($null -eq $value -or
+                        -not [int]::TryParse("$value", [ref]$returnValue) -or $returnValue -ne 0) {
+                        $responseType = if ($null -eq $response) { '<no response>' } else { $response.GetType().FullName }
+                        throw "Machine-policy schedule $ScheduleId returned '$value' (response type=$responseType)."
                     }
                 }
                 try {

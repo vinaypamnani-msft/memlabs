@@ -6,6 +6,8 @@ param(
 
 $Tag = "[perfloading]"
 $perfloadingTimer = [System.Diagnostics.Stopwatch]::StartNew()
+$deferredOsdContentSpecs = @()
+$osdDistributionRequests = @{}
 
 Write-DscStatus "$Tag Starting perfloading"
 
@@ -34,6 +36,17 @@ Write-DscStatus "$Tag Starting perfloading"
     $DN = 'DC=' + $DomainFullName.Replace('.', ',DC=')   
     # $ThisMachineName / $ThisVM / $cmo already resolved above (before PrePopulateObjects gate).
     $CurrentRole = $ThisVM.role
+    try {
+        $shareFullAccess = @(
+            foreach ($sid in @('S-1-5-32-544', 'S-1-1-0')) {
+                ([Security.Principal.SecurityIdentifier]$sid).Translate([Security.Principal.NTAccount]).Value
+            }
+        )
+    }
+    catch {
+        Write-DscStatus "$Tag Could not resolve the local SMB share principals: $($_.Exception.Message)" -Failure
+        return
+    }
     # Top-level = CAS or standalone Primary (no parent). Child Primaries in a
     # hierarchy cannot run hierarchy-level cmdlets (site features, default
     # client settings, custom client setting creation/deployment).
@@ -101,7 +114,8 @@ Write-DscStatus "$Tag Starting perfloading"
                 $configuration = @(Get-CMClientSetting -Id "$settingsId" -Setting ComputerAgent -ErrorAction Stop)
                 $agents = @(
                     foreach ($item in $configuration) {
-                        if ($item.PSObject.Properties['PowerShellExecutionPolicy']) { $item }
+                        if ($item -is [System.Collections.IDictionary] -and $item.Keys -contains 'PowerShellExecutionPolicy') { $item }
+                        elseif ($item.PSObject.Properties['PowerShellExecutionPolicy']) { $item }
                         elseif ($item.PSObject.Properties['AgentConfigurations']) {
                             @($item.AgentConfigurations) | Where-Object { $_.PSObject.Properties['PowerShellExecutionPolicy'] }
                         }
@@ -119,7 +133,11 @@ Write-DscStatus "$Tag Starting perfloading"
             if ((& $readPolicy) -ne 1) {
                 Set-CMClientSettingComputerAgent -PowerShellExecutionPolicy Bypass -Name $name -ErrorAction Stop | Out-Null
             }
-            if ((& $readPolicy) -ne 1) { throw "'$name' did not read back PowerShellExecutionPolicy=1 (Bypass)." }
+            for ($policyRead = 1; $policyRead -le 6; $policyRead++) {
+                if ((& $readPolicy) -eq 1) { break }
+                if ($policyRead -eq 6) { throw "'$name' did not read back PowerShellExecutionPolicy=1 (Bypass) after six reads." }
+                Start-Sleep -Seconds 5
+            }
 
             $assignments = @(Get-CMClientSettingDeployment -Id "$settingsId" -CollectionId SMS00001 -ErrorAction Stop)
             if ($assignments.Count -eq 0) {
@@ -735,7 +753,7 @@ Write-DscStatus "$Tag Starting perfloading"
         $depth = 0
         while ($ex -and $depth -lt 6) {
             $parts.Add("[$($ex.GetType().Name)] $($ex.Message)")
-            foreach ($pn in 'ErrorCode', 'StatusCode', 'HResult') {
+            foreach ($pn in 'ErrorCode', 'StatusCode', 'HResult', 'Number', 'NativeError') {
                 try { $pv = $ex.PSObject.Properties[$pn]; if ($pv -and $null -ne $pv.Value -and "$($pv.Value)" -ne '0') { $parts.Add("$pn=$($pv.Value)") } } catch {}
             }
             # SMS provider ManagementException carries an SMS_ExtendedStatus object.
@@ -747,6 +765,8 @@ Write-DscStatus "$Tag Starting perfloading"
                     $op = try { $d['Operation'] } catch { $null }
                     $code = try { $d['StatusCode'] } catch { $null }
                     if ($desc -or $op -or $code) { $parts.Add("ExtStatus: Desc='$desc' Op='$op' StatusCode=$code") }
+                    $sqlStatus = try { $d['SQLStatus'] } catch { $null }
+                    if ($null -ne $sqlStatus -and "$sqlStatus" -ne '0') { $parts.Add("SQLStatus=$sqlStatus") }
                 }
             } catch {}
             $ex = $ex.InnerException; $depth++
@@ -919,6 +939,68 @@ Write-DscStatus "$Tag Starting perfloading"
         return ($Actual -split '\.')[0] -ieq ($Expected -split '\.')[0]
     }
 
+    function Get-MemLabsOsdSharedWimState {
+        param(
+            [string]$PackageId,
+            [string[]]$ExpectedDistributionPointNames,
+            [string]$SiteCode,
+            [switch]$Required
+        )
+
+        if (-not $PackageId -and -not $Required) { return [pscustomobject]@{ Ready = $true; Detail = '' } }
+        if ($PackageId -notmatch '^[A-Za-z0-9]{8}$') { throw 'The shared-WIM prerequisite PackageID was not resolved.' }
+        $namespace = "root\SMS\site_$SiteCode"
+        $packages = @(Get-CimInstance -Namespace $namespace -ClassName SMS_PackageBaseclass -Filter "PackageID='$PackageId'" -OperationTimeoutSec 10 -ErrorAction Stop)
+        if ($packages.Count -ne 1) { throw "Expected one shared-WIM package '$PackageId'; found $($packages.Count)." }
+        $package = $packages[0]
+        if ("$($package.PackageID)" -ine $PackageId -or "$($package.SourceSite)" -notmatch '^[A-Za-z0-9]{3}$') {
+            throw "Shared-WIM package '$PackageId' has unmeasured identity/source metadata."
+        }
+        $sourceVersion = 0
+        $storedVersion = 0
+        $action = 0
+        if (-not [int]::TryParse("$($package.SourceVersion)", [ref]$sourceVersion) -or $sourceVersion -lt 0 -or
+            -not [int]::TryParse("$($package.StoredPkgVersion)", [ref]$storedVersion) -or $storedVersion -lt 0 -or
+            -not [int]::TryParse("$($package.ActionInProgress)", [ref]$action)) {
+            throw "Shared-WIM package '$PackageId' has unmeasured source/import metadata."
+        }
+        if ($action -eq 3) { throw "Shared-WIM package '$PackageId' is being deleted." }
+        $targets = @(Get-CimInstance -Namespace $namespace -ClassName SMS_DistributionPoint -Filter "PackageID='$PackageId'" -OperationTimeoutSec 10 -ErrorAction Stop)
+        $localNames = @($targets | Where-Object { $_.SiteCode -ieq $SiteCode } |
+            ForEach-Object { Get-MemLabsServerFromNalPath $_.ServerNALPath } | Where-Object { $_ })
+        $localNames += @($ExpectedDistributionPointNames | Where-Object {
+                $expected = "$_"
+                @($targets | Where-Object { Test-MemLabsOsdDpIdentity (Get-MemLabsServerFromNalPath $_.ServerNALPath) $expected }).Count -gt 0
+            })
+        $localNames = @($localNames | Select-Object -Unique)
+        if (-not $Required -and $localNames.Count -eq 0 -and
+            ("$($package.SourceSite)" -ine $SiteCode -or ($sourceVersion -gt 0 -and $storedVersion -ge $sourceVersion -and $action -eq 0))) {
+            return [pscustomobject]@{ Ready = $true; Detail = '' }
+        }
+        $wanted = @($localNames)
+        if ($Required) { $wanted += @($ExpectedDistributionPointNames) }
+        $wanted = @($wanted | Where-Object { $_ } | Select-Object -Unique)
+        $statusRows = @(Get-CimInstance -Namespace $namespace -ClassName SMS_PackageStatusDistPointsSummarizer -Filter "PackageID='$PackageId'" -OperationTimeoutSec 10 -ErrorAction Stop)
+        $waiting = @()
+        foreach ($name in $wanted) {
+            $status = @($statusRows | Where-Object { Test-MemLabsOsdDpIdentity (Get-MemLabsServerFromNalPath $_.ServerNALPath) $name })
+            if ($status.Count -gt 1) { throw "Ambiguous distribution status for '$PackageId' on '$name'." }
+            if ($status.Count -eq 0) { $waiting += "$name status unmeasured"; continue }
+            $distributionState = -1
+            $dpVersion = 0
+            if (-not [int]::TryParse("$($status[0].State)", [ref]$distributionState) -or
+                -not [int]::TryParse("$($status[0].SourceVersion)", [ref]$dpVersion)) {
+                throw "Unmeasured distribution state/version for '$PackageId' on '$name'."
+            }
+            if ($distributionState -notin 0, 1, 2, 7) { throw "Shared-WIM package '$PackageId' is in problem state $distributionState on '$name'." }
+            if ($distributionState -ne 0 -or $dpVersion -ne $sourceVersion) { $waiting += "$name State=$distributionState SourceVersion=$dpVersion" }
+        }
+        if ($sourceVersion -eq 0 -or $storedVersion -lt $sourceVersion -or $action -ne 0) {
+            $waiting += "source StoredPkgVersion=$storedVersion SourceVersion=$sourceVersion ActionInProgress=$action"
+        }
+        [pscustomobject]@{ Ready = $waiting.Count -eq 0; Detail = $waiting -join '; ' }
+    }
+
     function Wait-MemLabsOsdSharedWimReady {
         param(
             [string]$PackageId,
@@ -926,70 +1008,22 @@ Write-DscStatus "$Tag Starting perfloading"
             [string]$SiteCode,
             [string]$StatusTag,
             [switch]$Required,
-            [ValidateRange(1, 2700)][int]$TimeoutSeconds = 2700
+            [ValidateRange(0, 2700)][int]$TimeoutSeconds = 2700
         )
 
-        if (-not $PackageId -and -not $Required) { return $true }
         $started = Get-Date
         try {
-            if ($PackageId -notmatch '^[A-Za-z0-9]{8}$') { throw 'The shared-WIM prerequisite PackageID was not resolved.' }
-            $namespace = "root\SMS\site_$SiteCode"
             while ($true) {
-                $packages = @(Get-CimInstance -Namespace $namespace -ClassName SMS_PackageBaseclass -Filter "PackageID='$PackageId'" -OperationTimeoutSec 10 -ErrorAction Stop)
-                if ($packages.Count -ne 1) { throw "Expected one shared-WIM package '$PackageId'; found $($packages.Count)." }
-                $package = $packages[0]
-                if ("$($package.PackageID)" -ine $PackageId -or "$($package.SourceSite)" -notmatch '^[A-Za-z0-9]{3}$') {
-                    throw "Shared-WIM package '$PackageId' has unmeasured identity/source metadata."
-                }
-                $sourceVersion = 0
-                $storedVersion = 0
-                $action = 0
-                if (-not [int]::TryParse("$($package.SourceVersion)", [ref]$sourceVersion) -or $sourceVersion -lt 0 -or
-                    -not [int]::TryParse("$($package.StoredPkgVersion)", [ref]$storedVersion) -or $storedVersion -lt 0 -or
-                    -not [int]::TryParse("$($package.ActionInProgress)", [ref]$action)) {
-                    throw "Shared-WIM package '$PackageId' has unmeasured source/import metadata."
-                }
-                if ($action -eq 3) { throw "Shared-WIM package '$PackageId' is being deleted." }
-                $targets = @(Get-CimInstance -Namespace $namespace -ClassName SMS_DistributionPoint -Filter "PackageID='$PackageId'" -OperationTimeoutSec 10 -ErrorAction Stop)
-                $localNames = @($targets | Where-Object { $_.SiteCode -ieq $SiteCode } |
-                    ForEach-Object { Get-MemLabsServerFromNalPath $_.ServerNALPath } | Where-Object { $_ })
-                $localNames += @($ExpectedDistributionPointNames | Where-Object {
-                        $expected = "$_"
-                        @($targets | Where-Object { Test-MemLabsOsdDpIdentity (Get-MemLabsServerFromNalPath $_.ServerNALPath) $expected }).Count -gt 0
-                    })
-                $localNames = @($localNames | Select-Object -Unique)
-                if (-not $Required -and $localNames.Count -eq 0 -and
-                    ("$($package.SourceSite)" -ine $SiteCode -or ($sourceVersion -gt 0 -and $storedVersion -ge $sourceVersion -and $action -eq 0))) {
-                    return $true
-                }
-                $wanted = @($localNames)
-                if ($Required) { $wanted += @($ExpectedDistributionPointNames) }
-                $wanted = @($wanted | Where-Object { $_ } | Select-Object -Unique)
-                $statusRows = @(Get-CimInstance -Namespace $namespace -ClassName SMS_PackageStatusDistPointsSummarizer -Filter "PackageID='$PackageId'" -OperationTimeoutSec 10 -ErrorAction Stop)
-                $waiting = @()
-                foreach ($name in $wanted) {
-                    $status = @($statusRows | Where-Object { Test-MemLabsOsdDpIdentity (Get-MemLabsServerFromNalPath $_.ServerNALPath) $name })
-                    if ($status.Count -gt 1) { throw "Ambiguous distribution status for '$PackageId' on '$name'." }
-                    if ($status.Count -eq 0) { $waiting += "$name status unmeasured"; continue }
-                    $distributionState = -1
-                    $dpVersion = 0
-                    if (-not [int]::TryParse("$($status[0].State)", [ref]$distributionState) -or
-                        -not [int]::TryParse("$($status[0].SourceVersion)", [ref]$dpVersion)) {
-                        throw "Unmeasured distribution state/version for '$PackageId' on '$name'."
-                    }
-                    if ($distributionState -notin 0, 1, 2, 7) { throw "Shared-WIM package '$PackageId' is in problem state $distributionState on '$name'." }
-                    if ($distributionState -ne 0 -or $dpVersion -ne $sourceVersion) { $waiting += "$name State=$distributionState SourceVersion=$dpVersion" }
-                }
-                if ($sourceVersion -eq 0 -or $storedVersion -lt $sourceVersion -or $action -ne 0) {
-                    $waiting += "source StoredPkgVersion=$storedVersion SourceVersion=$sourceVersion ActionInProgress=$action"
-                }
-                if ($waiting.Count -eq 0) {
+                $sharedWimState = Get-MemLabsOsdSharedWimState -PackageId $PackageId `
+                    -ExpectedDistributionPointNames $ExpectedDistributionPointNames -SiteCode $SiteCode -Required:$Required
+                if ($sharedWimState.Ready) {
                     Write-DscStatus "$StatusTag Shared-WIM package '$PackageId' has finished source import and distribution to this site's target DPs."
                     return $true
                 }
+                if ($TimeoutSeconds -eq 0) { return $false }
                 $elapsed = ((Get-Date) - $started).TotalSeconds
-                if ($elapsed -lt 0 -or $elapsed -ge $TimeoutSeconds) { throw "Shared-WIM package '$PackageId' is still busy after ${TimeoutSeconds}s: $($waiting -join '; ')" }
-                Write-DscStatus "$StatusTag Deferring another shared-WIM distribution request until '$PackageId' completes: $($waiting -join '; ')" -RetrySeconds 15
+                if ($elapsed -lt 0 -or $elapsed -ge $TimeoutSeconds) { throw "Shared-WIM package '$PackageId' is still busy after ${TimeoutSeconds}s: $($sharedWimState.Detail)" }
+                Write-DscStatus "$StatusTag Deferring another shared-WIM distribution request until '$PackageId' completes: $($sharedWimState.Detail)" -RetrySeconds 15
                 Start-Sleep -Seconds ([math]::Min(15, [math]::Ceiling($TimeoutSeconds - $elapsed)))
             }
         }
@@ -1009,10 +1043,12 @@ Write-DscStatus "$Tag Starting perfloading"
             [string[]] $ExpectedDistributionPointNames,
             [string] $SiteCode,
             [string] $StatusTag,
-            [int] $Attempts = 6,
-            [int] $RetrySeconds = 5,
+            [ValidateRange(1, 10)][int] $Attempts = 6,
+            [ValidateRange(0, 30)][int] $RetrySeconds = 5,
             [string] $SharedWimPackageId,
-            [switch] $RequireSharedWimCompletion
+            [switch] $RequireSharedWimCompletion,
+            [ValidateRange(0, 2700)][int] $SharedWimTimeoutSeconds = 2700,
+            [hashtable] $RequestState
         )
 
         if (-not $PackageId) {
@@ -1039,7 +1075,7 @@ Write-DscStatus "$Tag Starting perfloading"
         if (($SharedWimPackageId -or $RequireSharedWimCompletion) -and
             -not (Wait-MemLabsOsdSharedWimReady -PackageId $SharedWimPackageId `
                 -ExpectedDistributionPointNames $expectedNames -SiteCode $SiteCode -StatusTag $StatusTag `
-                -Required:$RequireSharedWimCompletion)) {
+                -Required:$RequireSharedWimCompletion -TimeoutSeconds $SharedWimTimeoutSeconds)) {
             return $false
         }
         if ($SharedWimPackageId -or $RequireSharedWimCompletion) {
@@ -1056,41 +1092,143 @@ Write-DscStatus "$Tag Starting perfloading"
             }
         }
 
-        $distributionError = $null
-        try {
-            switch ($ContentType) {
-                'Package' { $null = Start-CMContentDistribution -PackageId $PackageId -DistributionPointGroupName $DistributionPointGroupName -ErrorAction Stop }
-                'OperatingSystemImage' { $null = Start-CMContentDistribution -OperatingSystemImageId $PackageId -DistributionPointGroupName $DistributionPointGroupName -ErrorAction Stop }
-                'OperatingSystemInstaller' { $null = Start-CMContentDistribution -OperatingSystemInstallerId $PackageId -DistributionPointGroupName $DistributionPointGroupName -ErrorAction Stop }
-            }
-            Write-DscStatus "$StatusTag Requested $ContentType '$ContentName' ($PackageId) distribution to '$DistributionPointGroupName'"
-        }
-        catch {
-            $distributionError = $_.Exception.Message
-        }
-
-        $targetReadError = $null
-        for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        for ($requestAttempt = 1; $requestAttempt -le 3; $requestAttempt++) {
+            $distributionError = $null
+            if ($null -ne $RequestState) { $RequestState.Submitted = $true }
             try {
-                $missingNames = @(Get-MemLabsMissingContentTargets -PackageId $PackageId -ExpectedDistributionPointNames $expectedNames -SiteCode $SiteCode)
-                $targetReadError = $null
+                switch ($ContentType) {
+                    'Package' { $null = Start-CMContentDistribution -PackageId $PackageId -DistributionPointGroupName $DistributionPointGroupName -ErrorAction Stop }
+                    'OperatingSystemImage' { $null = Start-CMContentDistribution -OperatingSystemImageId $PackageId -DistributionPointGroupName $DistributionPointGroupName -ErrorAction Stop }
+                    'OperatingSystemInstaller' { $null = Start-CMContentDistribution -OperatingSystemInstallerId $PackageId -DistributionPointGroupName $DistributionPointGroupName -ErrorAction Stop }
+                }
+                Write-DscStatus "$StatusTag Requested $ContentType '$ContentName' ($PackageId) distribution to '$DistributionPointGroupName'"
             }
             catch {
-                $targetReadError = $_.Exception.Message
-                $missingNames = @($expectedNames)
+                $distributionError = Get-CmProviderError $_
             }
-            if ($missingNames.Count -eq 0) { break }
-            if ($attempt -lt $Attempts) { Start-Sleep -Seconds $RetrySeconds }
-        }
-        if ($missingNames.Count -eq 0) {
-            $errorNote = if ($distributionError) { " despite provider response '$distributionError'" } else { '' }
-            Write-DscStatus "$StatusTag Verified $ContentType '$ContentName' ($PackageId) is targeted to every OSD DP$errorNote"
-            return $true
+            if ($null -ne $RequestState) { $RequestState.Error = $distributionError }
+
+            $targetReadError = $null
+            for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+                try {
+                    $missingNames = @(Get-MemLabsMissingContentTargets -PackageId $PackageId -ExpectedDistributionPointNames $expectedNames -SiteCode $SiteCode)
+                    $targetReadError = $null
+                }
+                catch {
+                    $targetReadError = $_.Exception.Message
+                    $missingNames = @($expectedNames)
+                }
+                if ($missingNames.Count -eq 0) { break }
+                if ($attempt -lt $Attempts) { Start-Sleep -Seconds $RetrySeconds }
+            }
+            if ($null -ne $RequestState) { $RequestState.ReadError = $targetReadError }
+            if ($missingNames.Count -eq 0) {
+                $errorNote = if ($distributionError) { " despite provider response '$distributionError'" } else { '' }
+                Write-DscStatus "$StatusTag Verified $ContentType '$ContentName' ($PackageId) is targeted to every OSD DP$errorNote"
+                return $true
+            }
+            if ($requestAttempt -eq 3 -or $targetReadError -or
+                $distributionError -notmatch '(?i)\b(?:SQLStatus|SQL Error|NativeError|Number)\s*[:=]?\s*[''"]?(?:1205|1222)\b') { break }
+            Write-DscStatus "$StatusTag Distribution for '$PackageId' hit a SQL deadlock/lock timeout with targets still absent; retrying request $($requestAttempt + 1)/3: $distributionError" -RetrySeconds 15
+            Start-Sleep -Seconds 15
+            $missingNames = @(Get-MemLabsMissingContentTargets -PackageId $PackageId -ExpectedDistributionPointNames $expectedNames -SiteCode $SiteCode)
+            if ($missingNames.Count -eq 0) { return $true }
+            if (($SharedWimPackageId -or $RequireSharedWimCompletion) -and
+                -not (Wait-MemLabsOsdSharedWimReady -PackageId $SharedWimPackageId `
+                    -ExpectedDistributionPointNames $expectedNames -SiteCode $SiteCode -StatusTag $StatusTag `
+                    -Required:$RequireSharedWimCompletion -TimeoutSeconds $SharedWimTimeoutSeconds)) { return $false }
         }
 
         $errorNote = if ($distributionError) { " Provider response: $distributionError" } elseif ($targetReadError) { " Target read failed: $targetReadError" } else { '' }
-        Write-DscStatus "$StatusTag $ContentType '$ContentName' ($PackageId) is still not targeted to $($missingNames -join ', ') after $Attempts reads.$errorNote Phase 11 validation will fail until targeting appears." -Warning
+        if ($distributionError -or $targetReadError) {
+            Write-DscStatus "$StatusTag $ContentType '$ContentName' ($PackageId) is still not targeted to $($missingNames -join ', ') after $Attempts reads.$errorNote" -Warning
+        }
+        else {
+            Write-DscStatus "$StatusTag Distribution '$PackageId' was accepted but targeting to $($missingNames -join ', ') is not visible after $Attempts reads; deferred readback must verify it."
+        }
         return $false
+    }
+
+    function Complete-MemLabsOsdContentTargets {
+        param(
+            [object[]]$ContentSpecs,
+            [hashtable]$UnverifiedMedia,
+            [string]$DistributionPointGroupName,
+            [string[]]$ExpectedDistributionPointNames,
+            [string]$SiteCode,
+            [string]$StatusTag,
+            [hashtable]$DistributionRequests = @{},
+            [switch]$DeferBusy,
+            [ValidateRange(1, 5400)][int]$TimeoutSeconds = 5400
+        )
+
+        $pending = @($ContentSpecs)
+        if ($pending.Count -gt 0 -and @($ExpectedDistributionPointNames | Where-Object { $_ }).Count -eq 0) {
+            throw 'Required OSD targeting has no measured destination DPs.'
+        }
+        $started = Get-Date
+        while ($pending.Count -gt 0) {
+            $deferred = @()
+            foreach ($spec in $pending) {
+                try {
+                    if (-not $spec.Id) { throw "PackageID for '$($spec.Name)' is unresolved." }
+                    $missing = @(Get-MemLabsMissingContentTargets -PackageId $spec.Id `
+                        -ExpectedDistributionPointNames $ExpectedDistributionPointNames -SiteCode $SiteCode)
+                    if ($missing.Count -eq 0) { continue }
+                    if ($spec.Media -and $UnverifiedMedia.ContainsKey($spec.Media)) {
+                        throw "Import of '$($spec.Media)' is unverified; not submitting distribution for '$($spec.Name)'."
+                    }
+                    if ($DistributionRequests.ContainsKey($spec.Id) -and $DistributionRequests[$spec.Id].Submitted) {
+                        $request = $DistributionRequests[$spec.Id]
+                        if ($request.Error -or $request.ReadError) {
+                            throw "Distribution '$($spec.Id)' failed: $($request.Error) $($request.ReadError)"
+                        }
+                        $deferred += $spec
+                        Write-DscStatus "$StatusTag Waiting for accepted distribution '$($spec.Id)' targeting to become visible; not submitting a duplicate request."
+                        continue
+                    }
+                    $prerequisite = Get-MemLabsOsdSharedWimState -PackageId $spec.SharedWim `
+                        -ExpectedDistributionPointNames $ExpectedDistributionPointNames -SiteCode $SiteCode `
+                        -Required:($spec.Type -eq 'OperatingSystemInstaller')
+                    if (-not $prerequisite.Ready) {
+                        $deferred += $spec
+                        Write-DscStatus "$StatusTag Deferred '$($spec.Id)' '$($spec.Name)' until shared-WIM '$($spec.SharedWim)' is ready: $($prerequisite.Detail)"
+                        continue
+                    }
+                    $DistributionRequests[$spec.Id] = @{}
+                    $request = $DistributionRequests[$spec.Id]
+                    $targeted = Sync-MemLabsOsdContentDistribution -ContentType $spec.Type -PackageId $spec.Id `
+                        -ContentName $spec.Name -DistributionPointGroupName $DistributionPointGroupName `
+                        -ExpectedDistributionPointNames $ExpectedDistributionPointNames -SiteCode $SiteCode -StatusTag $StatusTag `
+                        -SharedWimPackageId $spec.SharedWim -RequireSharedWimCompletion:($spec.Type -eq 'OperatingSystemInstaller') `
+                        -SharedWimTimeoutSeconds 0 -RequestState $request
+                    if (-not $targeted) {
+                        if ($request.Error -or $request.ReadError) {
+                            throw "Distribution '$($spec.Id)' failed: $($request.Error) $($request.ReadError)"
+                        }
+                        if ($request.Submitted) { $deferred += $spec; continue }
+                        $prerequisite = Get-MemLabsOsdSharedWimState -PackageId $spec.SharedWim `
+                            -ExpectedDistributionPointNames $ExpectedDistributionPointNames -SiteCode $SiteCode `
+                            -Required:($spec.Type -eq 'OperatingSystemInstaller')
+                        if (-not $prerequisite.Ready) { $deferred += $spec; continue }
+                        throw "Targeting '$($spec.Id)' '$($spec.Name)' could not be verified after bounded request/readback."
+                    }
+                }
+                catch {
+                    throw "Required OSD '$($spec.Id)' '$($spec.Name)' targeting stopped: $($_.Exception.Message)"
+                }
+            }
+            $pending = @($deferred)
+            if ($DeferBusy -or $pending.Count -eq 0) { break }
+            $elapsed = ((Get-Date) - $started).TotalSeconds
+            if ($elapsed -lt 0 -or $elapsed -ge $TimeoutSeconds) {
+                $pendingNames = @($pending | ForEach-Object { "$($_.Id) '$($_.Name)'" }) -join ', '
+                throw "Required OSD targeting remains deferred after ${TimeoutSeconds}s: $pendingNames. No overlapping WIM work was submitted."
+            }
+            Write-DscStatus "$StatusTag Waiting for $($pending.Count) deferred OSD package(s) before completion" -RetrySeconds 15
+            Start-Sleep -Seconds ([math]::Min(15, [math]::Ceiling($TimeoutSeconds - $elapsed)))
+        }
+        return $pending
     }
 
     function Approve-MemLabsScriptQueue {
@@ -1949,9 +2087,8 @@ Write-DscStatus "$Tag Starting perfloading"
         Write-DscStatus "$Tag OSD folder does not exist and creating one"
     }
 
-    # Create the share with read access for "Everyone"
     if (-not (Get-SmbShare -Name $shareName -ErrorAction SilentlyContinue)) {
-        New-SmbShare -Name $shareName -Path $folderPath -FullAccess @("Administrators", "Everyone")
+        New-SmbShare -Name $shareName -Path $folderPath -FullAccess $shareFullAccess
     }
 
     Write-DscStatus "$Tag $shareName share successfully shared with Administrators"
@@ -2497,7 +2634,7 @@ Write-DscStatus "$Tag Starting perfloading"
                     # Do not interrupt a first transfer or its hash validation. Give a retry
                     # five minutes, then re-arm once per DP/version without rebuilding the WIM.
                     foreach ($incompleteDp in @($bootIncompleteDps | Select-Object -Unique)) {
-                        $armKey = $incompleteDp.ToUpper()
+                        $armKey = $incompleteDp.ToUpperInvariant()
                         $armStatus = @($bootDpRows | Where-Object {
                                 (Get-MemLabsServerFromNalPath $_.ServerNALPath) -ieq $incompleteDp
                             } | Select-Object -First 1)
@@ -2641,35 +2778,21 @@ Write-DscStatus "$Tag Starting perfloading"
             [pscustomobject]@{ Type = 'OperatingSystemInstaller'; Id = $win11UpgradePackageID; Name = 'Windows 11 upgrade'; SharedWim = $win11OSimagepackageID; Media = 'Win11' }
             [pscustomobject]@{ Type = 'OperatingSystemInstaller'; Id = $win10UpgradePackageID; Name = 'Windows 10 upgrade'; SharedWim = $win10OSimagepackageID; Media = 'Win10' }
         )
-        $osdContentTargetFailures = @()
-        $osdContentTargetResults = @{}
-        foreach ($osdContentSpec in $osdContentSpecs) {
-            $targeted = $false
-            if ($osdContentSpec.Media -and $unverifiedOsdMedia.ContainsKey($osdContentSpec.Media)) {
-                try {
-                    if ($osdContentSpec.Id) {
-                        $targeted = @(Get-MemLabsMissingContentTargets -PackageId $osdContentSpec.Id -ExpectedDistributionPointNames $osdDpFqdns -SiteCode $SiteCode).Count -eq 0
-                    }
-                    Write-DscStatus "$Tag Import state for '$($osdContentSpec.Media)' is unverified; retaining existing targeting but not submitting new distribution for '$($osdContentSpec.Name)'." -Warning
-                }
-                catch { Write-DscStatus "$Tag Could not verify existing targeting after the import guard blocked '$($osdContentSpec.Name)': $($_.Exception.Message)" -Warning }
-            }
-            elseif ($osdContentSpec.SharedWim -and $osdContentTargetResults.ContainsKey($osdContentSpec.SharedWim) -and
-                -not $osdContentTargetResults[$osdContentSpec.SharedWim]) {
-                Write-DscStatus "$Tag Not targeting '$($osdContentSpec.Name)' after unverified targeting of its shared-WIM package '$($osdContentSpec.SharedWim)'." -Warning
-            }
-            else {
-                $targeted = Sync-MemLabsOsdContentDistribution -ContentType $osdContentSpec.Type -PackageId $osdContentSpec.Id -ContentName $osdContentSpec.Name -DistributionPointGroupName $osdDistTarget -ExpectedDistributionPointNames $osdDpFqdns -SiteCode $SiteCode -StatusTag $Tag `
-                    -SharedWimPackageId $osdContentSpec.SharedWim -RequireSharedWimCompletion:($osdContentSpec.Type -eq 'OperatingSystemInstaller')
-            }
-            if ($osdContentSpec.Id) { $osdContentTargetResults[$osdContentSpec.Id] = $targeted }
-            if (-not $targeted) { $osdContentTargetFailures += "$($osdContentSpec.Id) '$($osdContentSpec.Name)'" }
+        try {
+            $deferredOsdContentSpecs = @(Complete-MemLabsOsdContentTargets -ContentSpecs $osdContentSpecs `
+                -UnverifiedMedia $unverifiedOsdMedia -DistributionPointGroupName $osdDistTarget `
+                -ExpectedDistributionPointNames $osdDpFqdns -SiteCode $SiteCode -StatusTag $Tag `
+                -DistributionRequests $osdDistributionRequests -DeferBusy)
         }
-        if ($osdContentTargetFailures.Count -eq 0) {
+        catch {
+            Write-DscStatus "$Tag Required OSD targeting failed before preloading: $($_.Exception.Message)" -Failure
+            return
+        }
+        if ($deferredOsdContentSpecs.Count -eq 0) {
             Write-DscStatus "$Tag Verified OS image + upgrade + USMT targeting to every OSD DP"
         }
         else {
-            Write-DscStatus "$Tag OSD content targeting remains incomplete for: $($osdContentTargetFailures -join '; '). Continuing so the remaining MEMLABS objects are reconciled; Phase 11 validation will fail if the targets remain absent." -Warning
+            Write-DscStatus "$Tag Queued $($deferredOsdContentSpecs.Count) OSD package(s) for verified targeting after unrelated MEMLABS objects are preloaded."
         }
     }
     else {
@@ -3254,7 +3377,7 @@ Write-Output `$true
 
             # Create SMB share for Office source
             if (-not (Get-SmbShare -Name $officeShareName -ErrorAction SilentlyContinue)) {
-                New-SmbShare -Name $officeShareName -Path $officeSourceRoot -FullAccess @("Administrators", "Everyone") -ErrorAction SilentlyContinue
+                New-SmbShare -Name $officeShareName -Path $officeSourceRoot -FullAccess $shareFullAccess -ErrorAction SilentlyContinue
                 Write-DscStatus "$Tag Created SMB share \\$ThisMachineName\$officeShareName"
             }
 
@@ -5010,9 +5133,8 @@ where SMS_R_System.OperatingSystemNameandVersion like "%Workstation%" order by S
             Write-DscStatus "$Tag updatePkgs folder does not exist and creating one"
         }
 
-        # Create the share with read access for "Everyone"
         if (-not (Get-SmbShare -Name $shareName1 -ErrorAction SilentlyContinue)) {
-            New-SmbShare -Name $shareName1 -Path $folderPath1 -FullAccess @("Administrators", "Everyone")
+            New-SmbShare -Name $shareName1 -Path $folderPath1 -FullAccess $shareFullAccess
         }
 
         Write-DscStatus "$Tag $shareName1 share successfully shared with Administrators"
@@ -5165,6 +5287,21 @@ where SMS_R_System.OperatingSystemNameandVersion like "%Workstation%" order by S
     # TwoKeyApproval write time to become effective on a new hierarchy child.
     if ($scriptApprovalQueue.Count -gt 0) {
         $null = Approve-MemLabsScriptQueue -Queue $scriptApprovalQueue
+    }
+
+    if ($deferredOsdContentSpecs.Count -gt 0) {
+        try {
+            $remainingOsdContent = @(Complete-MemLabsOsdContentTargets -ContentSpecs $deferredOsdContentSpecs `
+                -UnverifiedMedia $unverifiedOsdMedia -DistributionPointGroupName $osdDistTarget `
+                -ExpectedDistributionPointNames $osdDpFqdns -SiteCode $SiteCode -StatusTag $Tag `
+                -DistributionRequests $osdDistributionRequests)
+            if ($remainingOsdContent.Count -gt 0) { throw 'Required OSD content was still deferred after final reconciliation.' }
+            Write-DscStatus "$Tag Recovered all deferred OSD package targets. Phase 11 will independently verify current-version delivery."
+        }
+        catch {
+            Write-DscStatus "$Tag Required OSD targeting failed: $($_.Exception.Message). Resume Phase 8 with the retained VMs after correcting the reported cause; prepopulation cannot report completion." -Failure
+            return
+        }
     }
 
     $perfloadingTimer.Stop()

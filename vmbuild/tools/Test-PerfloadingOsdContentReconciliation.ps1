@@ -105,10 +105,12 @@ $taskSequenceGuard = $taskSequenceGuards[0]
 $helperDefinitions = @($ast.FindAll({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $node.Name -in @('Get-MemLabsServerFromNalPath', 'Get-MemLabsBootImageSourceVersionProblem', 'Get-MemLabsMissingContentTargets', 'Sync-MemLabsOsdContentDistribution')
+            $node.Name -in @('Get-CmProviderError', 'Get-MemLabsServerFromNalPath', 'Get-MemLabsBootImageSourceVersionProblem',
+                'Get-MemLabsMissingContentTargets', 'Get-MemLabsOsdSharedWimState', 'Wait-MemLabsOsdSharedWimReady',
+                'Test-MemLabsOsdDpIdentity', 'Sync-MemLabsOsdContentDistribution', 'Complete-MemLabsOsdContentTargets')
         }, $true))
-if ($helperDefinitions.Count -ne 4) {
-    throw "Expected four OSD content reconciliation helpers; found $($helperDefinitions.Count)."
+if ($helperDefinitions.Count -ne 9) {
+    throw "Expected nine OSD content reconciliation helpers; found $($helperDefinitions.Count)."
 }
 foreach ($helperDefinition in $helperDefinitions | Sort-Object { $_.Extent.StartLineNumber }) {
     Invoke-Expression $helperDefinition.Extent.Text
@@ -150,9 +152,19 @@ $reconcileCalls = @($ast.FindAll({
 if ($reconcileCalls.Count -ne 1) {
     throw "Expected one production OSD content reconciliation call; found $($reconcileCalls.Count)."
 }
+$planCalls = @($ast.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -eq 'Complete-MemLabsOsdContentTargets'
+        }, $true))
+$initialPlan = @($planCalls | Where-Object { $_.Extent.Text -match '-DeferBusy\b' })
+$finalPlan = @($planCalls | Where-Object { $_.Extent.Text -notmatch '-DeferBusy\b' })
+if ($initialPlan.Count -ne 1 -or $finalPlan.Count -ne 1) {
+    throw 'OSD targeting must have one early nonblocking pass and one final deferred drain.'
+}
 $insideTaskSequenceGuard = $false
 $insideOsdTargetGuard = $false
-$parent = $reconcileCalls[0].Parent
+$parent = $initialPlan[0].Parent
 while ($parent) {
     if ($parent -eq $taskSequenceGuard) { $insideTaskSequenceGuard = $true }
     if ($parent -is [System.Management.Automation.Language.IfStatementAst] -and
@@ -163,6 +175,16 @@ while ($parent) {
 }
 if ($insideTaskSequenceGuard) { throw 'OSD content reconciliation is create-only and cannot heal existing task sequences.' }
 if (-not $insideOsdTargetGuard) { throw 'OSD content reconciliation is not gated by $hasOsdTargets.' }
+$finalGuard = $finalPlan[0].Parent
+while ($finalGuard -and $finalGuard -isnot [Management.Automation.Language.IfStatementAst]) { $finalGuard = $finalGuard.Parent }
+if (-not $finalGuard -or $finalGuard.Clauses[0].Item1.Extent.Text -notmatch 'deferredOsdContentSpecs\.Count -gt 0' -or
+    $finalGuard.Extent.Text -notmatch 'catch[\s\S]+?-Failure[\s\S]+?return') {
+    throw 'Exhausted deferred OSD targeting can report completion or run without queued content.'
+}
+if ($finalPlan[0].Extent.StartOffset -lt $taskSequenceGuard.Extent.EndOffset -or
+    $finalPlan[0].Extent.StartOffset -gt $perfloadingText.IndexOf('$perfloadingTimer.Stop()')) {
+    throw 'Deferred OSD targeting does not drain after unrelated object creation and before completion.'
+}
 
 $publicationVersionCapture = $perfloadingText.IndexOf('$bootImagePublicationPreviousSourceVersion = [int]$bootImageBeforePublication.SourceVersion')
 $publicationRequest = $perfloadingText.IndexOf('Update-CMDistributionPoint -BootImageId $packageId')
@@ -209,7 +231,7 @@ $resolverAssignments = @($ast.FindAll({
 if ($resolverAssignments.Count -ne 1) {
     throw "Expected one site-package resolver assignment; found $($resolverAssignments.Count)."
 }
-$reconcileLine = $reconcileCalls[0].Extent.StartLineNumber
+$reconcileLine = $initialPlan[0].Extent.StartLineNumber
 if ($resolverAssignments[0].Extent.StartLineNumber -gt $reconcileLine) {
     throw 'The site-package resolver is defined after OSD content distribution.'
 }
@@ -220,6 +242,9 @@ $script:StatusLines = New-Object System.Collections.Generic.List[string]
 $script:ThrowAfterTarget = $false
 $script:ThrowWithoutTarget = $false
 $script:ThrowTargetReadFor = ''
+$script:TransientFailures = 0
+$script:LateTargetPackage = ''
+$script:ExtendedSqlError = $false
 
 function Get-WmiObject {
     param($Namespace, $Class, $Filter, $ErrorAction)
@@ -244,6 +269,15 @@ function Start-CMContentDistribution {
 
     $id = @($PackageId, $OperatingSystemImageId, $OperatingSystemInstallerId | Where-Object { $_ })[0]
     $script:DistributionCalls.Add("$id")
+    if ($script:TransientFailures -gt 0) {
+        $script:TransientFailures--
+        if ($script:ExtendedSqlError) {
+            $exception = [Exception]::new('The SMS Provider reported an error.')
+            $exception | Add-Member NoteProperty ErrorInformation @{ SQLStatus = 1205 }
+            throw $exception
+        }
+        throw 'SQLStatus = 1205; fixture transaction was the deadlock victim.'
+    }
     if ($script:ThrowAfterTarget) {
         $script:TargetedPackageIds["$id"] = $true
         throw 'No content destination was found'
@@ -253,11 +287,16 @@ function Start-CMContentDistribution {
 }
 
 function Write-DscStatus {
-    param([Parameter(Position = 0)]$Message, [switch]$Warning)
+    param([Parameter(Position = 0)]$Message, [switch]$Warning, $RetrySeconds)
     $script:StatusLines.Add("$Message")
 }
 
-function Start-Sleep { param($Seconds) }
+function Start-Sleep {
+    param($Seconds)
+    if ($Seconds -eq 15 -and $script:LateTargetPackage) {
+        $script:TargetedPackageIds[$script:LateTargetPackage] = $true
+    }
+}
 
 $common = @{
     DistributionPointGroupName      = 'OSD DPS'
@@ -298,11 +337,28 @@ if ($readFailed -or -not $laterSucceeded) { throw 'A target-read failure must re
 if (($script:DistributionCalls -join ',') -ne 'PRI00002,PRI00003,PRI00004,PRI00006') {
     throw "A target-read failure invoked or blocked the wrong distribution: $($script:DistributionCalls -join ',')"
 }
+$script:DistributionCalls.Clear()
+$script:TransientFailures = 1
+if (-not (Sync-MemLabsOsdContentDistribution -ContentType OperatingSystemImage -PackageId PRI00009 -ContentName 'deadlock' @common) -or
+    $script:DistributionCalls.Count -ne 2) { throw 'A known SQL deadlock was not retried with verified target readback.' }
+$script:DistributionCalls.Clear()
+$script:TransientFailures = 1; $script:LateTargetPackage = 'PRI00010'
+if (-not (Sync-MemLabsOsdContentDistribution -ContentType OperatingSystemImage -PackageId PRI00010 -ContentName 'late acknowledgement' @common) -or
+    $script:DistributionCalls.Count -ne 1) { throw 'Targeting that appeared during retry backoff caused a duplicate mutation.' }
+$script:LateTargetPackage = ''; $script:DistributionCalls.Clear()
+$script:TransientFailures = 5
+if ((Sync-MemLabsOsdContentDistribution -ContentType OperatingSystemImage -PackageId PRI00011 -ContentName 'repeated deadlock' @common) -or
+    $script:DistributionCalls.Count -ne 3) { throw 'SQL deadlock retries did not stop after exactly three requests.' }
+$script:TransientFailures = 0
+$script:DistributionCalls.Clear(); $script:ExtendedSqlError = $true; $script:TransientFailures = 1
+if (-not (Sync-MemLabsOsdContentDistribution -ContentType OperatingSystemImage -PackageId PRI00012 -ContentName 'extended SQL status' @common) -or
+    $script:DistributionCalls.Count -ne 2) { throw 'A real-shaped provider wrapper hid native SQLStatus=1205 from bounded retry.' }
+$script:ExtendedSqlError = $false
 
 Write-Host "PASS -- per-package commands=$($distributionCommands.Count), already-targeted skip=1, positive-readback recovery=1, provider failures continued=2, target-read failure isolated=1"
 
 & {
-    foreach ($name in @('Get-MemLabsOsdImportMutexName', 'Invoke-MemLabsOsdPackageImport', 'Test-MemLabsOsdDpIdentity', 'Wait-MemLabsOsdSharedWimReady')) {
+    foreach ($name in @('Get-MemLabsOsdImportMutexName', 'Invoke-MemLabsOsdPackageImport')) {
         $definition = @($ast.FindAll({
                     param($node)
                     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -314,14 +370,15 @@ Write-Host "PASS -- per-package commands=$($distributionCommands.Count), already
         Seconds = 0; Rows = @(); NewCalls = 0; NewAt = -1; ReadFails = $false
         NewFails = $false; DistributionCalls = 0; TargetSecond = $false; AutoTargetAt = -1
         SourceReadyAt = 30; DpReadyAt = 60; ExtraDpReadyAt = 90; StatusVersion = 1; StatusState = 1
-        ImportAction = 0; ImportReadback = ''; FailClass = ''; Messages = [System.Collections.Generic.List[string]]::new()
+        ImportAction = 0; ImportReadback = ''; FailClass = ''; MaxSeconds = 180; DistributionDelay = 0; DistributionDenied = $false
+        Messages = [System.Collections.Generic.List[string]]::new()
     }
     $base = [datetime]'2026-11-24T00:00:00Z'
     function Get-Date { $base.AddSeconds($state.Seconds) }
     function Start-Sleep {
         param($Seconds)
         $state.Seconds += $Seconds
-        if ($state.Seconds -gt 180) { throw 'Import fixture exceeded its bounded wait.' }
+        if ($state.Seconds -gt $state.MaxSeconds) { throw 'Import fixture exceeded its bounded wait.' }
     }
     function Write-DscStatus {
         param($Message, [switch]$Warning, $RetrySeconds)
@@ -510,7 +567,10 @@ public sealed class MemLabsOsdImportLockFixture : IDisposable {
     }
     function Start-CMContentDistribution {
         param($OperatingSystemInstallerId, $OperatingSystemImageId, $PackageId, $DistributionPointGroupName, $ErrorAction)
-        $state.DistributionCalls++; $state.TargetSecond = $true
+        $state.DistributionCalls++
+        if ($state.DistributionDenied) { throw 'SQLStatus = 229; fixture permission denied.' }
+        if ($state.DistributionDelay -gt 0) { $state.AutoTargetAt = $state.Seconds + $state.DistributionDelay }
+        else { $state.TargetSecond = $true }
     }
     function Get-CimInstance {
         param($Namespace, $ClassName, $Filter, $OperationTimeoutSec, $ErrorAction)
@@ -547,6 +607,71 @@ public sealed class MemLabsOsdImportLockFixture : IDisposable {
     if (-not (Sync-MemLabsOsdContentDistribution @sync) -or $state.DistributionCalls -ne 0) {
         throw 'Targeting that appeared during the wait was requested a second time.'
     }
+    $plan = @{
+        ContentSpecs = @([pscustomobject]@{
+                Type = 'OperatingSystemInstaller'; Id = 'PRI00002'; Name = 'Windows 11 upgrade'
+                SharedWim = 'PRI00001'; Media = 'Win11'
+            })
+        UnverifiedMedia = @{}; DistributionPointGroupName = 'OSD DPS'; DistributionRequests = @{}
+        ExpectedDistributionPointNames = @('OSD-DP.memlabs.test'); SiteCode = 'PRI'; StatusTag = '[fixture]'
+    }
+    $state.Seconds = 0; $state.TargetSecond = $false; $state.AutoTargetAt = -1
+    $state.DpReadyAt = 3000; $state.ExtraDpReadyAt = 3420; $state.MaxSeconds = 5400
+    $queued = @(Complete-MemLabsOsdContentTargets @plan -DeferBusy)
+    if ($queued.Count -ne 1 -or $state.Seconds -ne 0 -or $state.DistributionCalls -ne 0) {
+        throw 'The early pass blocked unrelated preloading or submitted work before shared-WIM recovery.'
+    }
+    $state.Seconds = 240
+    $plan.ContentSpecs = $queued
+    $remaining = @(Complete-MemLabsOsdContentTargets @plan)
+    if ($remaining.Count -ne 0 -or $state.DistributionCalls -ne 1 -or $state.Seconds -ne 3420) {
+        throw 'The ML01 path was forgotten after 45 minutes or did not target exactly once after every prerequisite DP recovered.'
+    }
+    $null = Complete-MemLabsOsdContentTargets @plan
+    if ($state.DistributionCalls -ne 1) { throw 'Replaying a completed deferred queue duplicated distribution.' }
+    $state.Seconds = 0; $state.TargetSecond = $false; $state.DistributionCalls = 0
+    $plan.TimeoutSeconds = 30; $plan.DistributionRequests = @{}
+    $failure = $null
+    try { $null = Complete-MemLabsOsdContentTargets @plan } catch { $failure = $_.Exception.Message }
+    if ($failure -notmatch 'deferred after 30s' -or $state.Seconds -ne 30 -or $state.DistributionCalls -ne 0) {
+        throw 'A permanently busy prerequisite exceeded its budget, submitted overlapping work, or silently succeeded.'
+    }
+    foreach ($fault in @('QueryFailure', 'ProblemState', 'UnknownVersion', 'UnverifiedImport')) {
+        $state.Seconds = 0; $state.FailClass = ''; $state.StatusState = 1; $state.StatusVersion = 1
+        $plan.UnverifiedMedia = @{}; $plan.DistributionRequests = @{}
+        switch ($fault) {
+            QueryFailure { $state.FailClass = 'SMS_PackageStatusDistPointsSummarizer' }
+            ProblemState { $state.StatusState = 4 }
+            UnknownVersion { $state.StatusVersion = 'unmeasured' }
+            UnverifiedImport { $plan.UnverifiedMedia = @{ Win11 = $true } }
+        }
+        $failure = $null
+        try { $null = Complete-MemLabsOsdContentTargets @plan } catch { $failure = $_.Exception.Message }
+        if (-not $failure -or $state.Seconds -ne 0 -or $state.DistributionCalls -ne 0) {
+            throw "$fault was retried as mere slowness or authorized overlapping/unverified distribution."
+        }
+    }
+    $state.FailClass = ''; $state.StatusState = 1; $state.StatusVersion = 1
+    $state.SourceReadyAt = 0; $state.DpReadyAt = 0; $state.ExtraDpReadyAt = 0
+    $state.AutoTargetAt = -1; $state.DistributionDelay = 90; $state.Seconds = 0
+    $plan.TimeoutSeconds = 120; $plan.UnverifiedMedia = @{}; $plan.DistributionRequests = @{}
+    $queued = @(Complete-MemLabsOsdContentTargets @plan -DeferBusy)
+    if ($queued.Count -ne 1 -or $state.DistributionCalls -ne 1 -or $state.Seconds -ne 25) {
+        throw 'An accepted request with delayed metadata was failed or repeatedly submitted instead of queued for readback.'
+    }
+    $remaining = @(Complete-MemLabsOsdContentTargets @plan)
+    if ($remaining.Count -ne 0 -or $state.DistributionCalls -ne 1 -or $state.Seconds -lt 90 -or $state.Seconds -gt 105) {
+        throw 'Delayed accepted targeting did not converge without duplicate mutations across the initial/final passes.'
+    }
+    $state.Seconds = 0; $state.AutoTargetAt = -1; $state.TargetSecond = $false
+    $state.DistributionCalls = 0; $state.DistributionDenied = $true; $plan.DistributionRequests = @{}
+    foreach ($deferBusy in @($true, $false)) {
+        $failure = $null
+        try { $null = Complete-MemLabsOsdContentTargets @plan -DeferBusy:$deferBusy } catch { $failure = $_.Exception.Message }
+        if ($failure -notmatch '229.*permission denied' -or $state.DistributionCalls -ne 1) {
+            throw 'A permission error was retried as slow metadata or lost its native diagnostic.'
+        }
+    }
     if (($state.Messages -join ' ') -notmatch 'not submitting a duplicate import|not verified') { throw 'Import guard failures were not surfaced.' }
 }
-Write-Host 'PASS -- raw provider readiness overrides hydrated UPDATE flags, busy/unreadable states fail closed, imports are not duplicated, and shared-WIM delivery waits for current-version installation.'
+Write-Host 'PASS -- nonblocking preloading drains deferred OSD targets after recovery beyond 45 minutes; exact deadlines, no-overlap, current versions, bounded SQL retries and duplicate suppression are preserved.'

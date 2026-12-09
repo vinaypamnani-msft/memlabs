@@ -34,11 +34,12 @@ $Tag = '[perfloading]'
 function New-PolicyFixture {
     [pscustomobject]@{
         Exists = $true; Duplicate = $false; SettingsId = 42; ServerPolicy = 1; Embedded = $false
+        Dictionary = $false; ServerReads = 0; PolicyVisibleAt = 0; PolicySleeps = 0
         Deployed = $true; CreateNoOp = $false; SetNoOp = $false; DeployNoOp = $false; SettingReadFails = $false
         Creates = 0; PolicyWrites = 0; DeploymentWrites = 0
         ClientPresent = $true; ClientRunning = $true; ServiceReadFails = $false
         ClientPolicies = @(1); ReceiveAt = -1; PolicyReadFails = $false; MachinePolicy = 'Undefined'
-        BaselineReadFails = $false; EventReadFails = $false; RefreshReturn = 0
+        BaselineReadFails = $false; EventReadFails = $false; RefreshReturn = 0; ScalarReturn = $false; EmptyResponse = $false
         Seconds = 0; Refreshes = 0; Events = @(); Baselines = @(
             [pscustomobject]@{ Name = 'Baseline_healthy'; LastComplianceStatus = 1; LastEvalTime = 'now'; ComplianceDetails = '' }
         )
@@ -56,7 +57,15 @@ function Get-CMClientSetting {
     if ($Setting) {
         Assert-True ($Id -eq '42' -and $Setting -eq 'ComputerAgent') 'Computer Agent readback used the wrong identity/category.'
         if ($null -eq $script:Fixture.ServerPolicy) { return }
-        $agent = [pscustomobject]@{ PowerShellExecutionPolicy = $script:Fixture.ServerPolicy }
+        $script:Fixture.ServerReads++
+        $policy = if ($script:Fixture.ServerReads -lt $script:Fixture.PolicyVisibleAt) { 0 } else { $script:Fixture.ServerPolicy }
+        if ($script:Fixture.Dictionary) {
+            $dictionary = [Collections.Generic.Dictionary[string,object]]::new()
+            $dictionary['AgentType'] = 'ComputerAgent'
+            $dictionary['PowerShellExecutionPolicy'] = $policy
+            return $dictionary
+        }
+        $agent = [pscustomobject]@{ PowerShellExecutionPolicy = $policy }
         if ($script:Fixture.Embedded) { return [pscustomobject]@{ AgentConfigurations = @($agent) } }
         return $agent
     }
@@ -91,10 +100,26 @@ function New-CMClientSettingDeployment {
     $script:Fixture.DeploymentWrites++
     if (-not $script:Fixture.DeployNoOp) { $script:Fixture.Deployed = $true }
 }
+function Start-Sleep {
+    param($Seconds)
+    Assert-True ($Seconds -eq 5) 'Setting readback used an unexpected delay.'
+    $script:Fixture.PolicySleeps++
+}
 
 $script:Fixture = New-PolicyFixture
 Assert-True (Sync-MemLabsClientScriptPolicy) 'Healthy existing policy failed reconciliation.'
 Assert-True ($script:Fixture.Creates -eq 0 -and $script:Fixture.PolicyWrites -eq 0 -and $script:Fixture.DeploymentWrites -eq 0) 'Healthy existing policy was rewritten.'
+$script:Fixture = New-PolicyFixture
+$script:Fixture.Dictionary = $true; $script:Fixture.Deployed = $false
+Assert-True (Sync-MemLabsClientScriptPolicy) 'The real Get-CMClientSetting dictionary shape was rejected.'
+Assert-True ($script:Fixture.PolicyWrites -eq 0 -and $script:Fixture.DeploymentWrites -eq 1) `
+    'Dictionary readback rewrote a healthy policy or skipped its missing deployment.'
+$script:Fixture = New-PolicyFixture
+$script:Fixture.Dictionary = $true; $script:Fixture.ServerPolicy = 0
+$script:Fixture.PolicyVisibleAt = 4; $script:Fixture.Deployed = $false
+Assert-True (Sync-MemLabsClientScriptPolicy) 'Delayed dictionary readback did not converge.'
+Assert-True ($script:Fixture.PolicyWrites -eq 1 -and $script:Fixture.DeploymentWrites -eq 1 -and
+    $script:Fixture.PolicySleeps -eq 2) 'Readback lag caused duplicate writes or skipped deployment.'
 $script:Fixture = New-PolicyFixture
 $script:Fixture.Exists = $false; $script:Fixture.ServerPolicy = $null; $script:Fixture.Deployed = $false
 Assert-True (Sync-MemLabsClientScriptPolicy) 'A fresh setting did not reconcile.'
@@ -178,6 +203,8 @@ function Invoke-CimMethod {
     Assert-True ($Namespace -eq 'root\ccm' -and $ClassName -eq 'SMS_Client' -and $MethodName -eq 'TriggerSchedule' -and
         $Arguments.sScheduleID -in @('{00000000-0000-0000-0000-000000000021}', '{00000000-0000-0000-0000-000000000022}')) 'Validation triggered an unrelated client operation.'
     $script:Fixture.Refreshes++
+    if ($script:Fixture.EmptyResponse) { return }
+    if ($script:Fixture.ScalarReturn) { return [uint32]$script:Fixture.RefreshReturn }
     [pscustomobject]@{ ReturnValue = $script:Fixture.RefreshReturn }
 }
 function Get-WinEvent {
@@ -212,6 +239,17 @@ $script:Fixture.ClientPolicies = @(0); $script:Fixture.ReceiveAt = 15
 $received = Invoke-ClientFixture
 Assert-True ($script:Fixture.Refreshes -eq 2 -and $script:Fixture.Seconds -eq 15 -and
     ($received.Details -join ' ') -match 'RECOVERED: Client received effective Bypass') 'A pending client policy did not receive bounded refresh/readback.'
+$script:Fixture = New-PolicyFixture
+$script:Fixture.ClientPolicies = @(0); $script:Fixture.ReceiveAt = 15; $script:Fixture.ScalarReturn = $true
+$received = Invoke-ClientFixture
+Assert-True ($script:Fixture.Refreshes -eq 2 -and
+    ($received.Details -join ' ') -match 'RECOVERED: Client received effective Bypass' -and
+    ($received.Details -join ' ') -notmatch 'machine-policy refresh failed') `
+    'A scalar UInt32 zero schedule result was rejected as false or accepted without actual policy readback.'
+$script:Fixture = New-PolicyFixture
+$script:Fixture.ClientPolicies = @(0); $script:Fixture.EmptyResponse = $true
+Assert-True (((Invoke-ClientFixture).Details -join ' ') -match 'machine-policy refresh failed.*no response') `
+    'An empty schedule response was treated as successful execution.'
 $script:Fixture = New-PolicyFixture
 $script:Fixture.ClientPolicies = @(0); $script:Fixture.ReceiveAt = 60
 Assert-True (((Invoke-ClientFixture).Details -join ' ') -match 'RECOVERED: Client received effective Bypass') 'Policy arriving at the exact deadline was missed.'

@@ -1587,6 +1587,34 @@ Validate with `vmbuild\tools\Test-SqlAoSetupCanaryRecovery.ps1`,
 `vmbuild\tools\Test-SqlServerFailureDiagnostics.ps1`, and
 `vmbuild\tools\Test-CmRoleFailureDiagnostics.ps1`.
 
+### Phase 8 deferred OSD content
+
+Prepopulation submits safe OSD content requests early, without blocking unrelated
+task-sequence, baseline, application, and collection work on a busy shared WIM.
+Deferred requests are retained and reconciled before prepopulation completes.
+Each shared-WIM prerequisite must have verified source/import state and
+current-version installation on every relevant target DP before its companion
+request is submitted. Imports remain serialized; no extra parallel imports,
+WIM rebuilds, SQL restarts, or VM restarts are introduced.
+
+The final deferred queue has one 90-minute polling budget for all pending
+packages. Content that recovers after the old 45-minute per-package wait is
+automatically targeted rather than forgotten. Query failures, unverified imports,
+and terminal content states fail explicitly instead of consuming that budget.
+Exhausted required targeting now fails Phase 8 rather than reporting completion
+and leaving an untargeted package for Phase 11 to discover.
+
+Distribution requests with native SQL deadlock/lock-timeout codes 1205/1222
+receive at most three attempts, with target readback before another request.
+Successful calls with delayed targeting and unknown/permission errors are not
+blindly replayed. Phase 11 still independently requires installed, current-version
+content. Retry does not change SQL isolation, locking, or parallelism settings;
+ConfigMgr-owned database options retain their
+[supported configuration](https://learn.microsoft.com/en-us/intune/configmgr/core/plan-design/configs/supported-configurations-for-sql-server).
+
+Validate with `vmbuild\tools\Test-PerfloadingOsdContentReconciliation.ps1` and
+`vmbuild\tools\Test-Phase11OsdContentState.ps1`.
+
 ### Phase 8 ConfigMgr proxy scope
 
 ConfigMgr proxy enable/disable runs against the connected site's systems only.
@@ -1652,13 +1680,17 @@ and `vmbuild\tools\Test-WsusSyncConvergence.ps1`.
 Prepopulation reconciles the existing `MEMLABS-powershellbypass` setting and its
 All Systems deployment before deploying baselines, including on reruns. Both
 the Computer Agent policy and deployment are read back; an existing object alone
-does not prove that either is configured.
+does not prove that either is configured. Readback accepts the dictionary returned
+by `Get-CMClientSetting -Setting ComputerAgent`, and allows up to six reads, five
+seconds apart, for a policy write to become visible without repeating the write.
 
 Phase 11 checks running ConfigMgr clients on Windows VMs, including site servers.
 It reads effective client PowerShell policy, current baseline evaluation outcomes,
 and recent PowerShell events for rejected scripts in `CCM\SystemTemp`. When the
 lab Bypass policy is missing, one machine-policy retrieval/evaluation request and
 up to 60 seconds of polling are allowed. Group Policy is reported, never changed.
+Schedule responses accept a typed numeric success code or a `ReturnValue`
+property; absent or nonzero results remain explicit warnings, not assumed success.
 Non-compliance alone is not treated as an execution exception.
 Cross-forest clients use their configured managing site's prepopulation policy,
 not an unrelated local site's options.
