@@ -10694,6 +10694,56 @@ function Get-ClientScriptValidationProbe {
             return $results
         }
 
+        $isMissingClientWmi = {
+            param([Exception]$Exception)
+            $cause = $Exception
+            for ($depth = 0; $cause -and $depth -lt 8; $depth++) {
+                if ($cause.HResult -in @(-2147217392, -2147217394) -or
+                    ($cause.GetType().FullName -eq 'Microsoft.Management.Infrastructure.CimException' -and
+                        [int]$cause.NativeErrorCode -in @(3, 5))) { return $true }
+                $cause = $cause.InnerException
+            }
+            return $false
+        }
+        $identityError = $null
+        try {
+            $clientIdentity = @(Get-CimInstance -Namespace 'root\ccm' -ClassName SMS_Client `
+                -OperationTimeoutSec 10 -ErrorAction Stop)
+        }
+        catch {
+            if (-not (& $isMissingClientWmi $_.Exception)) {
+                $results.Details.Add("WARN: ConfigMgr client identity could not be measured: $($_.Exception.Message)")
+                return $results
+            }
+            $identityError = $_.Exception.Message
+            $clientIdentity = @()
+        }
+        if ($clientIdentity.Count -eq 0) {
+            try {
+                $registered = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\SMS\Mobile Client' -ErrorAction Stop
+            }
+            catch {
+                $results.Details.Add("WARN: ConfigMgr full-client registration could not be measured: $($_.Exception.Message)")
+                return $results
+            }
+            if (-not $registered) {
+                $results.Skipped = $true
+                $results.Details.Add('INFO: CcmExec is present, but SMS_Client identity and full-client registration are absent; framework-only site-system components do not have client script policy or baselines.')
+            }
+            else {
+                $results.Details.Add("WARN: Full-client registration exists but SMS_Client identity is missing; client health is unverified. $identityError")
+            }
+            return $results
+        }
+        $clientType = 0
+        $clientVersion = $null
+        if ($clientIdentity.Count -ne 1 -or
+            -not [int]::TryParse("$($clientIdentity[0].ClientType)", [ref]$clientType) -or $clientType -ne 1 -or
+            -not [version]::TryParse("$($clientIdentity[0].ClientVersion)", [ref]$clientVersion)) {
+            $results.Details.Add('WARN: ConfigMgr returned an invalid full-client identity; script policy and baselines are unverified.')
+            return $results
+        }
+
         $machinePolicy = ''
         try {
             $machinePolicy = "$((Get-ExecutionPolicy -List -ErrorAction Stop |
@@ -10704,10 +10754,19 @@ function Get-ClientScriptValidationProbe {
         }
         catch { $results.Details.Add("WARN: PowerShell Group Policy could not be measured: $($_.Exception.Message)") }
 
+        $policyReadState = @{ Error = $null }
         $readClientPolicy = {
-            $configuration = @(Get-CimInstance -Namespace 'root\ccm\Policy\Machine\ActualConfig' `
-                -ClassName CCM_ClientAgentConfig -OperationTimeoutSec 10 -ErrorAction Stop |
-                Where-Object { $_.PSObject.Properties['PowerShellExecutionPolicy'] -and $null -ne $_.PowerShellExecutionPolicy })
+            $policyReadState.Error = $null
+            try {
+                $configuration = @(Get-CimInstance -Namespace 'root\ccm\Policy\Machine\ActualConfig' `
+                    -ClassName CCM_ClientAgentConfig -OperationTimeoutSec 10 -ErrorAction Stop |
+                    Where-Object { $_.PSObject.Properties['PowerShellExecutionPolicy'] -and $null -ne $_.PowerShellExecutionPolicy })
+            }
+            catch {
+                if (-not (& $isMissingClientWmi $_.Exception)) { throw }
+                $policyReadState.Error = $_.Exception.Message
+                return $null
+            }
             if ($configuration.Count -eq 0) { return $null }
             $values = @(
                 foreach ($item in $configuration) {
@@ -10758,7 +10817,8 @@ function Get-ClientScriptValidationProbe {
             }
             $policyNames = @{ 0 = 'AllSigned'; 1 = 'Bypass'; 2 = 'Restricted'; 3 = 'Unrestricted' }
             if ($null -eq $policy) {
-                $results.Details.Add('WARN: Effective ConfigMgr PowerShell policy is not present; policy receipt is unverified.')
+                $errorNote = if ($policyReadState.Error) { " $($policyReadState.Error)" } else { '' }
+                $results.Details.Add("WARN: Effective ConfigMgr PowerShell policy is not present; policy receipt is unverified.$errorNote")
             }
             elseif ($ExpectLabBypass -and $policy -ne 1) {
                 $results.Details.Add("WARN: Effective ConfigMgr PowerShellExecutionPolicy=$policy ($($policyNames[[int]$policy])); lab Bypass policy was not verified. Check MEMLABS-powershellbypass deployment, policy receipt, and competing client settings.")
@@ -17104,14 +17164,15 @@ SELECT CAST(dbo.fnIsPkgVersionAvailable(@pkg, @site, @version) AS INT) AS Availa
                 if (-not $offlineSup) {
                     try {
                         $cmCategories = @(Invoke-CmWmiQueryWithRetry -Namespace $ns -Class 'SMS_UpdateCategoryInstance' `
-                            -Filter "IsSubscribed=TRUE AND (CategoryTypeName='Product' OR CategoryTypeName='UpdateClassification')" `
+                            -Filter "CategoryTypeName='Product' OR CategoryTypeName='UpdateClassification'" `
                             -Label 'CM SUP subscription' -Details $results.Details)
                         foreach ($category in $cmCategories) {
                             if ($category.CategoryTypeName -notin @('Product', 'UpdateClassification') -or
-                                $category.IsSubscribed -isnot [bool] -or -not $category.IsSubscribed) {
-                                throw 'The CM provider returned an invalid subscribed product/classification row.'
+                                $category.IsSubscribed -isnot [bool]) {
+                                throw 'The CM provider returned an invalid product/classification subscription row.'
                             }
                         }
+                        $cmCategories = @($cmCategories | Where-Object { $_.IsSubscribed })
                         $cmProdCount = @($cmCategories | Where-Object { $_.CategoryTypeName -eq 'Product' }).Count
                         $cmClassCount = @($cmCategories | Where-Object { $_.CategoryTypeName -eq 'UpdateClassification' }).Count
                     }

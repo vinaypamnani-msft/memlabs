@@ -363,10 +363,10 @@ $getMissingBoundaryGroupSiteSystems = {
         $currentSiteSystems = @{}
         foreach ($siteSystemLink in @(Get-WmiObject -Namespace $boundaryNamespace -Class SMS_BoundaryGroupSiteSystems -Filter "GroupID='$($BoundaryGroup.GroupID)'" -ErrorAction Stop)) {
             if ("$($siteSystemLink.ServerNALPath)" -match '\\([^\\"\]]+)') {
-                $currentSiteSystems[$Matches[1].ToUpper()] = $true
+                $currentSiteSystems[$Matches[1].ToUpperInvariant()] = $true
             }
         }
-        return @($DesiredSiteSystems | Where-Object { -not $currentSiteSystems.ContainsKey("$_".ToUpper()) })
+        return @($DesiredSiteSystems | Where-Object { -not $currentSiteSystems.ContainsKey("$_".ToUpperInvariant()) })
     }
     catch {
         Write-DscStatus "Could not read current site-system membership for Boundary Group '$($BoundaryGroup.Name)'; falling back to idempotent adds: $($_.Exception.Message)" -Warning
@@ -555,13 +555,6 @@ $ensureClientPkgCoverageCore = {
         $fqdnOf = [scriptblock]::Create($fqdnOf)
         Set-Item -Path Function:\Test-MemLabsLocalComputerName `
             -Value ([scriptblock]::Create($localComputerNameFunction))
-        if ($ReplicationSites.Count -gt 0) {
-            Import-Module -Name $configurationManagerModulePath -ErrorAction Stop
-            if (-not (Get-PSDrive -Name $SiteCode -PSProvider CMSite -ErrorAction SilentlyContinue)) {
-                $null = New-PSDrive -Name $SiteCode -PSProvider CMSite -Root $siteProviderHost -ErrorAction Stop
-            }
-            Set-Location "$($SiteCode):"
-        }
         try {
             $capturedAt = [DateTime]::UtcNow
             $errors = [System.Collections.Generic.List[string]]::new()
@@ -622,7 +615,22 @@ $ensureClientPkgCoverageCore = {
             $linkRows = [System.Collections.Generic.List[object]]::new()
             foreach ($site in @($ReplicationSites | Where-Object { $_ } | Select-Object -Unique)) {
                 try {
-                    $link = Get-CMDatabaseReplicationStatus -Site2 $site -ErrorAction Stop
+                    if ($site -notmatch '^[A-Za-z0-9]{3}$') { throw "Invalid replication site identity '$site'." }
+                    $links = @(Get-CimInstance -Namespace $ns -ClassName SMS_ReplicationLinkSummary `
+                        -Filter "Site2='$site'" -Property @('Site2', 'LinkStatus', 'Site1ToSite2GlobalState',
+                            'Site2ToSite1GlobalState', 'Site1ToSite2SiteState', 'Site2ToSite1SiteState') `
+                        -OperationTimeoutSec 10 -ErrorAction Stop)
+                    if ($links.Count -ne 1 -or $links[0].Site2 -ine $site) {
+                        throw "Expected one replication summary for '$site'; received $($links.Count)."
+                    }
+                    $link = $links[0]
+                    foreach ($stateProperty in @('LinkStatus', 'Site1ToSite2GlobalState', 'Site2ToSite1GlobalState',
+                            'Site1ToSite2SiteState', 'Site2ToSite1SiteState')) {
+                        $stateNumber = 0
+                        if (-not [int]::TryParse("$($link.$stateProperty)", [ref]$stateNumber)) {
+                            throw "Replication summary '$site' omitted a numeric $stateProperty."
+                        }
+                    }
                     $linkRows.Add([ordered]@{
                             Site                     = $site
                             LinkStatus               = $link.LinkStatus
@@ -800,12 +808,6 @@ $ensureClientPkgCoverageCore = {
                 DomainFullName            = $DomainFullName
                 clientPackageDiagCredential = $clientPackageDiagCredential
             }
-            if ($ReplicationSites.Count -gt 0) {
-                $module = Get-Module -Name ConfigurationManager | Select-Object -First 1
-                if (-not $module) { throw 'The ConfigurationManager module is not loaded for replication diagnostics.' }
-                $variables.configurationManagerModulePath = $module.Path
-                $variables.siteProviderHost = (Get-PSDrive -Name $SiteCode -PSProvider CMSite -ErrorAction Stop).Root
-            }
             $parameters = @{
                 Trigger            = $Trigger
                 DistributionPoints = $DistributionPoints
@@ -905,7 +907,7 @@ $ensureClientPkgCoverageCore = {
     # negative answer. Reliability over speed -- the wait only happens when
     # something looks missing.
     $expectedBgNames = @($bgs.SiteCode | Where-Object { $_ } | Select-Object -Unique)
-    $shortOf = { param($name) ("$name" -split '\.')[0].ToUpper() }
+    $shortOf = { param($name) ("$name" -split '\.')[0].ToUpperInvariant() }
     $configDpHosts = @{}
     foreach ($v in @($deployConfig.virtualMachines)) {
         # KEEP IN SYNC with Phase 11's owned-DP rule (Common.Validation.Functional.ps1, the
@@ -1054,7 +1056,7 @@ $ensureClientPkgCoverageCore = {
     $keptDpFqdns = @()
     $secKeptDps = @()
     foreach ($dp in $bgDpFqdns) {
-        $dpHost = ("$dp" -split '\.')[0].ToUpper()
+        $dpHost = ("$dp" -split '\.')[0].ToUpperInvariant()
         $dpVm = $vmByHost[$dpHost]
         if (-not $dpVm -or $dpVm.role -ne 'Secondary') { $keptDpFqdns += $dp; continue }   # not a secondary -> always cover
         $secSite = "$($dpVm.siteCode)"
@@ -1094,7 +1096,7 @@ $ensureClientPkgCoverageCore = {
     # gave up twice at exactly 742/743/744s. Track the covered secondary DPs themselves.
     $secLinkSites = @{}   # secondary siteCode -> $true (for kept secondary DPs)
     foreach ($dp in $secKeptDps) {
-        $dpVm = $vmByHost[(("$dp" -split '\.')[0].ToUpper())]
+        $dpVm = $vmByHost[(("$dp" -split '\.')[0].ToUpperInvariant())]
         if ($dpVm -and $dpVm.siteCode) { $secLinkSites["$($dpVm.siteCode)"] = $true }
     }
     $null = & $writeCoverageSnapshot -Trigger 'scope-resolved' `
@@ -1178,7 +1180,7 @@ $ensureClientPkgCoverageCore = {
     }
     $isDpRoleLive = {
         param($DpFqdn)
-        $k = ("$DpFqdn" -split '\.')[0].ToUpper()
+        $k = ("$DpFqdn" -split '\.')[0].ToUpperInvariant()
         if ($dpRoleKnown.ContainsKey($k)) { return $true }
         if ($dpRoleLastCheck.ContainsKey($k) -and ((Get-Date) - $dpRoleLastCheck[$k]).TotalSeconds -lt 120) { return $false }
         $dpRoleLastCheck[$k] = Get-Date
@@ -1190,7 +1192,7 @@ $ensureClientPkgCoverageCore = {
                 foreach ($d in @(Get-WmiObject -Namespace $ns -Class $q.Class -Filter $q.Filter -ErrorAction Stop)) {
                     $df = & $fqdnOf $d.NALPath
                     if (-not $df -and $d.ServerName) { $df = "$($d.ServerName)" }
-                    if ($df -and ((("$df" -split '\.')[0]).ToUpper()) -eq $k) { $dpRoleKnown[$k] = $true; return $true }
+                    if ($df -and ((("$df" -split '\.')[0]).ToUpperInvariant()) -eq $k) { $dpRoleKnown[$k] = $true; return $true }
                 }
             }
             catch { }
@@ -1781,8 +1783,8 @@ $ensureClientPkgCoverageCore = {
                     -Property @('ServerNALPath', 'State', 'SourceVersion'))) {
                 $f = & $fqdnOf $r.ServerNALPath
                 if ($f) {
-                    $state[$f.ToUpper()] = [int]$r.State
-                    $stateVer[$f.ToUpper()] = "$($r.SourceVersion)"
+                    $state[$f.ToUpperInvariant()] = [int]$r.State
+                    $stateVer[$f.ToUpperInvariant()] = "$($r.SourceVersion)"
                 }
             }
         }
@@ -1790,9 +1792,9 @@ $ensureClientPkgCoverageCore = {
             Write-DscStatus "Client pkg coverage: DP summarizer state for $PackageID is unreadable; refusing remediation from unknown state. CIM error [$($_.FullyQualifiedErrorId)]: $($_.Exception.Message)" -Failure
             return
         }
-        $notInstalled = @($bgDpFqdns | Where-Object { -not ($state.ContainsKey($_.ToUpper()) -and $state[$_.ToUpper()] -eq 0) })
+        $notInstalled = @($bgDpFqdns | Where-Object { -not ($state.ContainsKey($_.ToUpperInvariant()) -and $state[$_.ToUpperInvariant()] -eq 0) })
         $coverageFingerprint = "$storedVer|" + (@($bgDpFqdns | Sort-Object | ForEach-Object {
-                    $stateKey = $_.ToUpper()
+                    $stateKey = $_.ToUpperInvariant()
                     "$_=$(if ($state.ContainsKey($stateKey)) { $state[$stateKey] } else { -1 })"
                 }) -join ';')
         if ($notInstalled.Count -eq 0) {
@@ -1854,7 +1856,7 @@ $ensureClientPkgCoverageCore = {
             }
         }
         foreach ($dp in $notInstalled) {
-            $u = $dp.ToUpper()
+            $u = $dp.ToUpperInvariant()
             $hasRow = $state.ContainsKey($u)
             $st = if ($hasRow) { $state[$u] } else { -1 }
             $stName = if ($stateName.ContainsKey("$st")) { $stateName["$st"] } else { "State$st" }
@@ -1997,7 +1999,7 @@ $ensureClientPkgCoverageCore = {
                 # past 24h -- and every extra poke resets the clock, turning a 24-hour stall into an
                 # indefinite one. Measured 2026-08-24: PkgStatus_G(SEC) UpdateTime landed 19s after
                 # our poke, nine times.
-                $secDpVm = $vmByHost[(("$dp" -split '\.')[0].ToUpper())]
+                $secDpVm = $vmByHost[(("$dp" -split '\.')[0].ToUpperInvariant())]
                 if ($secDpVm -and "$($secDpVm.role)" -eq 'Secondary' -and "$($secDpVm.siteCode)") {
                     # The repair DECIDES FIRST, before the poke below. spAoRetryPkgDistribution sets
                     # PkgStatus(target).Status = 0, which erases the very PKG_STATUS_SENT row that
@@ -2085,7 +2087,7 @@ $ensureClientPkgCoverageCore = {
             catch { Write-DscStatus "Client pkg coverage: remediation on DP '$dp' failed: $($_.Exception.Message)" }
         }
         $waitDesc = @($notInstalled | ForEach-Object {
-                $uw = $_.ToUpper()
+                $uw = $_.ToUpperInvariant()
                 $sw = if (-not $state.ContainsKey($uw)) { 'no-row' } elseif ($stateName.ContainsKey("$($state[$uw])")) { $stateName["$($state[$uw])"] } else { "State$($state[$uw])" }
                 "$_ ($sw)"
             })
@@ -2126,8 +2128,8 @@ $ensureClientPkgCoverageCore = {
                 -Property @('ServerNALPath', 'State', 'SourceVersion'))) {
             $f = & $fqdnOf $r.ServerNALPath
             if ($f) {
-                $state[$f.ToUpper()] = [int]$r.State
-                $stateVer[$f.ToUpper()] = "$($r.SourceVersion)"
+                $state[$f.ToUpperInvariant()] = [int]$r.State
+                $stateVer[$f.ToUpperInvariant()] = "$($r.SourceVersion)"
             }
         }
     }
@@ -2136,7 +2138,7 @@ $ensureClientPkgCoverageCore = {
         return
     }
     if (-not $coverageExitReason) { $coverageExitReason = 'Deadline' }
-    $stillBad = @($bgDpFqdns | Where-Object { -not ($state.ContainsKey($_.ToUpper()) -and $state[$_.ToUpper()] -eq 0) })
+    $stillBad = @($bgDpFqdns | Where-Object { -not ($state.ContainsKey($_.ToUpperInvariant()) -and $state[$_.ToUpperInvariant()] -eq 0) })
     $requiredBad = @($stillBad | Where-Object { $_ -notin $optionalDpFqdns })
     Set-MemLabsClientPackageProgress -Outcome $(if ($requiredBad.Count -eq 0) { 'Covered' } else { 'Incomplete' })
     $finalSnapshotTrigger = if ($stillBad.Count -eq 0) {
@@ -2159,7 +2161,7 @@ $ensureClientPkgCoverageCore = {
             $needsDiagnostics.Add($dp)
             continue
         }
-        $dpKey = $dp.ToUpper()
+        $dpKey = $dp.ToUpperInvariant()
         $physicalContent = & $dpHasPackageContent $dp
         $dpReportedVersion = if ($stateVer.ContainsKey($dpKey)) { "$($stateVer[$dpKey])" } else { '' }
         $versionMatches = $dpReportedVersion -and $pkgSourceVersion -and $dpReportedVersion -eq "$pkgSourceVersion"
@@ -2186,8 +2188,8 @@ $ensureClientPkgCoverageCore = {
         Set-MemLabsClientPackageProgress -Stage 'legacy-diagnostics' -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)) -Message 'Collecting bounded post-deadline DP diagnostics'
         foreach ($dp in $diagnosticTargets) {
             $dpHost = ("$dp" -split '\.')[0]
-            $u = $dp.ToUpper()
-            $diagVm = $vmByHost[$dpHost.ToUpper()]
+            $u = $dp.ToUpperInvariant()
+            $diagVm = $vmByHost[$dpHost.ToUpperInvariant()]
             if ($diagVm -and "$($diagVm.role)" -eq 'Secondary') {
                 Write-DscStatus "Client pkg coverage: [source-drop] $dpHost -- $(& $sourceDroppedAsInactive $dpHost)"
                 Write-DscStatus "Client pkg coverage: [source-drop] a drop at the SOURCE is a DIFFERENT failure from the 0x800704D3 bundle wedge -- nothing was ever sent, so there is no local abort to find. It clears once the child site reads Sites.Status=1 (ACTIVE) and the source re-enumerates its package servers."
@@ -2460,7 +2462,7 @@ if ($allBGsExist) {
 if ($allBGsExist) {
     $adiscovery = (Get-CMDiscoveryMethod | Where-Object { $_.ItemName -eq "SMS_AD_SYSTEM_DISCOVERY_AGENT|SMS Site Server" }).Props | Where-Object { $_.PropertyName -eq "Settings" }
     $adsgdiscovery = (Get-CMDiscoveryMethod | Where-Object { $_.ItemName -eq "SMS_AD_SECURITY_GROUP_DISCOVERY_AGENT|SMS Site Server" }).Props | Where-Object { $_.PropertyName -eq "Settings" }
-    if ($adiscovery.Value1.ToLower() -eq "active" -and $adsgdiscovery.Value1.ToLower() -eq "active") {
+    if ($adiscovery.Value1.ToLowerInvariant() -eq "active" -and $adsgdiscovery.Value1.ToLowerInvariant() -eq "active") {
         Write-DscStatus "All boundary groups, boundaries, and discovery already configured. Skipping."
         # A DP/MP/SUP can be added after its boundary group already exists (for
         # example, an add-on SiteSystem deployment). The old early-return path
@@ -2673,7 +2675,7 @@ $DN = 'DC=' + $Domain.Replace('.',',DC=')
 do {
     $adiscovery = (Get-CMDiscoveryMethod | Where-Object { $_.ItemName -eq "SMS_AD_SYSTEM_DISCOVERY_AGENT|SMS Site Server" }).Props | Where-Object { $_.PropertyName -eq "Settings" }
 
-    if ($adiscovery.Value1.ToLower() -ne "active") {
+    if ($adiscovery.Value1.ToLowerInvariant() -ne "active") {
         Write-DscStatus "AD System Discovery state is: $($adiscovery.Value1)" -RetrySeconds 30
         Start-Sleep -Seconds 30
         Set-CMDiscoveryMethod -ActiveDirectorySystemDiscovery -SiteCode $SiteCode -Enabled $true -AddActiveDirectoryContainer "LDAP://$DN" -Recursive
@@ -2681,14 +2683,14 @@ do {
     else {
         Write-DscStatus "AD System Discovery state is: $($adiscovery.Value1)"
     }
-} until ($adiscovery.Value1.ToLower() -eq "active")
+} until ($adiscovery.Value1.ToLowerInvariant() -eq "active")
 
 # Setup SG Discovery
 Write-DscStatus "Enabling AD Group discovery"
 do {
     $adsgdiscovery = (Get-CMDiscoveryMethod | Where-Object { $_.ItemName -eq "SMS_AD_SECURITY_GROUP_DISCOVERY_AGENT|SMS Site Server" }).Props | Where-Object { $_.PropertyName -eq "Settings" }
 
-    if ($adsgdiscovery.Value1.ToLower() -ne "active") {
+    if ($adsgdiscovery.Value1.ToLowerInvariant() -ne "active") {
 
         Write-DscStatus "AD Group Discovery state is: $($adiscovery.Value1)" -RetrySeconds 30
         Start-Sleep -Seconds 30
@@ -2698,7 +2700,7 @@ do {
     else {
         Write-DscStatus "AD System Discovery state is: $($adsgdiscovery.Value1)"
     }
-} until ($adsgdiscovery.Value1.ToLower() -eq "active")
+} until ($adsgdiscovery.Value1.ToLowerInvariant() -eq "active")
 
 # Run discovery
 Write-DscStatus "Invoking AD system discovery"

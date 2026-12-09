@@ -217,4 +217,66 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction Stop
 }
 
-Write-Host 'PASS -- coverage has hard deadlines, independent progress, owned-process cleanup, and warning-only timeouts.'
+& {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($boundaryPath, [ref]$tokens, [ref]$errors)
+    foreach ($variableName in @('$collectCoverageSnapshot', '$collectNodeContentState', '$fqdnOf')) {
+        $assignment = @($ast.FindAll({
+                    param($node)
+                    $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                    $node.Left.Extent.Text -eq $variableName -and $node.Right.Extent.Text -match '^\s*\{'
+                }, $true))
+        Assert-True ($assignment.Count -eq 1) "Expected one $variableName snapshot dependency."
+        . ([scriptblock]::Create($assignment[0].Extent.Text))
+    }
+    $collectNodeContentState = $collectNodeContentState.ToString()
+    $fqdnOf = $fqdnOf.ToString()
+    $localComputerNameFunction = (Get-Command Test-MemLabsLocalComputerName).Definition
+    $ns = 'root\SMS\site_PRI'; $SiteCode = 'PRI'; $PackageID = 'PRI00001'; $coverageRunId = 'snapshot-fixture'
+    $stateName = @{ '0' = 'Installed' }
+    $fixture = @{ ReplicationQueries = 0; Fault = '' }
+    function Import-Module { throw 'Read-only diagnostics must not cold-load the ConfigMgr module.' }
+    function Get-CMDatabaseReplicationStatus { throw 'Read-only diagnostics must not depend on a CMSite drive.' }
+    function Get-CimInstance {
+        [CmdletBinding()]
+        param($Namespace, $ClassName, $Filter, $Property, $OperationTimeoutSec)
+        Assert-True ($Namespace -eq 'root\SMS\site_PRI') 'Diagnostic snapshot escaped the selected provider.'
+        switch ($ClassName) {
+            SMS_Package {
+                [pscustomobject]@{ SourceSite = 'PRI'; SourceVersion = 1; StoredPkgVersion = 1; SourceDate = 'fixture' }
+            }
+            SMS_DistributionPoint {
+                [pscustomobject]@{ ServerNALPath = '\\DP1.lab.test\'; SiteCode = 'PRI'; RefreshNow = $false }
+            }
+            SMS_PackageStatusDistPointsSummarizer {
+                [pscustomobject]@{ ServerNALPath = '\\DP1.lab.test\'; State = 0; SourceVersion = 1 }
+            }
+            SMS_ReplicationLinkSummary {
+                $fixture.ReplicationQueries++
+                Assert-True ($Filter -eq "Site2='PS2'" -and $OperationTimeoutSec -eq 10 -and
+                    'Site2' -in $Property) 'Replication diagnostics lost the child identity or operation timeout.'
+                if ($fixture.Fault -eq 'QueryDenied') { throw 'fixture replication read denied' }
+                if ($fixture.Fault -eq 'Missing') { return }
+                [pscustomobject]@{
+                    Site2 = 'PS2'; LinkStatus = 2; Site1ToSite2GlobalState = 2; Site2ToSite1GlobalState = 2
+                    Site1ToSite2SiteState = 2
+                    Site2ToSite1SiteState = if ($fixture.Fault -eq 'Malformed') { $null } else { 2 }
+                }
+            }
+            default { throw "Unexpected snapshot class $ClassName" }
+        }
+    }
+    $snapshot = & $collectCoverageSnapshot -Trigger content-wait -DistributionPoints DP1.lab.test -ReplicationSites PS2
+    Assert-True ($snapshot.SchemaVersion -eq 2 -and $snapshot.Classification -eq 'Installed' -and
+        $snapshot.Replication.Count -eq 1 -and $snapshot.Errors.Count -eq 0 -and $fixture.ReplicationQueries -eq 1) `
+        'The module-free snapshot lost valid package/replication evidence.'
+    foreach ($fault in @('QueryDenied', 'Missing', 'Malformed')) {
+        $fixture.Fault = $fault
+        $snapshot = & $collectCoverageSnapshot -Trigger content-wait -DistributionPoints DP1.lab.test -ReplicationSites PS2
+        Assert-True ($snapshot.Classification -eq 'ProviderStateUnreadable' -and
+            $snapshot.Replication.Count -eq 0 -and $snapshot.Errors.Count -eq 1) `
+            "$fault became a healthy or empty-success replication inventory."
+    }
+}
+
+Write-Host 'PASS -- coverage has hard deadlines, independent progress, owned-process cleanup, and module-free bounded replication diagnostics with explicit partial failures.'

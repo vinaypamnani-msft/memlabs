@@ -1669,7 +1669,9 @@ evidence capture, including the configured upstream SUP for downstream faults.
 
 CM-to-WSUS subscription parity reads `SMS_UpdateCategoryInstance` through the
 site's retrying provider-query helper, without requiring a CMSite PowerShell
-drive. An unreadable or malformed CM inventory warns, requests diagnostics, and
+drive. The provider query selects product/classification categories without a
+Boolean subscription predicate; subscription values are type-checked and filtered
+locally so unsubscribed categories are not counted. An unreadable or malformed CM inventory warns, requests diagnostics, and
 leaves parity explicitly unverified; WSUS-only subscription counts are not
 reported as a successful parity check. Offline SUPs retain their intentionally
 empty subscription. Validate with `vmbuild\tools\Test-SupSubscriptionParity.ps1`
@@ -1685,12 +1687,20 @@ by `Get-CMClientSetting -Setting ComputerAgent`, and allows up to six reads, fiv
 seconds apart, for a policy write to become visible without repeating the write.
 
 Phase 11 checks running ConfigMgr clients on Windows VMs, including site servers.
+`CcmExec` alone does not establish a full client: a valid `SMS_Client` identity
+is required. When both that identity and Mobile Client registration are absent,
+framework-only components skip client policy/baseline checks. Existing registration
+with missing identity, denied reads, or malformed identity still warns.
 It reads effective client PowerShell policy, current baseline evaluation outcomes,
 and recent PowerShell events for rejected scripts in `CCM\SystemTemp`. When the
 lab Bypass policy is missing, one machine-policy retrieval/evaluation request and
 up to 60 seconds of polling are allowed. Group Policy is reported, never changed.
 Schedule responses accept a typed numeric success code or a `ReturnValue`
 property; absent or nonzero results remain explicit warnings, not assumed success.
+Missing policy classes/namespaces on a verified full client participate in the
+same bounded refresh/readback window instead of skipping recovery. They remain
+unverified warnings if the schema never becomes readable; permission failures
+are not treated as ordinary startup delay.
 Non-compliance alone is not treated as an execution exception.
 Cross-forest clients use their configured managing site's prepopulation policy,
 not an unrelated local site's options.
@@ -2429,6 +2439,12 @@ native DRS scheduling and the existing coverage gate authoritative, without
 reinitializing replication or restarting services. Validate with
 `vmbuild\tools\Test-DrsGroupSendRetry.ps1`.
 
+The DRS provider's `N/A` initialization percentage is recorded as not applicable,
+not as malformed data or numeric completion. The numeric 100-percent recovery
+gate remains disabled until a real percentage is measured; independent link/SQL
+health checks still decide readiness. Other malformed values retain their warning.
+Validate with `vmbuild\tools\Test-DrsScopedReinitialization.ps1`.
+
 Secondary-only expansions now run client-package validation through their owning
 Primary, even when that unchanged Primary is absent from the partial configuration.
 They also independently probe the Secondary's configured content-library PkgLib
@@ -2449,6 +2465,11 @@ probes. A timeout terminates only that diagnostic process, records
 the authoritative coverage checks and remediation running. Failed captures are
 disabled until a forced deadline capture. An unreadable provider query is
 classified as `ProviderStateUnreadable`, never as a missing targeting row.
+Replication snapshots query the selected provider's `SMS_ReplicationLinkSummary`
+directly with bounded CIM calls, rather than cold-loading the ConfigMgr module
+and creating a CMSite drive inside each diagnostic worker. Missing, malformed,
+or unreadable link data remains explicit partial capture; the 60-second cap is
+unchanged.
 Targeting records use the supported `SMS_DistributionPoint` properties; package
 versions remain on the package and summarizer records, not targeting records.
 The analyzer also accepts older targeting records that contain version fields.

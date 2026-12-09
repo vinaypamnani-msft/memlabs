@@ -38,6 +38,8 @@ function New-PolicyFixture {
         Deployed = $true; CreateNoOp = $false; SetNoOp = $false; DeployNoOp = $false; SettingReadFails = $false
         Creates = 0; PolicyWrites = 0; DeploymentWrites = 0
         ClientPresent = $true; ClientRunning = $true; ServiceReadFails = $false
+        IdentityMissing = $false; IdentityDenied = $false; FullClientRegistry = $true; RegistryDenied = $false
+        IdentityVersion = '5.00.9156.1000'; MissingPolicyUntil = 0; MissingPolicyNamespace = $false
         ClientPolicies = @(1); ReceiveAt = -1; PolicyReadFails = $false; MachinePolicy = 'Undefined'
         BaselineReadFails = $false; EventReadFails = $false; RefreshReturn = 0; ScalarReturn = $false; EmptyResponse = $false
         Seconds = 0; Refreshes = 0; Events = @(); Baselines = @(
@@ -181,9 +183,21 @@ function Get-CimInstance {
     [CmdletBinding()]
     param($Namespace, $ClassName, $OperationTimeoutSec)
     Assert-True ($OperationTimeoutSec -eq 10) 'Client policy/outcome reads lost their operation deadline.'
+    if ($ClassName -eq 'SMS_Client') {
+        Assert-True ($Namespace -eq 'root\ccm') 'Full-client identity lost its native namespace.'
+        if ($script:Fixture.IdentityDenied) { throw 'fixture client identity denied' }
+        if ($script:Fixture.IdentityMissing) {
+            throw [Runtime.InteropServices.COMException]::new('fixture missing client identity class', -2147217392)
+        }
+        return [pscustomobject]@{ ClientType = [uint32]1; ClientVersion = $script:Fixture.IdentityVersion }
+    }
     if ($ClassName -eq 'CCM_ClientAgentConfig') {
         Assert-True ($Namespace -eq 'root\ccm\Policy\Machine\ActualConfig') 'Client policy was read from RequestedConfig instead of ActualConfig.'
         if ($script:Fixture.PolicyReadFails) { throw 'fixture client policy unreadable' }
+        if ($script:Fixture.Seconds -lt $script:Fixture.MissingPolicyUntil) {
+            $code = if ($script:Fixture.MissingPolicyNamespace) { -2147217394 } else { -2147217392 }
+            throw [Runtime.InteropServices.COMException]::new('fixture client policy schema not ready', $code)
+        }
         if ($script:Fixture.ReceiveAt -ge 0 -and $script:Fixture.Seconds -ge $script:Fixture.ReceiveAt) {
             return [pscustomobject]@{ PowerShellExecutionPolicy = 1 }
         }
@@ -196,6 +210,13 @@ function Get-CimInstance {
         return $script:Fixture.Baselines
     }
     throw "Unexpected client class $ClassName"
+}
+function Test-Path {
+    [CmdletBinding()]
+    param($LiteralPath)
+    Assert-True ($LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\SMS\Mobile Client') 'Client presence checked unrelated registration.'
+    if ($script:Fixture.RegistryDenied) { throw 'fixture client registration denied' }
+    return $script:Fixture.FullClientRegistry
 }
 function Invoke-CimMethod {
     [CmdletBinding()]
@@ -234,6 +255,39 @@ function Invoke-ClientFixture {
 $script:Fixture = New-PolicyFixture
 $healthy = Invoke-ClientFixture
 Assert-True (@($healthy.Details | Where-Object { $_ -like 'WARN:*' }).Count -eq 0 -and $script:Fixture.Refreshes -eq 0) 'Healthy client policy/outcomes warned or caused needless refresh.'
+$script:Fixture = New-PolicyFixture
+$script:Fixture.IdentityMissing = $true; $script:Fixture.FullClientRegistry = $false
+$framework = Invoke-ClientFixture
+Assert-True ($framework.Skipped -and $script:Fixture.Refreshes -eq 0 -and
+    ($framework.Details -join ' ') -match 'framework-only' -and
+    @($framework.Details | Where-Object { $_ -like 'WARN:*' }).Count -eq 0) `
+    'Framework-only CcmExec was mistaken for a full client with broken policy/baseline namespaces.'
+foreach ($fault in @('IdentityMissing', 'IdentityDenied', 'RegistryDenied', 'InvalidVersion')) {
+    $script:Fixture = New-PolicyFixture
+    if ($fault -eq 'InvalidVersion') { $script:Fixture.IdentityVersion = 'not-a-version' }
+    else { $script:Fixture.$fault = $true }
+    if ($fault -eq 'RegistryDenied') { $script:Fixture.IdentityMissing = $true }
+    $invalid = Invoke-ClientFixture
+    Assert-True (-not $invalid.Skipped -and $script:Fixture.Refreshes -eq 0 -and
+        @($invalid.Details | Where-Object { $_ -like 'WARN:*' }).Count -eq 1) `
+        "$fault was hidden as a harmless framework-only service."
+}
+foreach ($missingNamespace in @($false, $true)) {
+    $script:Fixture = New-PolicyFixture
+    $script:Fixture.MissingPolicyUntil = 15; $script:Fixture.ReceiveAt = 15
+    $script:Fixture.MissingPolicyNamespace = $missingNamespace
+    $warming = Invoke-ClientFixture
+    Assert-True ($script:Fixture.Refreshes -eq 2 -and $script:Fixture.Seconds -eq 15 -and
+        ($warming.Details -join ' ') -match 'RECOVERED: Client received effective Bypass' -and
+        @($warming.Details | Where-Object { $_ -like 'WARN:*' }).Count -eq 0) `
+        'A full client with pending policy schema did not receive bounded policy refresh/readback.'
+}
+$script:Fixture = New-PolicyFixture
+$script:Fixture.MissingPolicyUntil = 100
+$missingPolicy = Invoke-ClientFixture
+Assert-True (-not $missingPolicy.Skipped -and $script:Fixture.Seconds -eq 60 -and
+    ($missingPolicy.Details -join ' ') -match 'WARN:.*policy is not present.*schema not ready') `
+    'A full client whose policy never becomes readable was silently accepted or exceeded its wait budget.'
 $script:Fixture = New-PolicyFixture
 $script:Fixture.ClientPolicies = @(0); $script:Fixture.ReceiveAt = 15
 $received = Invoke-ClientFixture

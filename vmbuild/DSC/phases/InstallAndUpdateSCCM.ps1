@@ -3279,6 +3279,7 @@ else {
             param([AllowNull()][object]$Value)
 
             $text = [Convert]::ToString($Value, [Globalization.CultureInfo]::InvariantCulture)
+            if ($text.Trim() -ieq 'N/A') { return $null }
             if ($text -notmatch '^\s*(\d+(?:\.\d+)?)\s*%?\s*$') {
                 throw "Unrecognized DRS initialization percentage '$text'."
             }
@@ -3459,6 +3460,9 @@ ORDER BY rd.ID
                 $percentageError = ''
                 try {
                     $initializationPercent = ConvertTo-MemLabsDrsInitializationPercent -Value $replicationStatus.GlobalInitPercentage
+                    if ($null -eq $initializationPercent) {
+                        Write-DscStatus "DRS initialization percentage is not applicable yet; numeric 100-percent recovery remains disabled. Link readiness is checked independently." -MachineName $PSVM.VmName
+                    }
                 }
                 catch {
                     $percentageError = $_.Exception.Message
