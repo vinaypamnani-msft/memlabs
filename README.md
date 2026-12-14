@@ -1516,7 +1516,15 @@ Secure-channel repair targets that DC and explicitly supplies the configured
 domain credential rather than relying on a local/cached PSDirect logon token.
 Only a domain member in the expected domain is eligible, and a repair must pass
 a separate secure-channel test before Administrators membership is checked or
-changed. Failed/unknown trust cannot be hidden by an existing group membership.
+changed. On Windows PowerShell, `-Repair -Server` resets the password against the
+selected DC but subsequently rediscovers the channel by domain alone. If that
+step returns Boolean `False`, Phase 8 rebuilds the Netlogon channel explicitly
+against the selected DC with `nltest /sc_reset:domain\controller` (15-second
+process timeout). It then allows up to six independent trust-test samples,
+five seconds apart. Native failures retain their exit code, stdout, and stderr;
+exhausted verification includes `nltest /sc_query` status with the same timeout.
+Failed/unknown trust cannot be hidden by an existing group membership or a
+successful native command alone.
 This path does not rejoin the domain, recreate accounts, or restart SQL.
 
 Validate with `vmbuild\tools\Test-DomainControllerReadinessContract.ps1`.

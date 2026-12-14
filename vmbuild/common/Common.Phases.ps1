@@ -151,6 +151,41 @@ function Get-MemLabsPhase8SqlAdminPreflightProbe {
             [string]$ExpectedDomain
         )
 
+        function Invoke-Phase8NetlogonCommand {
+            param([Parameter(Mandatory)][string]$Argument)
+
+            $process = $null
+            try {
+                $startInfo = [Diagnostics.ProcessStartInfo]::new()
+                $startInfo.FileName = Join-Path $env:SystemRoot 'System32\nltest.exe'
+                $startInfo.Arguments = $Argument
+                $startInfo.UseShellExecute = $false
+                $startInfo.CreateNoWindow = $true
+                $startInfo.RedirectStandardOutput = $true
+                $startInfo.RedirectStandardError = $true
+                $process = [Diagnostics.Process]::Start($startInfo)
+                if (-not $process) { throw 'nltest did not start.' }
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                if (-not $process.WaitForExit(15000)) { throw 'nltest timed out after 15 seconds.' }
+                [pscustomobject]@{
+                    ExitCode = $process.ExitCode
+                    Output = "$($stdout.Result)`n$($stderr.Result)".Trim()
+                }
+            }
+            finally {
+                if ($process) {
+                    try {
+                        if (-not $process.HasExited) {
+                            Stop-Process -Id $process.Id -Force -ErrorAction Stop
+                            if (-not $process.WaitForExit(5000)) { throw 'nltest did not exit after termination.' }
+                        }
+                    }
+                    finally { $process.Dispose() }
+                }
+            }
+        }
+
         try {
             $computer = Get-CimInstance -ClassName Win32_ComputerSystem -OperationTimeoutSec 15 -ErrorAction Stop
             if ($computer.PartOfDomain -ne $true -or $computer.Domain -ine $ExpectedDomain -or
@@ -166,14 +201,30 @@ function Get-MemLabsPhase8SqlAdminPreflightProbe {
                 if (-not $RepairCredential) { return 'error: explicit domain repair credentials are unavailable.' }
                 $repaired = Test-ComputerSecureChannel -Server $DomainController -Repair `
                     -Credential $RepairCredential -Confirm:$false -ErrorAction Stop
-                if ($repaired -isnot [bool] -or -not $repaired) {
-                    return 'error: secure channel repair returned False or an invalid result; membership was not checked or changed.'
+                if ($repaired -isnot [bool]) {
+                    return 'error: secure channel repair returned an invalid result; membership was not checked or changed.'
                 }
-                $verified = Test-ComputerSecureChannel -Server $DomainController -ErrorAction Stop
-                if ($verified -isnot [bool] -or -not $verified) {
-                    return 'error: secure channel repair did not pass independent verification; membership was not checked or changed.'
+                if (-not $repaired) {
+                    # Windows PowerShell resets the password on -Server, but rediscovers the channel by domain only.
+                    $reset = Invoke-Phase8NetlogonCommand -Argument "/sc_reset:$ExpectedDomain\$DomainController"
+                    if ($reset.ExitCode -ne 0) {
+                        return "error: secure channel repair returned False; selected-DC Netlogon reset failed (DC=$DomainController, exit=$($reset.ExitCode)): $($reset.Output); membership was not checked or changed."
+                    }
                 }
-                $note = ' (secure channel repaired and verified)'
+                for ($verification = 1; $verification -le 6; $verification++) {
+                    $verified = Test-ComputerSecureChannel -Server $DomainController -ErrorAction Stop
+                    if ($verified -isnot [bool]) {
+                        return 'error: secure-channel verification returned an invalid result; membership was not checked or changed.'
+                    }
+                    if ($verified) { break }
+                    if ($verification -lt 6) { Start-Sleep -Seconds 5 }
+                }
+                if (-not $verified) {
+                    $status = Invoke-Phase8NetlogonCommand -Argument "/sc_query:$ExpectedDomain"
+                    return "error: secure channel repair did not pass independent verification after 6 samples (repair=$repaired, DC=$DomainController); nltest /sc_query exit=$($status.ExitCode): $($status.Output); membership was not checked or changed."
+                }
+                $note = if ($repaired) { ' (secure channel repaired and verified)' }
+                    else { " (secure channel repaired and verified after selected-DC Netlogon reset against $DomainController)" }
             }
             $groups = @(Get-CimInstance -ClassName Win32_Group -Filter 'LocalAccount = True AND SID = "S-1-5-32-544"' -ErrorAction Stop)
             if ($groups.Count -ne 1 -or [string]::IsNullOrWhiteSpace("$($groups[0].Name)")) {

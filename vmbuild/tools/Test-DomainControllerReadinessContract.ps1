@@ -209,11 +209,19 @@ $probeText = (Get-MemLabsPhase8SqlAdminPreflightProbe).ToString()
 $nativeAdapter = '[ADSI]"WinNT://$env:COMPUTERNAME/$grpName,group"'
 Assert-True ($probeText.Contains($nativeAdapter)) 'The expected native ADSI dependency was not found.'
 $probeText = $probeText.Replace($nativeAdapter, '(Get-FixtureAdministratorsGroup)')
+$processAdapter = '[Diagnostics.Process]::Start($startInfo)'
+Assert-True ($probeText.Contains($processAdapter)) 'The expected native process dependency was not found.'
+$probeText = $probeText.Replace($processAdapter, '(Start-FixtureNetlogonProcess -StartInfo $startInfo)')
 function Invoke-SqlTrustFixture {
     param([Parameter(Mandatory)][string]$Scenario)
 
     & {
-        $fixtureState = @{ Tests = 0; Repairs = 0; GroupReads = 0; Adds = 0; Member = $Scenario -eq 'AlreadyMember' }
+        $fixtureState = @{
+            Tests = 0; Repairs = 0; GroupReads = 0; Adds = 0; Sleeps = 0; Stops = 0
+            Member = $Scenario -eq 'AlreadyMember'
+            NetlogonCalls = [Collections.Generic.List[string]]::new()
+            ProcessId = $null
+        }
         $credential = [pscredential]::new('operator@example.test',
             (ConvertTo-SecureString 'fixture-only-not-a-real-password' -AsPlainText -Force))
         function Get-CimInstance {
@@ -240,13 +248,48 @@ function Invoke-SqlTrustFixture {
                 Assert-True ($Credential -and $Credential.UserName -eq 'operator@example.test' -and
                     $Confirm -eq $false) 'Repair relied on a cached/local PSDirect token or could prompt.'
                 if ($Scenario -eq 'RepairThrows') { throw 'Fixture repair denied.' }
-                return $Scenario -ne 'RepairFalse'
+                if ($Scenario -eq 'MalformedRepair') { return 'False' }
+                return $Scenario -notin @('RepairFalse', 'Rediscover', 'RediscoverUnverified', 'RediscoverTimeout')
             }
             $fixtureState.Tests++
             if ($Scenario -eq 'TestThrows') { throw 'Fixture DC lookup unavailable.' }
             if ($Scenario -eq 'MalformedTest') { return 'False' }
             if ($Scenario -in @('Healthy', 'AlreadyMember', 'AddNoOp')) { return $true }
-            return $fixtureState.Tests -gt 1 -and $Scenario -ne 'VerifyFalse'
+            if ($Scenario -eq 'Rediscover') { return $fixtureState.Tests -ge 4 }
+            return $fixtureState.Tests -gt 1 -and $Scenario -notin @('VerifyFalse', 'RediscoverUnverified')
+        }
+        function Start-Sleep {
+            param($Seconds)
+            Assert-True ($Seconds -eq 5) 'Trust verification lost its bounded retry interval.'
+            $fixtureState.Sleeps++
+        }
+        function Start-FixtureNetlogonProcess {
+            param($StartInfo)
+            Assert-True ($StartInfo.FileName -eq (Join-Path $env:SystemRoot 'System32\nltest.exe') -and
+                -not $StartInfo.UseShellExecute -and $StartInfo.CreateNoWindow -and
+                $StartInfo.RedirectStandardOutput -and $StartInfo.RedirectStandardError) `
+                'Netlogon commands lost isolated execution or native stream capture.'
+            Assert-True ($StartInfo.Arguments -in @('/sc_reset:example.test\DC1.example.test', '/sc_query:example.test')) `
+                'Netlogon reset was not pinned to the selected domain/controller or diagnostics changed scope.'
+            $fixtureState.NetlogonCalls.Add($StartInfo.Arguments)
+            $worker = "[Console]::Out.WriteLine('fixture native stdout'); exit 0"
+            if ($Scenario -eq 'RepairFalse') {
+                $worker = "[Console]::Out.WriteLine('fixture native stdout'); [Console]::Error.WriteLine('fixture Netlogon unavailable'); exit 1355"
+            }
+            elseif ($Scenario -eq 'RediscoverTimeout') { $worker = 'Start-Sleep -Seconds 60' }
+            $StartInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $StartInfo.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' +
+                [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
+            $process = [Diagnostics.Process]::Start($StartInfo)
+            $fixtureState.ProcessId = $process.Id
+            return $process
+        }
+        function Stop-Process {
+            [CmdletBinding()]
+            param([int]$Id, [switch]$Force)
+            Assert-True ($Id -eq $fixtureState.ProcessId -and $Force) 'Timeout cleanup targeted the wrong process.'
+            $fixtureState.Stops++
+            Microsoft.PowerShell.Management\Stop-Process -Id $Id -Force -ErrorAction Stop
         }
         function Get-FixtureAdministratorsGroup {
             $group = [pscustomobject]@{ State = $fixtureState }
@@ -270,10 +313,30 @@ Assert-True ($case.Output -eq 'already-member' -and $case.State.Repairs -eq 0 -a
     'Healthy existing membership was not preserved.'
 $case = Invoke-SqlTrustFixture -Scenario Repair
 Assert-True ($case.Output -like 'added*repaired and verified*' -and $case.State.Repairs -eq 1 -and
-    $case.State.Tests -eq 2 -and $case.State.Adds -eq 1) `
+    $case.State.Tests -eq 2 -and $case.State.Adds -eq 1 -and $case.State.NetlogonCalls.Count -eq 0) `
     'A broken channel was not repaired with explicit credentials and independently verified before the add.'
-foreach ($scenario in @('RepairFalse', 'RepairThrows', 'VerifyFalse', 'TestThrows',
-        'MalformedTest', 'WrongDomain', 'DomainController')) {
+$case = Invoke-SqlTrustFixture -Scenario Rediscover
+Assert-True ($case.Output -like 'added*verified after selected-DC Netlogon reset*' -and
+    $case.State.Repairs -eq 1 -and $case.State.Tests -eq 4 -and $case.State.Sleeps -eq 2 -and
+    $case.State.NetlogonCalls.Count -eq 1 -and $case.State.Adds -eq 1) `
+    'A False repair result did not rebuild the channel against the selected DC and wait for independent verification.'
+$case = Invoke-SqlTrustFixture -Scenario RepairFalse
+Assert-True ($case.Output -like 'error:*exit=1355*fixture native stdout*fixture Netlogon unavailable*' -and
+    $case.State.Adds -eq 0 -and $case.State.GroupReads -eq 0 -and $case.State.Tests -eq 1) `
+    'Native reset failure lost its exit code/stdout/stderr or was accepted without a verified trust.'
+$case = Invoke-SqlTrustFixture -Scenario RediscoverUnverified
+Assert-True ($case.Output -like 'error:*independent verification after 6 samples*nltest /sc_query exit=0*' -and
+    $case.State.Tests -eq 7 -and $case.State.Sleeps -eq 5 -and $case.State.NetlogonCalls.Count -eq 2 -and
+    $case.State.Adds -eq 0 -and $case.State.GroupReads -eq 0) `
+    'Successful native reset/query concealed a channel that never passed independent verification.'
+$timeoutTimer = [Diagnostics.Stopwatch]::StartNew()
+$case = Invoke-SqlTrustFixture -Scenario RediscoverTimeout
+Assert-True ($case.Output -like 'error:*nltest timed out after 15 seconds*' -and
+    $timeoutTimer.Elapsed.TotalSeconds -ge 15 -and $timeoutTimer.Elapsed.TotalSeconds -lt 25 -and
+    $case.State.Stops -eq 1 -and $case.State.Adds -eq 0 -and $case.State.GroupReads -eq 0) `
+    'A timed-out Netlogon command was not terminated or permitted a membership change.'
+foreach ($scenario in @('RepairThrows', 'VerifyFalse', 'TestThrows',
+        'MalformedTest', 'MalformedRepair', 'WrongDomain', 'DomainController')) {
     $case = Invoke-SqlTrustFixture -Scenario $scenario
     Assert-True ($case.Output -like 'error:*' -and $case.State.Adds -eq 0 -and $case.State.GroupReads -eq 0) `
         "$scenario allowed group membership to conceal unverified trust or invalid repair scope."
@@ -282,4 +345,4 @@ $case = Invoke-SqlTrustFixture -Scenario AddNoOp
 Assert-True ($case.Output -like 'error:*IsMember still false*' -and $case.State.Adds -eq 1) `
     'An ADSI no-op was accepted without verifying the resulting membership.'
 
-Write-Host 'PASS -- Phase8 requires bounded authenticated/synchronized RootDSE readiness, rejects wrong scope/credentials, repairs only verified member trust, and preserves localized group behavior.'
+Write-Host 'PASS -- Phase8 requires authenticated/synchronized RootDSE readiness, bounds selected-DC Netlogon recovery with native failure details, requires independently verified member trust, and preserves localized group behavior.'
