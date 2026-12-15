@@ -74,6 +74,31 @@ $healthySecondary | Add-Member -MemberType NoteProperty -Name ClusterName -Value
 $healthySecondary | Add-Member -MemberType NoteProperty -Name AlwaysOnListenerName -Value 'CM-LISTENER' -Force
 Assert-Equal $null (Get-SQLAOConfig -deployConfig $healthySecondaryDeploy -vmName 'SQL2') 'healthy reciprocal secondary does not emit a second SQLAO owner config'
 
+$legacySecondaryDeploy = $healthySecondaryDeploy | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$legacySecondary = $legacySecondaryDeploy.virtualMachines | Where-Object vmName -eq 'SQL2'
+$legacySecondary.PSObject.Properties.Remove('SQLAOOwnerVM')
+$legacySecondary | Add-Member -MemberType NoteProperty -Name ClusterIPAddress -Value '10.10.1.201' -Force
+$legacySecondary | Add-Member -MemberType NoteProperty -Name AGIPAddress -Value '10.10.1.202' -Force
+Assert-Equal $null (Get-SQLAOConfig -deployConfig $legacySecondaryDeploy -vmName 'SQL2') 'legacy secondary with retained cluster identity is recognized through the owner OtherNode link'
+$legacySecondary | Add-Member -MemberType NoteProperty -Name SQLAOOwnerVM -Value 'OLD-SQL1' -Force
+Assert-Equal $null (Get-SQLAOConfig -deployConfig $legacySecondaryDeploy -vmName 'SQL2') 'resolved owner OtherNode link identifies a secondary with stale reciprocal metadata'
+
+$ambiguousSecondaryDeploy = $legacySecondaryDeploy | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$duplicateOwner = $ambiguousSecondaryDeploy.virtualMachines[0] | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$duplicateOwner.vmName = 'SQL3'
+$ambiguousSecondaryDeploy.virtualMachines += $duplicateOwner
+$ambiguousSecondaryRejected = $false
+try { $null = Get-SQLAOConfig -deployConfig $ambiguousSecondaryDeploy -vmName 'SQL2' }
+catch { $ambiguousSecondaryRejected = $_.Exception.Message -like '*multiple SQLAO owners*OtherNode*' }
+Assert-Equal $true $ambiguousSecondaryRejected 'multiple owner OtherNode links fail instead of silently classifying a secondary'
+
+$missingWitnessDeploy = $deploy | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+$missingWitnessDeploy.virtualMachines[0].FileServerVM = 'MISSING-FS'
+$missingWitnessRejected = $false
+try { $null = Get-SQLAOConfig -deployConfig $missingWitnessDeploy -vmName 'SQL1' }
+catch { $missingWitnessRejected = $_.Exception.Message -like '*Required dependency hydration is incomplete*' }
+Assert-Equal $true $missingWitnessRejected 'owner configuration still rejects a missing witness dependency'
+
 $degradedDeploy = $deploy | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $degradedOwner = $degradedDeploy.virtualMachines | Where-Object vmName -eq 'SQL1'
 $degradedOwner.OtherNode = $null

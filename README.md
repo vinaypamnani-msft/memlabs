@@ -3022,6 +3022,13 @@ so the same lab still covers both engine generations. Each SQLAO node receives
 12 GB, up from 7 GB. Updating this file alone does not upgrade SQL or resize
 existing deployed VMs; the SQLAO pair must be rebuilt for those changes.
 
+On reruns, configuration conversion identifies a SQLAO secondary through the
+unique SQLAO owner's `OtherNode` reference, even if older VM metadata lacks
+`SQLAOOwnerVM` or still names an old owner. Only the owner emits the shared
+SQLAO configuration. Ambiguous owner links and genuinely missing owner
+dependencies remain validation failures; retained single-node recovery is
+unchanged.
+
 Phase 5 converges the SQLAO core cluster and listener Network Name resources in
 both single-subnet and multi-subnet labs. Both use `listenerHostRecordTTL`
 (default 300 seconds); the core registers only its active IP, and the listener

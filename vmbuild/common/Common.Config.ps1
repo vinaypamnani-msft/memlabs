@@ -4251,12 +4251,24 @@ function Get-SQLAOConfig {
     }
     $PrimaryAO = $primaryRows[0]
     $ownerVmPresent = $false
-    if (-not $PrimaryAO.OtherNode -and $PrimaryAO.SQLAOOwnerVM) {
-        $ownerVmPresent = $null -ne ($deployConfig.virtualMachines | Where-Object { $_.vmName -eq $PrimaryAO.SQLAOOwnerVM } | Select-Object -First 1)
+    if (-not $PrimaryAO.OtherNode) {
+        $linkedOwners = @($deployConfig.virtualMachines | Where-Object {
+                $_.role -eq 'SQLAO' -and $_.OtherNode -eq $vmName
+            })
+        if ($linkedOwners.Count -gt 1) {
+            throw "Cannot generate SQLAO configuration for '$vmName': multiple SQLAO owners reference this secondary via OtherNode: '$($linkedOwners.vmName -join ', ')'. Inspect persisted VM topology."
+        }
+        $ownerVmPresent = $linkedOwners.Count -eq 1
+        if ($ownerVmPresent) {
+            Write-Log "SQLAO secondary '$vmName' is referenced by owner '$($linkedOwners[0].vmName)' through OtherNode; only the owner generates the shared configuration." -LogOnly
+        }
+        elseif ($PrimaryAO.SQLAOOwnerVM) {
+            $ownerVmPresent = $null -ne ($deployConfig.virtualMachines | Where-Object { $_.vmName -eq $PrimaryAO.SQLAOOwnerVM } | Select-Object -First 1)
+        }
     }
-    if (-not $PrimaryAO.OtherNode -and $PrimaryAO.SQLAOOwnerVM -and $ownerVmPresent) {
-        # Reciprocal metadata on a healthy secondary is for future recovery;
-        # only the owner emits the shared SQLAO configuration.
+    if (-not $PrimaryAO.OtherNode -and $ownerVmPresent) {
+        # Older secondary notes can lack SQLAOOwnerVM but still have an owner
+        # whose OtherNode reference identifies the pair.
         return $null
     }
     $isDegraded = -not [bool]$PrimaryAO.OtherNode
