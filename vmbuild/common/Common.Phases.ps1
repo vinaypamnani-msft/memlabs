@@ -2,7 +2,12 @@
 
 function Get-MemLabsDomainControllerReadinessProbe {
     {
-        param([string] $Role)
+        param(
+            [string]$Role,
+            [string]$ExpectedDomain,
+            [string]$DomainController,
+            [pscredential]$Credential
+        )
 
         $netlogonService = Get-Service -Name Netlogon -ErrorAction SilentlyContinue
         $dnsService = Get-Service -Name DNS -ErrorAction SilentlyContinue
@@ -12,17 +17,229 @@ function Get-MemLabsDomainControllerReadinessProbe {
         $netlogonState = if ($netlogonService) { "$($netlogonService.Status)" } else { 'NotInstalled' }
         $dnsState = if ($dnsService) { "$($dnsService.Status)" } else { 'NotInstalled' }
         $ntdsState = if ($ntdsService) { "$($ntdsService.Status)" } else { 'NotInstalled' }
+        $servicesReady = $netlogonState -eq 'Running' -and $ntdsState -eq 'Running' -and
+            (-not $dnsRequired -or $dnsState -eq 'Running')
+        $requiresDirectory = -not [string]::IsNullOrWhiteSpace($ExpectedDomain)
+        $directoryChecked = $false
+        $directoryReady = -not $requiresDirectory
+        $directoryError = $null
+        $permanentFailure = $false
+        if ($requiresDirectory -and $servicesReady) {
+            $directoryChecked = $true
+            $connection = $null
+            try {
+                if (-not $Credential -or [string]::IsNullOrWhiteSpace($DomainController)) {
+                    $permanentFailure = $true
+                    throw 'Explicit directory credentials and a selected controller are required.'
+                }
+                Add-Type -AssemblyName System.DirectoryServices.Protocols -ErrorAction Stop
+                $connection = [DirectoryServices.Protocols.LdapConnection]::new($DomainController)
+                $connection.AuthType = [DirectoryServices.Protocols.AuthType]::Negotiate
+                $connection.Credential = $Credential.GetNetworkCredential()
+                $connection.Timeout = [TimeSpan]::FromSeconds(10)
+                $connection.SessionOptions.ProtocolVersion = 3
+                $connection.SessionOptions.Signing = $true
+                $connection.SessionOptions.Sealing = $true
+                $connection.SessionOptions.ReferralChasing = [DirectoryServices.Protocols.ReferralChasingOptions]::None
+                $connection.Bind()
+                $request = [DirectoryServices.Protocols.SearchRequest]::new(
+                    '', '(objectClass=*)', [DirectoryServices.Protocols.SearchScope]::Base,
+                    [string[]]@('defaultNamingContext', 'dnsHostName', 'isSynchronized'))
+                $reply = $connection.SendRequest($request, [TimeSpan]::FromSeconds(10))
+                if ([int]$reply.ResultCode -in @(49, 50)) { $permanentFailure = $true }
+                if ($reply.ResultCode -ne [DirectoryServices.Protocols.ResultCode]::Success -or
+                    $reply.Entries.Count -ne 1) { throw 'RootDSE returned no unique successful directory response.' }
+                $entry = $reply.Entries[0]
+                foreach ($attributeName in @('defaultNamingContext', 'dnsHostName', 'isSynchronized')) {
+                    if (-not $entry.Attributes[$attributeName]) { throw "RootDSE omitted $attributeName." }
+                }
+                $namingContext = $entry.Attributes['defaultNamingContext'].GetValues([string])[0]
+                $dnsHostName = $entry.Attributes['dnsHostName'].GetValues([string])[0]
+                $synchronized = $entry.Attributes['isSynchronized'].GetValues([string])[0]
+                $expectedNamingContext = ($ExpectedDomain.TrimEnd('.').Split('.') |
+                    ForEach-Object { "DC=$_" }) -join ','
+                if ($namingContext -ine $expectedNamingContext -or
+                    $dnsHostName.TrimEnd('.') -ine $DomainController.TrimEnd('.')) {
+                    $permanentFailure = $true
+                    throw "RootDSE identity mismatch: domain=$namingContext; controller=$dnsHostName."
+                }
+                $directoryReady = $synchronized -ieq 'TRUE'
+                if (-not $directoryReady) { $directoryError = 'The selected directory has not completed initial synchronization.' }
+            }
+            catch {
+                $directoryError = "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
+                $cause = $_.Exception
+                while ($cause) {
+                    $ldapResultCode = $null
+                    if ($cause.GetType().FullName -eq 'System.DirectoryServices.Protocols.LdapException') {
+                        $ldapResultCode = $cause.ErrorCode
+                    }
+                    elseif ($cause.GetType().FullName -eq 'System.DirectoryServices.Protocols.DirectoryOperationException' -and
+                        $cause.Response) { $ldapResultCode = [int]$cause.Response.ResultCode }
+                    if ($ldapResultCode -in @(49, 50)) { $permanentFailure = $true }
+                    $cause = $cause.InnerException
+                }
+            }
+            finally { if ($connection) { $connection.Dispose() } }
+        }
 
         [pscustomobject]@{
-            Ready = $netlogonState -eq 'Running' -and
-                $ntdsState -eq 'Running' -and
-                (-not $dnsRequired -or $dnsState -eq 'Running')
+            Ready = $servicesReady -and $directoryReady
             Role = $Role
             Netlogon = $netlogonState
             DNS = $dnsState
             NTDS = $ntdsState
             DNSRequired = $dnsRequired
+            DirectoryChecked = $directoryChecked
+            DirectoryReady = $directoryReady
+            DirectoryError = $directoryError
+            PermanentFailure = $permanentFailure
         }
+    }
+}
+
+function Wait-MemLabsPhase8DomainController {
+    param(
+        [Parameter(Mandatory)][string]$VmName,
+        [Parameter(Mandatory)][string]$DomainName,
+        [Parameter(Mandatory)][pscredential]$Credential,
+        [ValidateSet('DC', 'BDC')][string]$Role = 'DC'
+    )
+
+    $readinessProbe = Get-MemLabsDomainControllerReadinessProbe
+    $controllerFqdn = if ($VmName.Contains('.')) { $VmName } else { "$VmName.$DomainName" }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $detail = 'No readiness result returned.'
+    for ($attempt = 1; $attempt -le 30 -and $timer.Elapsed.TotalSeconds -lt 300; $attempt++) {
+        $result = Invoke-VmCommand -VmName $VmName -VmDomainName $DomainName -ScriptBlock $readinessProbe `
+            -ArgumentList @($Role, $DomainName, $controllerFqdn, $Credential) `
+            -AsJob -TimeoutSeconds 30 -SessionMaxRetries 1 -SkipDomainFallback `
+            -SuppressLog -DisplayName 'Phase8-DCReady'
+        if ($result -and $result.ScriptBlockFailed -is [bool] -and -not $result.ScriptBlockFailed) {
+            $snapshot = $result.ScriptBlockOutput
+            if ($snapshot.Ready -is [bool] -and $snapshot.Ready -and
+                $snapshot.DirectoryChecked -is [bool] -and $snapshot.DirectoryChecked -and
+                $snapshot.DirectoryReady -is [bool] -and $snapshot.DirectoryReady) {
+                Write-Log "[Phase 8] Domain controller $VmName services and authenticated RootDSE are ready: Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS)." -LogOnly
+                return $true
+            }
+            $detail = "Netlogon=$($snapshot.Netlogon), NTDS=$($snapshot.NTDS), DNS=$($snapshot.DNS), directory=$($snapshot.DirectoryReady), error=$($snapshot.DirectoryError)"
+            if ($snapshot.PermanentFailure -is [bool] -and $snapshot.PermanentFailure) {
+                Write-Log "[Phase 8] Domain readiness cannot be established with the selected identity/controller: $detail. No trust repair was attempted." -Failure
+                return $false
+            }
+        }
+        else {
+            $detail = if ($result) {
+                (@($result.ErrorDetails) + @($result.ScriptBlockOutput)) -join '; '
+            } else { 'No readiness result returned.' }
+        }
+        Write-Log "[Phase 8] Waiting for domain controller $VmName before trust repair (attempt $attempt/30): $detail" -LogOnly
+        $remaining = [int][Math]::Ceiling(300 - $timer.Elapsed.TotalSeconds)
+        if ($attempt -lt 30 -and $remaining -gt 0) { Start-Sleep -Seconds ([Math]::Min(10, $remaining)) }
+    }
+    Write-Log "[Phase 8] Domain controller $VmName did not become ready within the bounded startup wait. No SQL-host trust or membership changes were attempted. Last state: $detail" -Failure
+    return $false
+}
+
+function Get-MemLabsPhase8SqlAdminPreflightProbe {
+    {
+        param(
+            [string]$Account,
+            [pscredential]$RepairCredential,
+            [string]$DomainController,
+            [string]$ExpectedDomain
+        )
+
+        function Invoke-Phase8NetlogonCommand {
+            param([Parameter(Mandatory)][string]$Argument)
+
+            $process = $null
+            try {
+                $startInfo = [Diagnostics.ProcessStartInfo]::new()
+                $startInfo.FileName = Join-Path $env:SystemRoot 'System32\nltest.exe'
+                $startInfo.Arguments = $Argument
+                $startInfo.UseShellExecute = $false
+                $startInfo.CreateNoWindow = $true
+                $startInfo.RedirectStandardOutput = $true
+                $startInfo.RedirectStandardError = $true
+                $process = [Diagnostics.Process]::Start($startInfo)
+                if (-not $process) { throw 'nltest did not start.' }
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                if (-not $process.WaitForExit(15000)) { throw 'nltest timed out after 15 seconds.' }
+                [pscustomobject]@{
+                    ExitCode = $process.ExitCode
+                    Output = "$($stdout.Result)`n$($stderr.Result)".Trim()
+                }
+            }
+            finally {
+                if ($process) {
+                    try {
+                        if (-not $process.HasExited) {
+                            Stop-Process -Id $process.Id -Force -ErrorAction Stop
+                            if (-not $process.WaitForExit(5000)) { throw 'nltest did not exit after termination.' }
+                        }
+                    }
+                    finally { $process.Dispose() }
+                }
+            }
+        }
+
+        try {
+            $computer = Get-CimInstance -ClassName Win32_ComputerSystem -OperationTimeoutSec 15 -ErrorAction Stop
+            if ($computer.PartOfDomain -ne $true -or $computer.Domain -ine $ExpectedDomain -or
+                $null -eq $computer.DomainRole -or $computer.DomainRole -ge 4) {
+                return 'error: SQL host is not a member computer in the expected domain; refusing secure-channel repair.'
+            }
+            $secure = Test-ComputerSecureChannel -Server $DomainController -ErrorAction Stop
+            if ($secure -isnot [bool]) {
+                return 'error: secure-channel test returned an invalid result; no repair or membership change was attempted.'
+            }
+            $note = ''
+            if (-not $secure) {
+                if (-not $RepairCredential) { return 'error: explicit domain repair credentials are unavailable.' }
+                $repaired = Test-ComputerSecureChannel -Server $DomainController -Repair `
+                    -Credential $RepairCredential -Confirm:$false -ErrorAction Stop
+                if ($repaired -isnot [bool]) {
+                    return 'error: secure channel repair returned an invalid result; membership was not checked or changed.'
+                }
+                if (-not $repaired) {
+                    # Windows PowerShell resets the password on -Server, but rediscovers the channel by domain only.
+                    $reset = Invoke-Phase8NetlogonCommand -Argument "/sc_reset:$ExpectedDomain\$DomainController"
+                    if ($reset.ExitCode -ne 0) {
+                        return "error: secure channel repair returned False; selected-DC Netlogon reset failed (DC=$DomainController, exit=$($reset.ExitCode)): $($reset.Output); membership was not checked or changed."
+                    }
+                }
+                for ($verification = 1; $verification -le 6; $verification++) {
+                    $verified = Test-ComputerSecureChannel -Server $DomainController -ErrorAction Stop
+                    if ($verified -isnot [bool]) {
+                        return 'error: secure-channel verification returned an invalid result; membership was not checked or changed.'
+                    }
+                    if ($verified) { break }
+                    if ($verification -lt 6) { Start-Sleep -Seconds 5 }
+                }
+                if (-not $verified) {
+                    $status = Invoke-Phase8NetlogonCommand -Argument "/sc_query:$ExpectedDomain"
+                    return "error: secure channel repair did not pass independent verification after 6 samples (repair=$repaired, DC=$DomainController); nltest /sc_query exit=$($status.ExitCode): $($status.Output); membership was not checked or changed."
+                }
+                $note = if ($repaired) { ' (secure channel repaired and verified)' }
+                    else { " (secure channel repaired and verified after selected-DC Netlogon reset against $DomainController)" }
+            }
+            $groups = @(Get-CimInstance -ClassName Win32_Group -Filter 'LocalAccount = True AND SID = "S-1-5-32-544"' -ErrorAction Stop)
+            if ($groups.Count -ne 1 -or [string]::IsNullOrWhiteSpace("$($groups[0].Name)")) {
+                return 'error: could not resolve one local Administrators group by SID.'
+            }
+            $grpName = $groups[0].Name
+            $g = [ADSI]"WinNT://$env:COMPUTERNAME/$grpName,group"
+            $parts = $Account.Split('\')
+            $path = "WinNT://$($parts[0])/$($parts[1])"
+            if ($g.IsMember($path)) { return "already-member$note" }
+            $g.Add($path)
+            if ($g.IsMember($path)) { return "added$note" }
+            return "error: Add returned success but IsMember still false$note"
+        }
+        catch { return "error: $($_.Exception.Message)" }
     }
 }
 
@@ -34,7 +251,8 @@ function Test-MemLabsIncludeHiddenVmForPhase {
 
     if (-not $Vm.hidden) { return $true }
     if ($Phase -in @(1, 10)) { return $false }
-    if ($Vm.ExistingVM -eq $true) { return $true }
+    if ($Vm.ExistingVM -eq $true -or $Vm.pkiReconfigure -eq $true) { return $true }
+    if ($Phase -eq 11 -and ($Vm.osdValidate -eq $true -or $Vm.phase11Validate -eq $true)) { return $true }
     return $Phase -in @(8, 11) -and $Vm.cmOptionsChanged -eq $true
 }
 
@@ -750,7 +968,7 @@ function Wait-Phase2DcDscStart {
 # can still end up State=Failed when the runspace/transport Close that happens
 # AFTER the scriptblock returns times out. The usual trigger: an
 # Invoke-VmCommand -AsJob step inside the scriptblock timed out under
-# concurrent-boot load and was abandoned via StopJobAsync (Common.ps1) -- the
+# concurrent-boot load and was abandoned via asynchronous cancellation -- the
 # abandoned PSDirect pipeline never acknowledges cancellation, so closing the
 # parent runspace hits its 60s CancelTimeout and surfaces a
 # PSRemotingTransportException (ErrorCode 2106: "The client did not receive a
@@ -1583,7 +1801,8 @@ function Set-CmMediaMountAndShare {
     # from the DVD either way; setupdl writes REdist locally to C:\<CM>\REdist.
     $shareScript = {
         param($ShareName, $Root)
-        $worldName = ([Security.Principal.SecurityIdentifier]'S-1-1-0').Translate([Security.Principal.NTAccount]).Value
+        $readAccount = ([Security.Principal.SecurityIdentifier]::new('S-1-1-0')).Translate(
+            [Security.Principal.NTAccount]).Value
         New-Item -Path "C:\$ShareName\REdist" -ItemType Directory -Force | Out-Null
         try {
             $share = Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue
@@ -1592,7 +1811,7 @@ function Set-CmMediaMountAndShare {
                 $share = $null
             }
             if (-not $share) {
-                New-SmbShare -Name $ShareName -Path $Root -ReadAccess $worldName -ErrorAction Stop | Out-Null
+                New-SmbShare -Name $ShareName -Path $Root -ReadAccess $readAccount -ErrorAction Stop | Out-Null
             }
             return "OK: $ShareName -> $Root"
         }
@@ -1607,7 +1826,7 @@ function Set-CmMediaMountAndShare {
                 $share = $null
             }
             if (-not $share) {
-                New-SmbShare -Name $ShareName -Path $localRoot -ReadAccess $worldName -ErrorAction Stop | Out-Null
+                New-SmbShare -Name $ShareName -Path $localRoot -ReadAccess $readAccount -ErrorAction Stop | Out-Null
             }
             return "OK(local extadsch fallback): $ShareName -> $localRoot"
         }
@@ -3073,6 +3292,41 @@ function Start-PhaseJobs {
             (Test-MemLabsIncludeHiddenVmForPhase -Vm $_ -Phase 8) -and (-not $OnlyVMs -or $_.vmName -in $OnlyVMs)
         })
         $preflightFailures = New-Object System.Collections.Generic.List[string]
+        $domainController = "$($deployConfig.parameters.ExistingDCName)"
+        if ($siteServers.Count -gt 0) {
+            if ([string]::IsNullOrWhiteSpace($domainController)) {
+                $domainControllers = @($deployConfig.virtualMachines | Where-Object {
+                        $_.role -eq 'DC' -and (-not $_.domain -or $_.domain -ieq $domain)
+                    })
+                if ($domainControllers.Count -eq 1) { $domainController = "$($domainControllers[0].vmName)" }
+            }
+            $controllerRecords = @($deployConfig.virtualMachines | Where-Object { $_.vmName -eq $domainController })
+            $controllerNodes = @($ConfigurationData.AllNodes | Where-Object { $_.NodeName -eq $domainController })
+            $controllerRole = if (@($controllerRecords | Where-Object Role -eq BDC).Count -gt 0 -or
+                @($controllerNodes | Where-Object Role -eq BDC).Count -gt 0) { 'BDC' } else { 'DC' }
+            if ([string]::IsNullOrWhiteSpace($domainController) -or [string]::IsNullOrWhiteSpace($domain) -or
+                $Common.LocalAdmin -isnot [pscredential]) {
+                $preflightFailures.Add('Could not resolve the domain controller and configured domain repair credentials.') | Out-Null
+            }
+            else {
+                $repairUserName = Get-VmSessionCredentialUserName -VmName $domainController -VmDomainName $domain `
+                    -AccountName $Common.LocalAdmin.UserName
+                $repairCredential = [pscredential]::new($repairUserName, $Common.LocalAdmin.Password)
+                $repairServer = if ($domainController.Contains('.')) { $domainController } else { "$domainController.$domain" }
+                if (-not (Wait-MemLabsPhase8DomainController -VmName $domainController -DomainName $domain `
+                            -Credential $repairCredential -Role $controllerRole)) {
+                    $preflightFailures.Add("Domain controller $domainController is not ready for SQL-host trust preflight.") | Out-Null
+                }
+            }
+            if ($preflightFailures.Count -gt 0) {
+                foreach ($failure in $preflightFailures) { Write-Log "[Phase 8] Preflight FAILED: $failure" -Failure }
+                return [pscustomobject]@{
+                    Failed = $siteServers.Count; Success = 0; Jobs = 0
+                    Applicable = $true; AdditionalData = $null; PreflightFailed = $true
+                }
+            }
+            $sqlAdminProbe = Get-MemLabsPhase8SqlAdminPreflightProbe
+        }
 
         foreach ($ss in $siteServers) {
             # Resolve SQL host set: the remoteSQLVM itself plus its OtherNode
@@ -3206,58 +3460,21 @@ function Start-PhaseJobs {
                 # password rotation, the channel is broken and the add
                 # throws "The trust relationship between this workstation
                 # and the primary domain failed". The scriptblock below
-                # detects that and runs Test-ComputerSecureChannel -Repair
-                # first (PSDirect authenticated us as the domain admin,
-                # which has rights to reset the machine password in AD).
+                # repairs against the selected DC with explicit configured
+                # domain credentials, then independently verifies trust.
+                # PSDirect can be using a local or cached logon token.
                 $attempts = 0
                 $maxAttempts = 3
                 $success = $false
                 $lastError = $null
                 while (-not $success -and $attempts -lt $maxAttempts) {
                     $attempts++
-                    $result = Invoke-VmCommand -VmName $sqlHost -VmDomainName $domain -DisplayName "Ensure $account in local Administrators" -ArgumentList @($account) -SuppressLog -ScriptBlock {
-                        param($acct)
-                        $scNote = ''
-                        # Repair secure channel first if needed -- without it,
-                        # ADSI WinNT://DOMAIN/USER below will throw "trust
-                        # relationship failed" because the principal resolve
-                        # walks NetLogon to a DC.
-                        try {
-                            $sc = Test-ComputerSecureChannel -ErrorAction Stop
-                            if (-not $sc) {
-                                try {
-                                    $sc = Test-ComputerSecureChannel -Repair -ErrorAction Stop
-                                    $scNote = if ($sc) { ' (secure channel repaired)' } else { ' (secure channel repair returned False)' }
-                                }
-                                catch { $scNote = " (secure channel repair threw: $($_.Exception.Message))" }
-                            }
-                        }
-                        catch {
-                            # Test-ComputerSecureChannel can itself throw
-                            # "trust relationship failed" -- treat as broken
-                            # and try -Repair to recover.
-                            try {
-                                $sc = Test-ComputerSecureChannel -Repair -ErrorAction Stop
-                                $scNote = if ($sc) { ' (secure channel repaired after Test threw)' } else { ' (secure channel repair returned False)' }
-                            }
-                            catch { $scNote = " (secure channel repair threw: $($_.Exception.Message))" }
-                        }
-                        try {
-                            $grpName = (Get-CimInstance -ClassName Win32_Group -Filter 'LocalAccount = True AND SID = "S-1-5-32-544"' -ErrorAction Stop).Name
-                            $g = [ADSI]"WinNT://$env:COMPUTERNAME/$grpName,group"
-                            $parts = $acct.Split('\')
-                            $path = "WinNT://$($parts[0])/$($parts[1])"
-                            if ($g.IsMember($path)) { return "already-member$scNote" }
-                            $g.Add($path)
-                            # Verify post-add so a silent ADSI no-op surfaces.
-                            if ($g.IsMember($path)) { return "added$scNote" }
-                            return "error: Add returned success but IsMember still false$scNote"
-                        }
-                        catch {
-                            return "error: $($_.Exception.Message)$scNote"
-                        }
-                    }
-                    if ($result -and -not $result.ScriptBlockFailed) {
+                    $result = Invoke-VmCommand -VmName $sqlHost -VmDomainName $domain `
+                        -DisplayName "Ensure $account in local Administrators" `
+                        -ArgumentList @($account, $repairCredential, $repairServer, $domain) `
+                        -AsJob -TimeoutSeconds 90 -SessionMaxRetries 1 -SkipDomainFallback `
+                        -FailOnRemoteError -SuppressLog -ScriptBlock $sqlAdminProbe
+                    if ($result -and $result.ScriptBlockFailed -is [bool] -and -not $result.ScriptBlockFailed) {
                         $out = "$($result.ScriptBlockOutput)".Trim()
                         if ($out -like 'added*') {
                             $note = if ($attempts -gt 1) { " (attempt $attempts)" } else { '' }
@@ -3457,7 +3674,7 @@ DROP TABLE #memlabs_idxprobe;
             foreach ($f in $preflightFailures) {
                 Write-Log "[Phase 8]   $f" -Failure
             }
-            Write-Log "[Phase 8] Remediation: ensure each listed SQL host is Running and reachable via PowerShell Direct, then re-run with -StartPhase 8. If the SQL host is up but the self-heal still fails, log in and inspect 'net localgroup Administrators' on it." -Failure
+            Write-Log "[Phase 8] Remediation: verify the selected DC is serving AD DS, DNS and Netlogon, then check each SQL host's domain/DNS and secure channel using the configured domain repair credential. Re-run with -StartPhase 8 after readiness/trust is restored; local group membership alone does not prove a healthy trust." -Failure
             return [PSCustomObject]@{
                 Failed          = $siteServers.Count
                 Success         = 0
@@ -4520,7 +4737,10 @@ function Get-JobWaitTargets {
 
     # [regex]::Match, not -match: a nested -match would clobber the caller's $Matches.
     # WaitFor is joined with ',' so one status can name several VMs.
-    $waitMatch = [regex]::Match($StatusText, 'Waiting for ScriptWorkflow receipt on ([A-Za-z0-9\-]+)')
+    $waitMatch = [regex]::Match($StatusText, 'Waiting for Primary site [A-Za-z0-9]{3} \(([A-Za-z0-9\-]+)(?:\.[A-Za-z0-9.\-]+)?\)')
+    if (-not $waitMatch.Success) {
+        $waitMatch = [regex]::Match($StatusText, 'Waiting for ScriptWorkflow receipt on ([A-Za-z0-9\-]+)')
+    }
     if (-not $waitMatch.Success) {
         $waitMatch = [regex]::Match($StatusText, 'Waiting (?:on|for)(?: Site Server)? ([A-Za-z0-9\-,]+)')
     }
@@ -4887,6 +5107,7 @@ function Wait-Phase {
 
         $FailRetry = 0
         do {
+            $null = Clear-MemLabsJobStopRequests
             # Begin synchronized output so Windows Terminal buffers all progress
             # bar redraws and paints them as a single frame (eliminates flicker).
             [Console]::Write("$esc[?2026h")
@@ -4955,10 +5176,17 @@ function Wait-Phase {
                         # $jobs: the reaping below handles Failed/Completed only, so a
                         # Stopped job left in the list keeps $runningJobs non-empty and
                         # Wait-Phase's `until` never fires.
-                        Write-Log "[Phase $Phase]: $($job.Name): STOPPING this job -- it is waiting on '$deadDep', which FAILED at $($failedVmNames[$deadDep].ToString('HH:mm:ss')). Its DSC WaitForAll can never be satisfied and would otherwise hold the phase for up to 10h. Status: '$deadStatus'" -Failure
-                        try { Stop-Job $job -ErrorAction SilentlyContinue } catch { }
+                        Write-Log "[Phase $Phase]: $($job.Name): STOPPING this job -- it is waiting on '$deadDep', which FAILED at $($failedVmNames[$deadDep].ToString('HH:mm:ss')). The prerequisite cannot complete in this phase; cancelling this waiter without holding the phase in remoting teardown. Status: '$deadStatus'" -Failure
+                        $dependentName = ("$($job.Name)" -split ' ')[0].ToUpperInvariant()
+                        if (-not $failedVmNames.ContainsKey($dependentName)) { $failedVmNames[$dependentName] = Get-Date }
                         try { $jobs.Remove($job) } catch { }
-                        try { Remove-Job $job -Force -ErrorAction SilentlyContinue } catch { }
+                        try { Request-MemLabsJobStop -Job $job }
+                        catch { Write-Log "[Phase $Phase]: $($job.Name): asynchronous cancellation request failed: $($_.Exception.Message)" -Warning }
+                        if ($job.State -in @('Completed', 'Failed', 'Stopped') -and
+                            -not (Test-MemLabsJobStopPending -Job $job)) {
+                            try { Remove-Job $job -Force -ErrorAction Stop }
+                            catch { Write-Log "[Phase $Phase]: $($job.Name): cancelled-job cleanup failed: $($_.Exception.Message)" -Warning }
+                        }
                         $return.Failed++
                         continue
                     }
@@ -4974,6 +5202,11 @@ function Wait-Phase {
                         if ($obj -and $obj.LogLevel -ge 2 -and $obj.Text) {
                             $line = $obj.Text.ToString().Trim()
                             if ($obj.LogLevel -eq 3) {
+                                $failedName = ("$($job.Name)" -split ' ')[0].ToUpperInvariant()
+                                if (-not $failedVmNames.ContainsKey($failedName)) {
+                                    $failedVmNames[$failedName] = Get-Date
+                                    Write-Log "[Phase $Phase]: ${failedName}: terminal failure is visible; dependent waits can stop while this worker retains failure diagnostics." -LogOnly
+                                }
                                 Write-RedX $line -ForegroundColor $obj.ForegroundColor
                             }
                             else {
@@ -5134,7 +5367,9 @@ function Wait-Phase {
                             Write-Log "[Phase $Phase]: ${fvmName}: replacement worker process also died; no further re-dispatch will be attempted." -Failure
                         }
                     }
-                    if ($fvmKey -and -not $redispatchCrashedVm) { $failedVmNames[$fvmKey] = Get-Date }
+                    elseif ($fvmKey -and -not $failedVmNames.ContainsKey($fvmKey)) {
+                        $failedVmNames[$fvmKey] = Get-Date
+                    }
 
                     # Capture per-VM timing for failed jobs too
                     if ($global:BuildStats -and $fvmName) {
@@ -5888,7 +6123,7 @@ function Get-Phase2ConfigurationData {
 
         # Filter out machines with an unconnectable OS, except AADClient, which has a special case to skip the DSC
         if ($vm.role -ne "OSDClient") {
-            if (-not $vm.Hidden) {
+            if (-not $vm.Hidden -or $vm.pkiReconfigure -eq $true) {
                 $cd
                 #Write-Host "xxxReturning $cd for $($vm.vmName)"
                 return $cd
@@ -5964,7 +6199,11 @@ function Get-Phase4ConfigurationData {
     # Include SQL VMs (they install SQL) plus site servers / site systems even when
     # they use REMOTE SQL: Phase 4 installs the SqlServer PS module on them (module
     # only, no SQL install) so Invoke-Sqlcmd is available for later phases/testing.
-    foreach ($vm in $deployConfig.virtualMachines | Where-Object { $_.SqlVersion -or $_.Role -eq "DC" -or ($_.Role -in @("Primary", "CAS", "Secondary", "SiteSystem") -and -not $_.Hidden) }) {
+    foreach ($vm in $deployConfig.virtualMachines | Where-Object {
+            $_.SqlVersion -or $_.Role -eq "DC" -or
+            ($_.Role -in @("Primary", "CAS", "Secondary", "SiteSystem") -and (-not $_.Hidden -or $_.pkiReconfigure)) -or
+            ($_.Role -eq 'PassiveSite' -and $_.pkiReconfigure)
+        }) {
 
         $global:preparePhasePercent++
 
@@ -6232,7 +6471,7 @@ function Get-Phase8ConfigurationData {
                 return $false
             }
             $effectiveCmOptions = if ($_.cmOptions) { $_.cmOptions } else { $deployConfig.cmOptions }
-            return $effectiveCmOptions -and $effectiveCmOptions.Install -ne $false
+            return $effectiveCmOptions -and ($effectiveCmOptions.Install -ne $false -or $_.pkiReconfigure -eq $true)
         })
     if ($cmPhase8Vms.Count -gt 0) {
 

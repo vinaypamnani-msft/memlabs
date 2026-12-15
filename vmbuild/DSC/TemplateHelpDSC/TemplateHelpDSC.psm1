@@ -431,7 +431,10 @@ function Initialize-AdkBundleWorkspace {
 
     $previousFingerprint = ''
     if (Test-Path -LiteralPath $FingerprintPath -PathType Leaf) {
-        try { $previousFingerprint = (Get-Content -LiteralPath $FingerprintPath -Raw -ErrorAction Stop).Trim() } catch {}
+        try { $previousFingerprint = (Get-Content -LiteralPath $FingerprintPath -Raw -ErrorAction Stop).Trim() }
+        catch {
+            Write-Status "ADK bundle fingerprint could not be read; resetting the recovery workspace: $($_.Exception.Message)"
+        }
     }
     if ($previousFingerprint -eq $fingerprint) {
         return [pscustomobject]@{ Changed = $false; Removed = @(); Fingerprint = $fingerprint }
@@ -1152,6 +1155,7 @@ class InstallADK {
             if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }
 
             $full = @($argv) + @('/log', $logFile)
+            $null = Save-DscProxyContext -Resource "InstallADK.$label" -Stage BeforeSetup
             Write-Status ("ADK {0}: running adksetup (downloading + installing, may take several minutes): {1} {2}" -f $label, $exe, ($full -join ' '))
             # MEASURED 2026-08-29: one successful leg took 64m, then WinPE ran another 3h53m
             # without returning before the outer 5h phase timeout. Keep a conservative 90m hard
@@ -3059,6 +3063,29 @@ class WaitForWorkflowReceipt {
     }
 }
 
+function Get-MemLabsConfigMgrSchemaState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SchemaNamingContext)
+
+    $requiredAttributes = @('MS-SMS-Site-Code', 'mS-SMS-Assignment-Site-Code', 'MS-SMS-Site-Boundaries',
+        'MS-SMS-Roaming-Boundaries', 'MS-SMS-Default-MP', 'mS-SMS-Device-Management-Point',
+        'MS-SMS-MP-Name', 'MS-SMS-MP-Address', 'mS-SMS-Health-State', 'mS-SMS-Source-Forest',
+        'MS-SMS-Ranged-IP-Low', 'MS-SMS-Ranged-IP-High', 'mS-SMS-Version', 'mS-SMS-Capabilities')
+    $requiredClasses = @('MS-SMS-Management-Point', 'MS-SMS-Server-Locator-Point',
+        'MS-SMS-Site', 'MS-SMS-Roaming-Boundary-Range')
+    $objects = @(Get-ADObject -SearchBase $SchemaNamingContext `
+            -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction Stop)
+    $attributes = @($objects | Where-Object ObjectClass -eq attributeSchema | Select-Object -ExpandProperty Name)
+    $classes = @($objects | Where-Object ObjectClass -eq classSchema | Select-Object -ExpandProperty Name)
+    $missingAttributes = @($requiredAttributes | Where-Object { $attributes -notcontains $_ })
+    $missingClasses = @($requiredClasses | Where-Object { $classes -notcontains $_ })
+    [pscustomobject]@{
+        Complete = $missingAttributes.Count -eq 0 -and $missingClasses.Count -eq 0
+        MissingAttributes = $missingAttributes
+        MissingClasses = $missingClasses
+    }
+}
+
 [DscResource()]
 class WaitForExtendSchemaFile {
     [DscProperty(Key)]
@@ -3156,7 +3183,7 @@ class WaitForExtendSchemaFile {
             Where-Object { Test-Path $_ } | Select-Object -First 1
 
         if (-not $extExe) {
-            Write-Status "WARNING: extadsch.exe not found in any expected path"
+            throw 'extadsch.exe disappeared from all expected source paths before schema extension.'
         }
         else {
             # --- Pre-flight checks ---
@@ -3164,10 +3191,11 @@ class WaitForExtendSchemaFile {
             $schemaOk = $false
             try {
                 Import-Module ActiveDirectory -ErrorAction Stop
-                $schemaNC = (Get-ADRootDSE).schemaNamingContext
+                $schemaNC = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
+                if ([string]::IsNullOrWhiteSpace($schemaNC)) { throw 'AD returned no schema naming context.' }
             }
             catch {
-                Write-Status "WARNING: Could not query AD schema naming context: $($_.Exception.Message)"
+                throw "Could not query AD schema naming context: $($_.Exception.Message)"
             }
 
             # Verify Schema Admin membership (extadsch.exe requires it)
@@ -3202,19 +3230,10 @@ class WaitForExtendSchemaFile {
             }
 
             # Check if schema is already fully extended (skip extadsch if so)
-            if ($schemaNC) {
-                try {
-                    $existingObjs = @(Get-ADObject -SearchBase $schemaNC `
-                        -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction SilentlyContinue)
-                    if ($existingObjs.Count -ge 18) {
-                        Write-Status "CM schema already extended ($($existingObjs.Count) SMS objects found) - skipping extadsch.exe"
-                        $schemaOk = $true
-                    }
-                    elseif ($existingObjs.Count -gt 0) {
-                        Write-Status "Partial CM schema detected ($($existingObjs.Count)/18 objects) - will attempt to complete"
-                    }
-                }
-                catch {}
+            $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+            if ($schemaState.Complete) {
+                Write-Status 'All required ConfigMgr schema attributes and classes are present; skipping extadsch.exe.'
+                $schemaOk = $true
             }
 
             # Wait for replication convergence before schema extension (multi-DC only)
@@ -3254,19 +3273,28 @@ class WaitForExtendSchemaFile {
                 }
 
                 Write-Status "Running extadsch.exe (attempt $attempt/$maxAttempts): $extExe"
-                $extOutput = & $extExe 2>&1
+                $extOutput = @()
+                $extExitCode = $null
+                $previousPreference = Get-Variable -Name ErrorActionPreference -ValueOnly
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    $extOutput = & $extExe 2>&1
+                    $extExitCode = $LASTEXITCODE
+                }
+                finally { $ErrorActionPreference = $previousPreference }
                 Start-Sleep -Seconds 2
+                Write-Status "extadsch.exe exited with code $extExitCode; verifying the required schema objects."
 
                 # Parse ExtADSch.log for success/failure
                 if (Test-Path $logFile) {
                     $logContent = Get-Content $logFile -Raw
                     if ($logContent -match 'Successfully extended the Active Directory schema') {
-                        Write-Status "Schema extension succeeded (attempt $attempt)"
-                        $schemaOk = $true
-                        break
+                        Write-Status "extadsch.exe reported success (attempt $attempt); independent directory verification is required."
                     }
-                    $failLines = ($logContent -split "`r?`n") | Where-Object { $_ -match 'Failed|Error code' } | Select-Object -First 5
-                    Write-Status "Schema extension failed (attempt $attempt): $($failLines -join ' | ')"
+                    else {
+                        $failLines = ($logContent -split "`r?`n") | Where-Object { $_ -match 'Failed|Error code' } | Select-Object -First 5
+                        Write-Status "Schema extension failed (attempt $attempt): $($failLines -join ' | ')"
+                    }
                 }
                 else {
                     # extadsch.exe ran but didn't produce a log -- likely a
@@ -3279,6 +3307,13 @@ class WaitForExtendSchemaFile {
                     Write-Status "Schema extension (attempt $attempt): extadsch.exe produced no log at $logFile -- check C:\ filesystem permissions. Console: $consoleOut"
                 }
 
+                $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+                if ($schemaState.Complete) {
+                    Write-Status "Schema extension independently verified (attempt $attempt)."
+                    $schemaOk = $true
+                    break
+                }
+                Write-Status "Required schema objects are still missing: attributes=[$($schemaState.MissingAttributes -join ',')]; classes=[$($schemaState.MissingClasses -join ',')]."
                 if ($attempt -lt $maxAttempts) {
                     $delay = 30 * $attempt
                     Write-Status "Retrying schema extension in ${delay}s..."
@@ -3293,41 +3328,9 @@ class WaitForExtendSchemaFile {
                 }
             }
 
-            # Verify all required SMS schema attributes and classes exist.
-            # Catches both fresh extensions and re-runs where extadsch.exe
-            # reports "Failed" but the objects were created by a prior deployment.
-            if (-not $schemaOk -and $schemaNC) {
-                try {
-                    $reqAttrs = @('MS-SMS-Site-Code','mS-SMS-Assignment-Site-Code','MS-SMS-Site-Boundaries',
-                        'MS-SMS-Roaming-Boundaries','MS-SMS-Default-MP','mS-SMS-Device-Management-Point',
-                        'MS-SMS-MP-Name','MS-SMS-MP-Address','mS-SMS-Health-State','mS-SMS-Source-Forest',
-                        'MS-SMS-Ranged-IP-Low','MS-SMS-Ranged-IP-High','mS-SMS-Version','mS-SMS-Capabilities')
-                    $reqClasses = @('MS-SMS-Management-Point','MS-SMS-Server-Locator-Point',
-                        'MS-SMS-Site','MS-SMS-Roaming-Boundary-Range')
-
-                    $found = @(Get-ADObject -SearchBase $schemaNC `
-                        -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction SilentlyContinue |
-                        Select-Object -ExpandProperty Name)
-
-                    $missingA = @($reqAttrs | Where-Object { $found -notcontains $_ })
-                    $missingC = @($reqClasses | Where-Object { $found -notcontains $_ })
-
-                    if ($missingA.Count -eq 0 -and $missingC.Count -eq 0) {
-                        Write-Status "All $($reqAttrs.Count) attributes and $($reqClasses.Count) classes present in schema"
-                        $schemaOk = $true
-                    }
-                    else {
-                        if ($missingA.Count -gt 0) { Write-Status "Missing schema attributes ($($missingA.Count)): $($missingA -join ', ')" }
-                        if ($missingC.Count -gt 0) { Write-Status "Missing schema classes ($($missingC.Count)): $($missingC -join ', ')" }
-                    }
-                }
-                catch {
-                    Write-Status "WARNING: Could not verify schema objects: $($_.Exception.Message)"
-                }
-            }
-
-            if (-not $schemaOk) {
-                Write-Status "WARNING: Schema extension incomplete. AD publishing for ConfigMgr will not work. Check C:\ExtADSch.log on the DC."
+            $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+            if (-not $schemaState.Complete) {
+                throw "ConfigMgr schema extension incomplete after $maxAttempts attempts. Missing attributes=[$($schemaState.MissingAttributes -join ',')]; classes=[$($schemaState.MissingClasses -join ',')]. Check C:\ExtADSch.log on the DC."
             }
         }
         Write-Status "Done Extending Schema"
@@ -3346,12 +3349,12 @@ class WaitForExtendSchemaFile {
             Import-Module ActiveDirectory -ErrorAction Stop
             $schemaNC = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
             if ($schemaNC) {
-                $smsObjs = @(Get-ADObject -SearchBase $schemaNC -Filter "name -like 'MS-SMS-*' -or name -like 'mS-SMS-*'" -ErrorAction Stop)
-                if ($smsObjs.Count -ge 18) {
-                    Write-Status "CM AD schema already extended ($($smsObjs.Count) MS-SMS-* objects present) -- skipping the extadsch.exe media wait/re-run."
+                $schemaState = Get-MemLabsConfigMgrSchemaState -SchemaNamingContext $schemaNC
+                if ($schemaState.Complete) {
+                    Write-Status 'All required ConfigMgr schema attributes and classes are present; skipping the extadsch.exe media wait/re-run.'
                     return $true
                 }
-                Write-Status "CM AD schema not yet extended ($($smsObjs.Count)/18 MS-SMS-* objects) -- will wait for media and run extadsch."
+                Write-Status "CM AD schema is incomplete: attributes=[$($schemaState.MissingAttributes -join ',')]; classes=[$($schemaState.MissingClasses -join ',')]."
             }
         }
         catch {
@@ -8325,36 +8328,139 @@ function Test-ModuleAvailable {
     finally { $global:VerbosePreference = $savedVP }
 }
 
-function Initialize-ModuleAddProxy {
-    # A proxy written to machine.config in Phase 2 is not guaranteed to appear
-    # in the fresh WmiPrvSE AppDomain that hosts a later DSC phase. Phase 3 has
-    # an equivalent in-process bridge; ModuleAdd also runs in Phases 4/5/7 and
-    # must establish it for PackageManagement itself. Return the URI as well so
-    # callers can pass -Proxy explicitly instead of relying only on ambient
-    # WebRequest state.
-    $proxyAddress = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
-    if ([string]::IsNullOrWhiteSpace($proxyAddress)) {
-        try {
-            $winHttp = Get-MemLabsWinHttpDefaultProxy
-            if ($winHttp.Error -eq 0 -and $winHttp.AccessType -eq 3) {
-                $proxyAddress = $winHttp.Proxy
+function Save-DscProxyContext {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Resource,
+        [Parameter(Mandatory)][ValidateSet('Test', 'Set', 'BeforeProxy', 'ProxyReady', 'Failed', 'BeforeSetup')][string]$Stage,
+        [string]$DiagnosticRoot = 'C:\staging\DSC\ProxyEvidence',
+        [AllowEmptyString()][string]$ExpectedProxyAddress
+    )
+
+    $key = [regex]::Replace($Resource, '[^A-Za-z0-9._-]', '_')
+    if ($key.Length -gt 80) { $key = $key.Substring(0, 80) }
+    $temporaryPath = $null
+    try {
+        $safeEndpoint = {
+            param([AllowNull()][string]$Address)
+            if ([string]::IsNullOrWhiteSpace($Address)) { return $null }
+            if ($Address -notmatch '^[a-z][a-z0-9+.-]*://') { $Address = "http://$Address" }
+            $uri = $null
+            if (-not [Uri]::TryCreate($Address, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http', 'https')) {
+                return '[invalid proxy endpoint]'
+            }
+            return $uri.GetComponents([UriComponents]::SchemeAndServer, [UriFormat]::UriEscaped)
+        }
+        if (-not $PSBoundParameters.ContainsKey('ExpectedProxyAddress')) {
+            $ExpectedProxyAddress = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
+        }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $identitySid = $identity.User.Value }
+        finally { $identity.Dispose() }
+        $record = [ordered]@{
+            SchemaVersion = 1
+            CapturedAtUtc = [DateTime]::UtcNow.ToString('o')
+            Resource = $key
+            Stage = $Stage
+            ProcessId = $PID
+            ProcessBitness = [IntPtr]::Size * 8
+            IdentitySid = $identitySid
+            IsSystem = $identitySid -eq 'S-1-5-18'
+            AppDomainId = [AppDomain]::CurrentDomain.Id
+            AppDomainName = [AppDomain]::CurrentDomain.FriendlyName
+            ExpectedEndpoint = (& $safeEndpoint $ExpectedProxyAddress)
+            ProxyType = $null
+            ProxyAddress = $null
+            BypassProxyOnLocal = $null
+            BypassRuleCount = $null
+            ResolutionStatus = 'NotProbedNonStaticProxy'
+            Routes = @()
+            SourceModuleSha256 = $null
+            Note = 'Static process routing only; no HTTP request or native-installer connectivity test'
+        }
+        $moduleFile = $MyInvocation.MyCommand.ScriptBlock.File
+        if ($moduleFile) { $record.SourceModuleSha256 = (Get-FileHash -LiteralPath $moduleFile -Algorithm SHA256 -ErrorAction Stop).Hash }
+        $proxy = [Net.WebRequest]::DefaultWebProxy
+        if ($proxy) { $record.ProxyType = $proxy.GetType().FullName }
+        if ($null -eq $proxy -or ($proxy -is [Net.WebProxy] -and $proxy.Address)) {
+            $record.ResolutionStatus = 'StaticRoutingCaptured'
+            if ($proxy) {
+                $record.ProxyAddress = & $safeEndpoint $proxy.Address.AbsoluteUri
+                $record.BypassProxyOnLocal = $proxy.BypassProxyOnLocal
+                $record.BypassRuleCount = @($proxy.BypassList).Count
+            }
+            foreach ($target in @([Uri]'https://aka.ms/', [Uri]'http://memlabs-proxy-diagnostic/')) {
+                $resolved = if ($proxy) { $proxy.GetProxy($target) } else { $target }
+                $record.Routes += [pscustomobject]@{
+                    Target = $target.AbsoluteUri
+                    ResolvedEndpoint = (& $safeEndpoint $resolved.AbsoluteUri)
+                    Bypassed = $resolved.Equals($target)
+                }
             }
         }
-        catch { }
+        $null = New-Item -ItemType Directory -Path $DiagnosticRoot -Force -ErrorAction Stop
+        $path = Join-Path $DiagnosticRoot "$key-$Stage.json"
+        $temporaryPath = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+        $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temporaryPath -Encoding UTF8 -ErrorAction Stop
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            [IO.File]::Replace($temporaryPath, $path, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($temporaryPath, $path)
+        }
+        return $true
     }
+    catch {
+        Write-Warning "DSC process proxy evidence could not be saved for $key/$Stage ($($_.Exception.GetType().Name))." -WarningAction Continue
+        return $false
+    }
+    finally {
+        try {
+            if ($temporaryPath -and (Test-Path -LiteralPath $temporaryPath)) {
+                Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+            }
+        }
+        catch { Write-Warning "DSC process proxy temporary evidence could not be removed for $key/$Stage." -WarningAction Continue }
+    }
+}
 
-    if ([string]::IsNullOrWhiteSpace($proxyAddress)) { return $null }
-    if ($proxyAddress -notmatch '^https?://') { $proxyAddress = "http://$proxyAddress" }
+function Initialize-ModuleAddProxy {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$ProxyAddress)
 
+    if (-not $PSBoundParameters.ContainsKey('ProxyAddress')) {
+        $ProxyAddress = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
+        if ([string]::IsNullOrWhiteSpace($ProxyAddress)) {
+            try {
+                $winHttp = Get-MemLabsWinHttpDefaultProxy
+            }
+            catch {
+                Write-Status 'ModuleAdd: machine WinHTTP proxy discovery failed.'
+                throw
+            }
+            if ($winHttp.Error -ne 0) {
+                Write-Status "ModuleAdd: machine WinHTTP proxy discovery failed (error $($winHttp.Error))."
+                throw "ModuleAdd could not read the machine WinHTTP proxy (error $($winHttp.Error))."
+            }
+            if ($winHttp.AccessType -eq 3) { $ProxyAddress = $winHttp.Proxy }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($ProxyAddress)) { return $null }
+    $ProxyAddress = $ProxyAddress.Trim()
+    if ($ProxyAddress -notmatch '^[a-z][a-z0-9+.-]*://') { $ProxyAddress = "http://$ProxyAddress" }
+    $proxyUri = $null
+    if (-not [Uri]::TryCreate($ProxyAddress, [UriKind]::Absolute, [ref]$proxyUri) -or $proxyUri.Scheme -notin @('http', 'https')) {
+        Write-Status 'ModuleAdd: configured machine proxy is invalid.'
+        throw 'ModuleAdd requires a valid absolute HTTP(S) proxy endpoint.'
+    }
     try {
-        $proxyUri = [Uri]$proxyAddress
         [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($proxyUri, $true)
-        Write-Verbose "ModuleAdd: using explicit package proxy $proxyUri"
+        Write-Verbose 'ModuleAdd: using the configured package proxy.'
         return $proxyUri
     }
     catch {
-        Write-Verbose "ModuleAdd: configured proxy '$proxyAddress' is not usable: $_"
-        return $null
+        Write-Status 'ModuleAdd: the process package proxy could not be initialized.'
+        throw
     }
 }
 
@@ -8389,8 +8495,14 @@ class ModuleAdd {
         # download resources; establish the same bridge here and also pass the
         # URI explicitly to every network-backed package command.
         $packageProxyParams = @{}
-        $packageProxy = Initialize-ModuleAddProxy
+        $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage BeforeProxy
+        try { $packageProxy = Initialize-ModuleAddProxy }
+        catch {
+            $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage Failed
+            throw
+        }
         if ($packageProxy) { $packageProxyParams.Proxy = $packageProxy }
+        $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage ProxyReady
 
         # Pre-import package modules quietly to prevent DSC verbose log
         # flooding with hundreds of "Importing cmdlet ..." lines.
@@ -8476,7 +8588,12 @@ class ModuleAdd {
             }
         }
 
-        } finally { $global:VerbosePreference = $savedVP }
+        }
+        catch {
+            $null = Save-DscProxyContext -Resource "ModuleAdd.$_moduleName" -Stage Failed
+            throw
+        }
+        finally { $global:VerbosePreference = $savedVP }
 
         # Verify the module is actually usable now and stamp a marker so future
         # Test() calls (a phase re-run, or Phase 4/5/7 which each ModuleAdd
@@ -8494,6 +8611,7 @@ class ModuleAdd {
     [bool] Test() {
 
         $_ModuleName = $this.CheckModuleName
+        $null = Save-DscProxyContext -Resource "ModuleAdd.$_ModuleName" -Stage Test
         write-verbose ('Searching for module:' + $_ModuleName)
 
         # Fast path: a previously-verified install drops a marker file. When the

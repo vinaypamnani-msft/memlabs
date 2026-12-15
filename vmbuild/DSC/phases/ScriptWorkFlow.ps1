@@ -119,6 +119,7 @@ Write-DscStatus "ScriptWorkflow.ps1 called with $ConfigFilePath and $LogPath)"
 
 # Read required items from config json
 $deployConfig = Get-Content $ConfigFilePath | ConvertFrom-Json
+$DomainFullName = $deployConfig.vmOptions.domainName
 $ThisVM = $deployConfig.virtualMachines | where-object { $_.vmName -eq $deployconfig.Parameters.ThisMachineName }
 $CurrentRole = $ThisVM.role
 $configuredPushTargets = @()
@@ -241,6 +242,11 @@ if (Test-Path -Path $ConfigurationFile) {
     $firstRun = $false
     # Immediately reset status so WaitForEvent won't find stale "Completed" from a previous run
     if ($Configuration.ScriptWorkflow -and $Configuration.ScriptWorkflow.Status -eq "Completed") {
+        if ($ThisVM.pkiReconfigure -and $CurrentRole -in @('CAS', 'Primary')) {
+            Invoke-MemLabsConfigMgrPkiConversion -DeployConfig $deployConfig -CurrentVM $ThisVM `
+                -ConfigFilePath $ConfigFilePath -LogPath $LogPath
+        }
+
         $Configuration.ScriptWorkflow.Status = "Running"
         $Configuration.ScriptWorkflow.StartTime = Get-Date -format "yyyy-MM-dd HH:mm:ss"
         Write-ScriptWorkFlowData -Configuration $Configuration -ConfigurationFile $ConfigurationFile
@@ -646,12 +652,14 @@ if ($scenario -eq "Hierarchy") {
     elseif ($CurrentRole -eq "Primary") {
 
         #Install CM and Config
-        if (-not [string]::IsNullOrWhiteSpace($($ThisVM.thisParams.ParentSiteServer))) {
-            Write-DscStatus "$scenario Running InstallPSForHierarchy.ps1"
-            $ScriptFile = Join-Path -Path $PSScriptRoot -ChildPath "InstallPSForHierarchy.ps1"
-            Set-Location $LogPath
-            Invoke-DotSource -Script $ScriptFile -Arguments $ConfigFilePath, $LogPath -Rethrow
+        if ([string]::IsNullOrWhiteSpace("$($ThisVM.thisParams.ParentSiteServer)")) {
+            throw "Hierarchy Primary '$($ThisVM.vmName)' has no resolved ParentSiteServer for parent site '$($ThisVM.parentSiteCode)' (hidden=$($ThisVM.hidden), pkiReconfigure=$($ThisVM.pkiReconfigure)). Refusing to skip Primary setup and continue to console upgrade. Regenerate deployConfig with hierarchy routing for hidden VMs."
         }
+        Write-DscStatus "$scenario Primary setup routing: VM=$($ThisVM.vmName); site=$($ThisVM.siteCode); parentSite=$($ThisVM.parentSiteCode); parentServer=$($ThisVM.thisParams.ParentSiteServer); hidden=$($ThisVM.hidden); pkiReconfigure=$($ThisVM.pkiReconfigure); InstallSCCM=$($Configuration.InstallSCCM.Status)." -NoStatus
+        Write-DscStatus "$scenario Running InstallPSForHierarchy.ps1"
+        $ScriptFile = Join-Path -Path $PSScriptRoot -ChildPath "InstallPSForHierarchy.ps1"
+        Set-Location $LogPath
+        Invoke-DotSource -Script $ScriptFile -Arguments $ConfigFilePath, $LogPath -Rethrow
 
         Write-DscStatus "$scenario Primary Running Upgrade-Console.ps1"
         $ScriptFile = Join-Path -Path $PSScriptRoot -ChildPath "Upgrade-Console.ps1"
@@ -1266,28 +1274,95 @@ if ($ThisVM.role -ne "CAS") {
         #     LSASS/Schannel trusted-issuer cache, which iisreset alone does not),
         #   - the local site-server MP: iisreset + CcmExec restart (we run inside
         #     this box's ScriptWorkflow task and cannot reboot ourselves).
-        # Gated by $needCertPulse (only when push targets aren't yet Client=1 -- if
-        # every target already installed, the MP already negotiated certs fine) and
-        # a one-shot flag so retries / -StartPhase re-runs don't re-bounce.
+        # A PKI conversion needs this even when every client already reports Client=1:
+        # those clients were installed over HTTP. Conversion uses a per-run flag so
+        # an old successful build cannot suppress the required TLS refresh.
+        $requiresTlsRefresh = $needCertPulse -or $ThisVM.pkiReconfigure -eq $true
         $mpBounceFlag = Join-Path -Path $LogPath -ChildPath "MPCertNegotiationBounce.flag"
-        if ($needCertPulse -and -not (Test-Path $mpBounceFlag)) {
+        if ($ThisVM.pkiReconfigure -and $ScriptWorkflowRunId) {
+            $mpBounceFlag = Join-Path -Path $LogPath -ChildPath "MPCertNegotiationBounce.$ScriptWorkflowRunId.flag"
+        }
+        if ($requiresTlsRefresh -and -not (Test-Path $mpBounceFlag)) {
             $siteMPs = @()
             try {
-                $siteMPs = @($deployConfig.virtualMachines | Where-Object { $_.installMP -and $_.siteCode -eq $ThisVM.siteCode })
+                $mpProviderSiteCode = "$($ThisVM.siteCode)"
+                if ($mpProviderSiteCode -notmatch '^[A-Za-z0-9]{3}$' -or
+                    [string]::IsNullOrWhiteSpace("$DomainFullName")) {
+                    throw "MP TLS discovery requires a measured provider site and domain: site='$mpProviderSiteCode', domain='$DomainFullName'."
+                }
+                $mpPreviousContext = 'previousDrive=<unmeasured>; previousProvider=<unmeasured>'
+                try {
+                    $mpPreviousLocation = Get-Location
+                    $mpPreviousContext = "previousDrive=$($mpPreviousLocation.Drive.Name); previousProvider=$($mpPreviousLocation.Provider.Name)"
+                }
+                catch { Write-DscStatus "MP TLS bounce: previous drive context is unavailable; reconnecting explicitly. $($_.Exception.Message)" -Warning }
+                $mpProvider = Get-SMSProvider -SiteCode $mpProviderSiteCode
+                if ([string]::IsNullOrWhiteSpace("$($mpProvider.FQDN)")) {
+                    throw "MP TLS discovery could not resolve the provider for site '$mpProviderSiteCode'."
+                }
+                $mpConnected = Set-CMSiteProvider -SiteCode $mpProviderSiteCode -ProviderFQDN $mpProvider.FQDN
+                if ($mpConnected -isnot [bool] -or -not $mpConnected) {
+                    throw "MP TLS discovery could not initialize site '$mpProviderSiteCode' on '$($mpProvider.FQDN)'."
+                }
+                # Child scripts can leave the location bound to an expired local drive instance.
+                Set-Location "$($mpProviderSiteCode):\" -ErrorAction Stop
+                $mpActiveLocation = Get-Location
+                if ($mpActiveLocation.Provider.Name -ne 'CMSite' -or $mpActiveLocation.Drive.Name -ine $mpProviderSiteCode) {
+                    throw "MP TLS discovery did not enter the CMSite drive for '$mpProviderSiteCode'."
+                }
+                Write-DscStatus "MP TLS bounce: CMSite context providerSite=$mpProviderSiteCode; provider=$($mpProvider.FQDN); $mpPreviousContext; activeDrive=$($mpActiveLocation.Drive.Name); activeProvider=$($mpActiveLocation.Provider.Name)." -NoStatus
+                $mpSiteCodes = @($ThisVM.siteCode)
+                if ($ThisVM.pkiReconfigure) {
+                    $mpSiteCodes += @($deployConfig.virtualMachines | Where-Object {
+                            $_.role -eq 'Secondary' -and $_.parentSiteCode -eq $ThisVM.siteCode -and $_.pkiReconfigure -and
+                            (-not $_.domain -or $_.domain -ieq $DomainFullName)
+                        } | ForEach-Object { $_.siteCode })
+                }
+                foreach ($candidate in $deployConfig.virtualMachines | Where-Object {
+                        $_.siteCode -in $mpSiteCodes -and (-not $_.domain -or $_.domain -ieq $DomainFullName)
+                    }) {
+                    if ($candidate.installMP) { $siteMPs += $candidate }
+                    elseif ($ThisVM.pkiReconfigure -and $candidate.role -in @('Primary', 'Secondary')) {
+                        if ([string]::IsNullOrWhiteSpace("$($candidate.vmName)") -or
+                            "$($candidate.siteCode)" -notmatch '^[A-Za-z0-9]{3}$') {
+                            throw 'MP TLS discovery encountered a site-server candidate with missing name/site metadata.'
+                        }
+                        Write-DscStatus "MP TLS bounce: probing implicit MP host=$($candidate.vmName).$DomainFullName; querySite=$($candidate.siteCode); providerSite=$mpProviderSiteCode." -NoStatus
+                        $mpConfiguration = @(Get-CMManagementPoint -SiteSystemServerName "$($candidate.vmName).$DomainFullName" `
+                            -SiteCode $candidate.siteCode -ErrorAction Stop)
+                        if ($mpConfiguration.Count -gt 1) {
+                            throw "MP TLS discovery returned $($mpConfiguration.Count) configurations for '$($candidate.vmName)' in '$($candidate.siteCode)'."
+                        }
+                        if ($mpConfiguration.Count -eq 1) { $siteMPs += $candidate }
+                    }
+                }
             }
             catch {
+                if ($ThisVM.pkiReconfigure) { throw }
                 Write-DscStatus "MP TLS bounce: failed to enumerate MPs ($($_.Exception.Message)); skipping" -Warning
                 $siteMPs = @()
             }
             if ($siteMPs.Count -gt 0) {
-                Write-DscStatus "MP TLS bounce: refreshing client-cert negotiation on $($siteMPs.Count) MP(s) in site $($ThisVM.siteCode) before client push"
+                Write-DscStatus "MP TLS bounce: refreshing client-cert negotiation on $($siteMPs.Count) MP(s) in site $($ThisVM.siteCode) before HTTPS validation/client push"
                 foreach ($mp in $siteMPs) {
                     if ($mp.vmName -eq $ThisVM.vmName) {
                         # Local site-server MP -- cannot reboot mid-workflow.
                         Write-DscStatus "MP TLS bounce: local iisreset + CcmExec restart on $($mp.vmName)"
-                        try { & iisreset.exe /restart | Out-Null }
-                        catch { Write-DscStatus "MP TLS bounce: iisreset on $($mp.vmName) failed: $($_.Exception.Message)" -Warning }
-                        try { Restart-Service -Name CcmExec -Force -ErrorAction SilentlyContinue } catch {}
+                        try {
+                            & iisreset.exe /restart | Out-Null
+                            if ($ThisVM.pkiReconfigure -and $LASTEXITCODE -ne 0) {
+                                throw "iisreset failed with exit code $LASTEXITCODE."
+                            }
+                        }
+                        catch {
+                            if ($ThisVM.pkiReconfigure) { throw }
+                            Write-DscStatus "MP TLS bounce: iisreset on $($mp.vmName) failed: $($_.Exception.Message)" -Warning
+                        }
+                        try {
+                            if ($ThisVM.pkiReconfigure) { Restart-Service -Name CcmExec -Force -ErrorAction Stop }
+                            else { Restart-Service -Name CcmExec -Force -ErrorAction SilentlyContinue }
+                        }
+                        catch { if ($ThisVM.pkiReconfigure) { throw } }
                         continue
                     }
                     # Remote MP -- full reboot to clear stale TLS state.
@@ -1296,6 +1371,7 @@ if ($ThisVM.role -ne "CAS") {
                         Restart-Computer -ComputerName $mp.vmName -Force -ErrorAction Stop
                     }
                     catch {
+                        if ($ThisVM.pkiReconfigure) { throw }
                         Write-DscStatus "MP TLS bounce: reboot of $($mp.vmName) failed ($($_.Exception.Message)); skipping" -Warning
                         continue
                     }
@@ -1316,11 +1392,13 @@ if ($ThisVM.role -ne "CAS") {
                         Start-Sleep -Seconds 30
                     }
                     if (-not $mpHealthy) {
+                        if ($ThisVM.pkiReconfigure) { throw "MP TLS refresh did not restore W3SVC on '$($mp.vmName)'." }
                         Write-DscStatus "MP TLS bounce: $($mp.vmName) not confirmed healthy after reboot; the bounded pre-push health check still must pass" -Warning
                     }
                 }
             }
-            try { Set-Content -Path $mpBounceFlag -Value "bounced $(Get-Date -Format s)" -Force -Encoding ASCII } catch {}
+            try { Set-Content -Path $mpBounceFlag -Value "bounced $(Get-Date -Format s)" -Force -Encoding ASCII -ErrorAction Stop }
+            catch { if ($ThisVM.pkiReconfigure) { throw } }
         }
 
         # The one-shot TLS bounce flag survives later phase reruns, and W3SVC can
@@ -1329,7 +1407,7 @@ if ($ThisVM.role -ne "CAS") {
         # If unhealthy, reset the shared WAS/W3SVC listener stack once and retry.
         # Do not launch client push into a known-broken MP: ccmsetup otherwise
         # parks every target in an HTTP 503 retry loop for ten minutes at a time.
-        if ($needCertPulse) {
+        if ($requiresTlsRefresh) {
             $probeMpEndpoint = {
                 param([string]$PoolName)
                 try { Import-Module WebAdministration -ErrorAction Stop | Out-Null }
@@ -1466,7 +1544,10 @@ if ($ThisVM.role -ne "CAS") {
                 catch { return "RESET-FAILED|$($_.Exception.Message)" }
             }
 
-            $siteMPsForHealth = @($deployConfig.virtualMachines | Where-Object { $_.installMP -and $_.siteCode -eq $ThisVM.siteCode })
+            $siteMPsForHealth = @($deployConfig.virtualMachines | Where-Object {
+                    $_.installMP -and $_.siteCode -eq $ThisVM.siteCode -and
+                    (-not $_.domain -or $_.domain -ieq $DomainFullName)
+                })
             foreach ($mp in $siteMPsForHealth) {
                 $endpointHealthy = $false
                 $lastHealth = 'UNHEALTHY|not probed'

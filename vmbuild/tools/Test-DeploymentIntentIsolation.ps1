@@ -124,6 +124,24 @@ foreach ($name in @('Test-MemLabsWorkflowContextOnlyVM', 'Get-MemLabsWorkflowReq
     . (Import-TestFunction $workflowAst $name)
 }
 & {
+    $context = [pscustomobject]@{ vmName = 'CONTEXT'; hidden = $true }
+    $validation = [pscustomobject]@{ vmName = 'READONLY'; hidden = $true; phase11Validate = $true }
+    $conversion = [pscustomobject]@{ vmName = 'PKI'; hidden = $true; pkiReconfigure = $true }
+    $fixture = [pscustomobject]@{ virtualMachines = @($context, $validation, $conversion) }
+    Assert-True ((@(Get-MemLabsRequestedDeploymentVMs -DeployConfig $fixture).vmName -join ',') -eq 'PKI' -and
+        (@(Get-MemLabsWorkflowRequestedVMs -DeployConfig $fixture).vmName -join ',') -eq 'PKI') `
+        'Host and guest intent disagree about explicit PKI conversion or read-only dependency context.'
+    foreach ($phase in @(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)) {
+        Assert-True (-not (Test-MemLabsIncludeHiddenVmForPhase -Vm $validation -Phase $phase)) `
+            "Read-only validation unexpectedly authorized Phase $phase mutation."
+    }
+    Assert-True ((Test-MemLabsIncludeHiddenVmForPhase -Vm $validation -Phase 11) -and
+        (Test-MemLabsIncludeHiddenVmForPhase -Vm $conversion -Phase 3) -and
+        -not (Test-MemLabsIncludeHiddenVmForPhase -Vm $conversion -Phase 1) -and
+        -not (Test-MemLabsIncludeHiddenVmForPhase -Vm $conversion -Phase 10)) `
+        'PKI conversion or read-only validation bypassed hidden-VM rebuild and maintenance protection.'
+}
+& {
     $old = [pscustomobject]@{
         vmName = 'OLD-ROLES'; role = 'SiteSystem'; siteCode = 'PRI'; hidden = $true
         installDP = $true; installMP = $true; installRP = $true; installSUP = $true; InstallSMSProv = $true
@@ -595,6 +613,8 @@ Assert-True (-not (Select-MemLabsPhaseConfigurationData -ConfigurationData (@{
 }
 & {
     . (Import-TestFunction $configAst 'Add-ExistingVMToDeployConfig')
+    . (Import-TestFunction $configAst 'Resolve-ConfigVmReference')
+    . (Import-TestFunction $configAst 'Update-ConfigVmReferences')
     function Get-List { param($Type); return [pscustomobject]@{ vmName = 'OFF1'; state = 'Off' } }
     function Get-VMNote { param($VMName); return [pscustomobject]@{ vmName = 'OFF1'; role = 'Primary' } }
     function ConvertFrom-MemLabsVmNoteScalar { param($Value); return $Value }

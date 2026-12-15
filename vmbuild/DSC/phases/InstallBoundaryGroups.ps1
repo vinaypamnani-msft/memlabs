@@ -579,13 +579,6 @@ $ensureClientPkgCoverageCore = {
         $fqdnOf = [scriptblock]::Create($fqdnOf)
         Set-Item -Path Function:\Test-MemLabsLocalComputerName `
             -Value ([scriptblock]::Create($localComputerNameFunction))
-        if ($ReplicationSites.Count -gt 0) {
-            Import-Module -Name $configurationManagerModulePath -ErrorAction Stop
-            if (-not (Get-PSDrive -Name $SiteCode -PSProvider CMSite -ErrorAction SilentlyContinue)) {
-                $null = New-PSDrive -Name $SiteCode -PSProvider CMSite -Root $siteProviderHost -ErrorAction Stop
-            }
-            Set-Location "$($SiteCode):"
-        }
         try {
             $capturedAt = [DateTime]::UtcNow
             $errors = [System.Collections.Generic.List[string]]::new()
@@ -646,7 +639,22 @@ $ensureClientPkgCoverageCore = {
             $linkRows = [System.Collections.Generic.List[object]]::new()
             foreach ($site in @($ReplicationSites | Where-Object { $_ } | Select-Object -Unique)) {
                 try {
-                    $link = Get-CMDatabaseReplicationStatus -Site2 $site -ErrorAction Stop
+                    if ($site -notmatch '^[A-Za-z0-9]{3}$') { throw "Invalid replication site identity '$site'." }
+                    $links = @(Get-CimInstance -Namespace $ns -ClassName SMS_ReplicationLinkSummary `
+                        -Filter "Site2='$site'" -Property @('Site2', 'LinkStatus', 'Site1ToSite2GlobalState',
+                            'Site2ToSite1GlobalState', 'Site1ToSite2SiteState', 'Site2ToSite1SiteState') `
+                        -OperationTimeoutSec 10 -ErrorAction Stop)
+                    if ($links.Count -ne 1 -or $links[0].Site2 -ine $site) {
+                        throw "Expected one replication summary for '$site'; received $($links.Count)."
+                    }
+                    $link = $links[0]
+                    foreach ($stateProperty in @('LinkStatus', 'Site1ToSite2GlobalState', 'Site2ToSite1GlobalState',
+                            'Site1ToSite2SiteState', 'Site2ToSite1SiteState')) {
+                        $stateNumber = 0
+                        if (-not [int]::TryParse("$($link.$stateProperty)", [ref]$stateNumber)) {
+                            throw "Replication summary '$site' omitted a numeric $stateProperty."
+                        }
+                    }
                     $linkRows.Add([ordered]@{
                             Site                     = $site
                             LinkStatus               = $link.LinkStatus
@@ -823,12 +831,6 @@ $ensureClientPkgCoverageCore = {
                 ThisVM                    = $ThisVM
                 DomainFullName            = $DomainFullName
                 clientPackageDiagCredential = $clientPackageDiagCredential
-            }
-            if ($ReplicationSites.Count -gt 0) {
-                $module = Get-Module -Name ConfigurationManager | Select-Object -First 1
-                if (-not $module) { throw 'The ConfigurationManager module is not loaded for replication diagnostics.' }
-                $variables.configurationManagerModulePath = $module.Path
-                $variables.siteProviderHost = (Get-PSDrive -Name $SiteCode -PSProvider CMSite -ErrorAction Stop).Root
             }
             $parameters = @{
                 Trigger            = $Trigger

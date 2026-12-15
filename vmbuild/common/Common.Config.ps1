@@ -196,6 +196,75 @@ function Get-ConfigCmOptions {
     return $null
 }
 
+function Get-ExistingConfigMgrPkiConversionTargets {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [object] $Config,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $ExistingVMs
+    )
+
+    $domainName = "$($Config.vmOptions.domainName)"
+    $domainVMs = @($ExistingVMs | Where-Object { "$($_.domain)" -ieq $domainName })
+    $topSites = @($domainVMs | Where-Object {
+            $_.role -in @('CAS', 'Primary') -and -not $_.parentSiteCode -and $_.siteCode
+        })
+    if ($topSites.Count -eq 0) { return }
+
+    $configuredSites = @($Config.virtualMachines | Where-Object {
+            $_.role -in @('CAS', 'Primary', 'Secondary', 'PassiveSite', 'SiteSystem', 'WSUS') -and $_.siteCode
+        })
+    $requestedTops = @()
+    foreach ($site in $configuredSites | Where-Object {
+            $_.role -in @('CAS', 'Primary') -and -not $_.parentSiteCode
+        }) {
+        $options = if ($site.cmOptions) { $site.cmOptions } else { $Config.cmOptions }
+        if ($options.UsePKI -ne $true) { continue }
+        $matches = @($topSites | Where-Object { "$($_.siteCode)" -ieq "$($site.siteCode)" })
+        if ($matches.Count -gt 1) {
+            throw "Cannot scope ConfigMgr PKI conversion: site '$($site.siteCode)' has multiple top-level owners in '$domainName'."
+        }
+        $requestedTops += $matches
+    }
+    if ($configuredSites.Count -eq 0 -and $Config.cmOptions.UsePKI -eq $true) {
+        if ($topSites.Count -ne 1) {
+            throw "Cannot scope ConfigMgr PKI conversion in '$domainName': select a top-level site explicitly when multiple hierarchies exist."
+        }
+        $requestedTops = $topSites
+    }
+
+    $targets = @{}
+    foreach ($top in $requestedTops) {
+        $siteCodes = @{}
+        $siteCodes["$($top.siteCode)"] = $true
+        do {
+            $added = $false
+            foreach ($site in $domainVMs) {
+                if ($site.siteCode -and $site.parentSiteCode -and
+                    $siteCodes.ContainsKey("$($site.parentSiteCode)") -and
+                    -not $siteCodes.ContainsKey("$($site.siteCode)")) {
+                    $siteCodes["$($site.siteCode)"] = $true
+                    $added = $true
+                }
+            }
+        } while ($added)
+
+        foreach ($vm in $domainVMs) {
+            $siteCode = "$($vm.siteCode)"
+            $clientTarget = ConvertFrom-MemLabsVmNoteScalar -Value $vm.pushClient
+            if (-not $siteCode -and $clientTarget -is [string]) { $siteCode = "$clientTarget".Trim() }
+            $isRoleHost = $vm.role -in @('CAS', 'Primary', 'Secondary', 'PassiveSite', 'SiteSystem', 'WSUS') -or
+                $vm.installMP -or $vm.installDP -or $vm.installSUP -or $vm.installRP
+            $isMember = $vm.role -in @('DomainMember', 'SQLAO')
+            if (($siteCodes.ContainsKey($siteCode) -and ($isRoleHost -or $isMember)) -or
+                ($topSites.Count -eq 1 -and $isMember -and -not $siteCode)) {
+                if (-not $vm.vmName) { throw "ConfigMgr PKI conversion in '$domainName' contains an unnamed VM." }
+                $targets["$($vm.vmName)"] = $vm
+            }
+        }
+    }
+    foreach ($name in @($targets.Keys | Sort-Object)) { $targets[$name] }
+}
+
 function Sync-ExistingHierarchyOptionsToDeployConfig {
     [CmdletBinding()]
     param (
@@ -277,6 +346,10 @@ function Sync-ExistingHierarchyOptionsToDeployConfig {
         }
         if ($recoveredFromBackup) {
             Write-Log "Read authoritative ConfigMgr options from '$($topSite.vmName)' deployConfig backup without changing its VM note." -Verbose
+        }
+        if ($hierarchy.MatchingConfigVms | Where-Object { $_.pkiReconfigure -eq $true }) {
+            $authoritativeCm = $authoritativeCm | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json
+            $authoritativeCm | Add-Member -MemberType NoteProperty -Name 'UsePKI' -Value $true -Force
         }
         $hierarchy.CmOptions = $authoritativeCm
     }
@@ -479,7 +552,7 @@ function Set-AddToExistingCmOptionsOnHiddenSiteRole {
     )
 
     $siteRoles = @('CAS', 'Primary', 'Secondary', 'PassiveSite', 'SiteSystem')
-    if (-not $Config.cmOptions -or -not $VM.hidden -or $VM.role -notin $siteRoles) { return }
+    if (-not $Config.cmOptions -or -not $VM.hidden -or $VM.role -notin $siteRoles -or $VM.pkiReconfigure -eq $true) { return }
     $owner = Get-AddToExistingCmOptionsOwner -Config $Config
     if (-not $owner -or -not (Test-CmOptionsOwnerContainsVM -Config $Config -Owner $owner -VM $VM)) { return }
 
@@ -889,6 +962,37 @@ function Remove-VmNamePrefix {
     if ([string]::IsNullOrEmpty($Name)) { return $Name }
     if ([string]::IsNullOrEmpty($Prefix)) { return $Name }
     return $Name.Replace($Prefix, "")
+}
+
+function Update-ConfigVmReferences {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$VM,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$KnownVMs,
+        [string]$DomainName,
+        [string]$Prefix
+    )
+
+    $vmDomain = if ($VM.domain) { "$($VM.domain)" } else { $DomainName }
+    $candidateNames = @($KnownVMs | Where-Object {
+            $candidateDomain = if ($_.domain) { "$($_.domain)" } else { $DomainName }
+            $candidateDomain -ieq $vmDomain
+        } | ForEach-Object { $_.vmName })
+    if ($vmDomain -ine $DomainName) { $Prefix = '' }
+    foreach ($name in @('remoteSQLVM', 'replicaSqlServerVM', 'wsusDataBaseServer',
+            'OtherNode', 'fileServerVM', 'pullDPSourceDP', 'PatchMyPCFileServer', 'remoteContentLibVM')) {
+        $property = $VM.PSObject.Properties[$name]
+        if (-not $property -or -not $property.Value) { continue }
+        if ($name -eq 'wsusDataBaseServer' -and $property.Value -eq 'WID') { continue }
+        $resolved = Resolve-ConfigVmReference -VmReference $property.Value -VmNames $candidateNames -Prefix $Prefix
+        if ($candidateNames -notcontains $resolved) {
+            Write-Log "[ConfigRefs] Unresolved '$name' for '$($VM.vmName)': reference='$resolved', domain='$vmDomain', prefix='$Prefix', knownVmCount=$($candidateNames.Count). Required dependency hydration must verify this reference." -LogOnly
+        }
+        if ($resolved -cne "$($property.Value)") {
+            Write-Log "Resolved dependency '$name' for '$($VM.vmName)': '$($property.Value)' -> '$resolved'." -LogOnly
+            $property.Value = $resolved
+        }
+    }
 }
 
 function Get-UserConfiguration {
@@ -1631,17 +1735,88 @@ function New-DeployConfig {
         [object] $configObject
     )
     try {
+        $existingDomainVMs = @()
+        if ($configObject.vmOptions.domainName -eq 'AUTO') {
+            $domains = Get-ValidDomainNames
+            if (-not $domains -or $domains.Count -eq 0) {
+                throw 'Cannot resolve AUTO domain/prefix: no domain candidates were returned.'
+            }
+            $domainEntry = $domains.Keys | Sort-Object { $_.Length } | Select-Object -First 1
+            $configObject.vmOptions.domainName = $domainEntry
+            $configObject.vmOptions.prefix = $domains[$domainEntry]
+        }
 
         # Existing ConfigMgr hierarchy settings are authoritative for add-to-existing.
         # Static follow-on fixtures can carry newer/default cmOptions, but child sites
         # cannot independently change their hierarchy's version or HTTPS mode.
         if ($Common -and -not $Common.InJob -and $configObject.vmOptions.domainName) {
+            $pkiStage = 'Reading existing-domain inventory'
             try {
-                $existingDomainVMs = @(Get-List -Type VM -DomainName $configObject.vmOptions.domainName)
+                $pkiRequested = $configObject.cmOptions.UsePKI -eq $true -or
+                    @($configObject.virtualMachines | Where-Object { $_.cmOptions.UsePKI -eq $true }).Count -gt 0
+                $existingDomainVMs = @(Get-List -Type VM -DomainName $configObject.vmOptions.domainName -FailOnError:$pkiRequested)
+                $pkiStage = 'Selecting existing PKI conversion targets'
+                $pkiTargets = @(Get-ExistingConfigMgrPkiConversionTargets -Config $configObject -ExistingVMs $existingDomainVMs)
+                foreach ($target in $pkiTargets) {
+                    $pkiStage = "Hydrating PKI target '$($target.vmName)'"
+                    $matches = @($configObject.virtualMachines | Where-Object {
+                            $_.vmName -ieq $target.vmName -or
+                            "$($configObject.vmOptions.prefix)$($_.vmName)" -ieq $target.vmName
+                        })
+                    if ($matches.Count -gt 1) { throw "ConfigMgr PKI conversion contains duplicate VM '$($target.vmName)'." }
+                    if ($matches.Count -eq 0) {
+                        Add-ExistingVMToDeployConfig -vmName $target.vmName -configToModify $configObject -PkiReconfigure
+                        $matches = @($configObject.virtualMachines | Where-Object { $_.vmName -ieq $target.vmName })
+                    }
+                    if ($matches.Count -ne 1) { throw "Could not include '$($target.vmName)' in ConfigMgr PKI conversion." }
+                    $conversionVm = $matches[0]
+                    if ($conversionVm.domain -and "$($conversionVm.domain)" -ine "$($target.domain)") {
+                        throw "PKI conversion domain conflict for '$($target.vmName)': configuration='$($conversionVm.domain)', inventory='$($target.domain)'."
+                    }
+                    if ("$($conversionVm.role)" -ine "$($target.role)" -and
+                        (ConvertFrom-MemLabsVmNoteScalar -Value $conversionVm.ExistingVM) -ne $true) {
+                        throw "PKI conversion role conflict for '$($target.vmName)': configuration='$($conversionVm.role)', inventory='$($target.role)'. Stage an explicit existing-VM mutation instead."
+                    }
+                    if ($conversionVm.role -eq 'SQLAO') {
+                        foreach ($propertyName in @('ClusterName', 'AlwaysOnListenerName', 'ClusterIPAddress', 'AGIPAddress')) {
+                            $deployedProperty = $target.PSObject.Properties[$propertyName]
+                            if ($deployedProperty -and -not [string]::IsNullOrWhiteSpace("$($deployedProperty.Value)") -and
+                                "$($conversionVm.$propertyName)" -cne "$($deployedProperty.Value)") {
+                                Write-Log "[ConfigPKI] '$($target.vmName)' retaining deployed $propertyName='$($deployedProperty.Value)' rather than saved-template value '$($conversionVm.$propertyName)'." -LogOnly
+                                $conversionVm | Add-Member NoteProperty $propertyName $deployedProperty.Value -Force
+                            }
+                        }
+                    }
+                    $conversionVm.vmName = $target.vmName
+                    $conversionVm | Add-Member -MemberType NoteProperty -Name 'hidden' -Value $true -Force
+                    $conversionVm | Add-Member -MemberType NoteProperty -Name 'pkiReconfigure' -Value $true -Force
+                    $conversionVm | Add-Member -MemberType NoteProperty -Name 'phase11Validate' -Value $true -Force
+                    $conversionVm.PSObject.Properties.Remove('cmOptions')
+                }
+                if ($pkiTargets.Count -gt 0 -and
+                    -not ($configObject.virtualMachines | Where-Object { $_.InstallCA })) {
+                    $pkiStage = 'Resolving the existing issuing CA'
+                    $caReference = "$($configObject.pkiOptions.IssuingCAVM)"
+                    $existingCAs = @($existingDomainVMs | Where-Object {
+                            ($caReference -and ($_.vmName -ieq $caReference -or
+                                $_.vmName -ieq "$($configObject.vmOptions.prefix)$caReference")) -or
+                            (-not $caReference -and $_.InstallCA -and $_.role -ne 'StandaloneRootCA')
+                        })
+                    if ($existingCAs.Count -ne 1) {
+                        throw 'ConfigMgr PKI conversion requires exactly one selected issuing CA.'
+                    }
+                    Add-ExistingVMToDeployConfig -vmName $existingCAs[0].vmName -configToModify $configObject -PkiReconfigure
+                    $issuingCA = $configObject.virtualMachines | Where-Object { $_.vmName -ieq $existingCAs[0].vmName }
+                    if (-not $issuingCA) { throw 'Could not include the issuing CA in ConfigMgr PKI conversion.' }
+                    $issuingCA | Add-Member -MemberType NoteProperty -Name 'InstallCA' -Value $true -Force
+                    $issuingCA | Add-Member -MemberType NoteProperty -Name 'UseOfflineRoot' -Value ([bool]$configObject.pkiOptions.UseOfflineRoot) -Force
+                }
+                $pkiStage = 'Reconciling existing hierarchy options'
                 $null = Sync-ExistingHierarchyOptionsToDeployConfig -Config $configObject -ExistingVMs $existingDomainVMs
             }
             catch {
-                throw "New-DeployConfig: existing ConfigMgr option recovery failed closed. $($_.Exception.Message)"
+                Write-Log "[ConfigPKI] Failed at '$pkiStage': domain='$($configObject.vmOptions.domainName)', prefix='$($configObject.vmOptions.prefix)', inventoryVmCount=$($existingDomainVMs.Count). $($_.ScriptStackTrace)" -LogOnly
+                throw "New-DeployConfig: existing ConfigMgr option recovery failed closed at '$pkiStage'. $($_.Exception.Message)"
             }
         }
 
@@ -1663,15 +1838,6 @@ function New-DeployConfig {
         # mirror for legacy reads; new/updated DSC phases prefer $ThisVM.cmOptions.
         Set-VmCmOptionsResolved -Config $configObject
 
-        if ($null -ne ($configObject.vmOptions.domainName)) { 
-            if (($configObject.vmOptions.domainName) -eq "AUTO") {
-                $domains = (Get-ValidDomainNames)
-                $domainEntry = ($domains.Keys | sort-object { $_.Length } | Select-Object -first 1)
-                $domainPrefix = $domains[$domainEntry] 
-                $configObject.vmOptions.domainName = $domainEntry
-                $configObject.vmOptions.prefix = $domainPrefix
-            }
-        }
         if ($null -ne ($configObject.vmOptions.network)) { 
             if (($configObject.vmOptions.network) -eq "AUTO") {                
                 $configObject.vmOptions.network = (Get-ValidSubnets)[0]                
@@ -1778,6 +1944,12 @@ function New-DeployConfig {
             }
         }
 
+        $knownReferenceVms = @($virtualMachines) + @($existingDomainVMs)
+        foreach ($item in @($virtualMachines | Where-Object hidden)) {
+            Update-ConfigVmReferences -VM $item -KnownVMs $knownReferenceVms `
+                -DomainName $configObject.vmOptions.domainName -Prefix $configObject.vmOptions.prefix
+        }
+
         # Add prefix to pkiOptions VM references
         if ($configObject.pkiOptions) {
             $knownVmNames = @($virtualMachines | ForEach-Object { $_.vmName })
@@ -1868,33 +2040,73 @@ function Add-RemoteSQLVMToDeployConfig {
         [Parameter(Mandatory = $true, HelpMessage = "DeployConfig")]
         [object] $configToModify,
         [Parameter(Mandatory = $false, HelpMessage = "Should this be added as hidden?")]
-        [bool] $hidden = $true
+        [bool] $hidden = $true,
+        [string] $DomainName
     )
     Write-Log -Verbose "Adding Hidden SQL to config $vmName"
-    $remoteSQLVM = $configToModify.virtualMachines |
-        Where-Object { $_.vmName -ieq $vmName } |
-        Select-Object -First 1
-    if (-not $remoteSQLVM) {
-        Add-ExistingVMToDeployConfig -vmName $vmName -configToModify $configToModify -hidden:$hidden
-        $remoteSQLVM = $configToModify.virtualMachines |
-            Where-Object { $_.vmName -ieq $vmName } |
-            Select-Object -First 1
+    $requestedName = $vmName
+    $lookupDomain = if ($DomainName) { $DomainName } else { "$($configToModify.vmOptions.domainName)" }
+    $lookupPrefix = if ($lookupDomain -ieq "$($configToModify.vmOptions.domainName)") { "$($configToModify.vmOptions.prefix)" } else { '' }
+    $remoteSqlMatches = @($configToModify.virtualMachines | Where-Object { $_.vmName -ieq $vmName })
+    if ($remoteSqlMatches.Count -gt 1) {
+        throw "SQL dependency '$vmName' has $($remoteSqlMatches.Count) deployConfig entries; refusing an ambiguous target."
     }
-    if (-not $remoteSQLVM) {
-        $remoteSQLVM = Get-VMFromList2 -deployConfig $configToModify -vmName $vmName -SmartUpdate:$true -Global:$true
+    if ($remoteSqlMatches.Count -eq 0) {
+        $inventory = @(Get-List -Type VM -FailOnError)
+        $domainInventory = @($inventory | Where-Object { "$($_.domain)" -ieq $lookupDomain })
+        if (-not $lookupPrefix) {
+            $prefixes = @($domainInventory | ForEach-Object { $_.prefix } | Where-Object { $_ } | Select-Object -Unique)
+            if ($prefixes.Count -eq 1) { $lookupPrefix = "$($prefixes[0])" }
+        }
+        $configCandidates = @($configToModify.virtualMachines | Where-Object {
+                $candidateDomain = if ($_.domain) { "$($_.domain)" } else { "$($configToModify.vmOptions.domainName)" }
+                $candidateDomain -ieq $lookupDomain
+            })
+        $candidateNames = @(@($configCandidates) + @($domainInventory) | ForEach-Object { $_.vmName })
+        $vmName = Resolve-ConfigVmReference -VmReference $vmName -VmNames $candidateNames -Prefix $lookupPrefix
+        Write-Log "[ConfigSQL] requested='$requestedName', resolved='$vmName', domain='$lookupDomain', prefix='$lookupPrefix', domainInventoryCount=$($domainInventory.Count)." -LogOnly
+        $remoteSqlMatches = @($configToModify.virtualMachines | Where-Object { $_.vmName -ieq $vmName })
+        $inventoryMatches = @($inventory | Where-Object { $_.vmName -ieq $vmName })
+        if ($inventoryMatches.Count -gt 1) {
+            throw "SQL dependency '$vmName' has $($inventoryMatches.Count) inventory entries; refusing an ambiguous target."
+        }
+        if ($DomainName -and $inventoryMatches.Count -eq 1 -and "$($inventoryMatches[0].domain)" -ine $lookupDomain) {
+            throw "SQL dependency '$vmName' belongs to '$($inventoryMatches[0].domain)', not its owning VM's domain '$lookupDomain'."
+        }
+        if ($remoteSqlMatches.Count -eq 0) {
+            Add-ExistingVMToDeployConfig -vmName $vmName -configToModify $configToModify -hidden:$hidden
+            $remoteSqlMatches = @($configToModify.virtualMachines | Where-Object { $_.vmName -ieq $vmName })
+        }
+        if ($remoteSqlMatches.Count -eq 0) {
+            $discovered = @(Get-VMFromList2 -deployConfig $configToModify -vmName $vmName -SmartUpdate:$true -Global:$true |
+                    Where-Object { $null -ne $_ })
+            if ($discovered.Count -gt 1) {
+                throw "SQL dependency '$vmName' has $($discovered.Count) refreshed lookup results; refusing an ambiguous target."
+            }
+            if ($discovered.Count -eq 1) {
+                if ("$($discovered[0].vmName)" -ine $vmName -or
+                    ($DomainName -and "$($discovered[0].domain)" -ine $lookupDomain)) {
+                    throw "SQL dependency '$vmName' lookup returned a different identity: '$($discovered[0].vmName)' in '$($discovered[0].domain)'; expected domain='$lookupDomain'."
+                }
+                Add-ExistingVMToDeployConfig -vmName $vmName -configToModify $configToModify -hidden:$hidden
+                $remoteSqlMatches = @($configToModify.virtualMachines | Where-Object { $_.vmName -ieq $vmName })
+            }
+        }
     }
-    if (-not $remoteSQLVM) {
-        $replacementCandidates = @(Get-List -Type VM -DomainName $configToModify.vmOptions.domainName -SmartUpdate |
-                Where-Object { $_.role -eq 'SQLAO' -and $_.SQLAOOwnerVM -eq $vmName })
+    if ($remoteSqlMatches.Count -eq 0) {
+        $replacementCandidates = @(Get-List -Type VM -DomainName $lookupDomain -SmartUpdate -FailOnError |
+                Where-Object { $_.role -eq 'SQLAO' -and $_.SQLAOOwnerVM -eq $vmName -and "$($_.domain)" -ieq $lookupDomain })
         if ($replacementCandidates.Count -eq 1) {
             $replacement = $replacementCandidates[0]
             Write-Log "SQLAO owner '$vmName' is missing; using surviving partner '$($replacement.vmName)' from reciprocal SQLAOOwnerVM metadata." -Warning
             $missingOwnerName = $vmName
             $vmName = [string]$replacement.vmName
             Add-ExistingVMToDeployConfig -vmName $vmName -configToModify $configToModify -hidden:$hidden
-            $remoteSQLVM = Get-VMFromList2 -deployConfig $configToModify -vmName $vmName -SmartUpdate:$false -Global:$true
-            if ($remoteSQLVM) {
+            $remoteSqlMatches = @($configToModify.virtualMachines | Where-Object { $_.vmName -ieq $vmName })
+            if ($remoteSqlMatches.Count -eq 1) {
                 foreach ($referencingVm in @($configToModify.virtualMachines)) {
+                    $referenceDomain = if ($referencingVm.domain) { "$($referencingVm.domain)" } else { "$($configToModify.vmOptions.domainName)" }
+                    if ($referenceDomain -ine $lookupDomain) { continue }
                     foreach ($referenceProperty in @('remoteSQLVM', 'wsusDataBaseServer', 'replicaSqlServerVM')) {
                         if ($referencingVm.$referenceProperty -eq $missingOwnerName) {
                             $referencingVm.$referenceProperty = $vmName
@@ -1903,10 +2115,13 @@ function Add-RemoteSQLVMToDeployConfig {
                 }
             }
         }
-        if (-not $remoteSQLVM) {
-            Write-Log "Could not get $vmName from List2. Please make sure this VM exists in Hyper-V, or that a surviving SQLAO partner carries reciprocal SQLAOOwnerVM metadata." -Failure
-            return
-        }
+    }
+    if ($remoteSqlMatches.Count -ne 1) {
+        throw "Required SQL dependency '$requestedName' resolved to '$vmName' but produced $($remoteSqlMatches.Count) deployConfig entries. Domain='$lookupDomain', prefix='$lookupPrefix'. Check VM existence, note identity, and dependency references."
+    }
+    $remoteSQLVM = $remoteSqlMatches[0]
+    if ($DomainName -and $remoteSQLVM.domain -and "$($remoteSQLVM.domain)" -ine $lookupDomain) {
+        throw "SQL dependency '$vmName' is configured in '$($remoteSQLVM.domain)', not its owning VM's domain '$lookupDomain'."
     }
     Add-ExistingVMToDeployConfig -vmName $remoteSQLVM.VmName -configToModify $configToModify -hidden:$hidden
     if ($remoteSQLVM.OtherNode) {
@@ -2078,19 +2293,19 @@ function Add-Phase11HierarchyParentsToDeployConfig {
                 $workflowVm | Add-Member -MemberType NoteProperty -Name 'phase11Validate' -Value $true -Force
             }
             if ($workflowVm.remoteSQLVM) {
-                Add-RemoteSQLVMToDeployConfig -vmName $workflowVm.remoteSQLVM -configToModify $Config
+                Add-RemoteSQLVMToDeployConfig -vmName $workflowVm.remoteSQLVM -configToModify $Config -DomainName $childDomainName
                 if ($Config.virtualMachines.vmName -notcontains $workflowVm.remoteSQLVM) {
                     throw "Failed to add remote SQL dependency '$($workflowVm.remoteSQLVM)' for hierarchy support VM '$($workflowVm.vmName)'."
                 }
             }
             if ($workflowVm.replicaSqlServerVM) {
-                Add-RemoteSQLVMToDeployConfig -vmName $workflowVm.replicaSqlServerVM -configToModify $Config
+                Add-RemoteSQLVMToDeployConfig -vmName $workflowVm.replicaSqlServerVM -configToModify $Config -DomainName $childDomainName
                 if ($Config.virtualMachines.vmName -notcontains $workflowVm.replicaSqlServerVM) {
                     throw "Failed to add replica SQL dependency '$($workflowVm.replicaSqlServerVM)' for hierarchy support VM '$($workflowVm.vmName)'."
                 }
             }
             if ($workflowVm.wsusDataBaseServer -and $workflowVm.wsusDataBaseServer -ne 'WID') {
-                Add-RemoteSQLVMToDeployConfig -vmName $workflowVm.wsusDataBaseServer -configToModify $Config
+                Add-RemoteSQLVMToDeployConfig -vmName $workflowVm.wsusDataBaseServer -configToModify $Config -DomainName $childDomainName
                 if ($Config.virtualMachines.vmName -notcontains $workflowVm.wsusDataBaseServer) {
                     throw "Failed to add WSUS database dependency '$($workflowVm.wsusDataBaseServer)' for hierarchy support VM '$($workflowVm.vmName)'."
                 }
@@ -2443,12 +2658,22 @@ function Repair-SqlAoMissingPartners {
     )
 
     foreach ($sqlao in @($Config.virtualMachines | Where-Object { $_.role -eq 'SQLAO' -and $_.OtherNode -and $_.hidden })) {
+        $configuredPartner = $Config.virtualMachines | Where-Object { $_.vmName -eq $sqlao.OtherNode } | Select-Object -First 1
+        if ($configuredPartner) { continue }
         if (-not $InventoryRefreshVerified) {
-            Write-Log "$($sqlao.vmName): SQLAO partner presence could not be authoritatively verified; preserving OtherNode '$($sqlao.OtherNode)'." -Warning
-            continue
+            throw "Cannot confirm SQLAO peer '$($sqlao.OtherNode)' is removed: host inventory refresh was not verified. Owner='$($sqlao.vmName)', domain='$($Config.vmOptions.domainName)'. OtherNode is unchanged."
         }
         $partnerPresent = $RefreshedVmInventory | Where-Object { $_.vmName -eq $sqlao.OtherNode } | Select-Object -First 1
+        if ($partnerPresent) {
+            throw "SQLAO peer '$($sqlao.OtherNode)' is present in refreshed host inventory but missing from deployConfig for '$($sqlao.vmName)'. OtherNode is unchanged."
+        }
         if (-not $partnerPresent) {
+            $hostOwners = @($RefreshedVmInventory | Where-Object { $_.vmName -ieq $sqlao.vmName })
+            $ownerDomain = if ($sqlao.domain) { "$($sqlao.domain)" } else { "$($Config.vmOptions.domainName)" }
+            if ($hostOwners.Count -ne 1 -or $hostOwners[0].role -ne 'SQLAO' -or
+                "$($hostOwners[0].domain)" -ine $ownerDomain) {
+                throw "Cannot degrade SQLAO '$($sqlao.vmName)': it is not an existing unambiguous SQLAO owner in '$ownerDomain' (inventory matches=$($hostOwners.Count)). Required peer='$($sqlao.OtherNode)'."
+            }
             $missingPartner = [string]$sqlao.OtherNode
             $note = Get-VMNote -VMName $sqlao.vmName
             if (-not $note) {
@@ -2463,7 +2688,7 @@ function Repair-SqlAoMissingPartners {
                 Write-Log "$($sqlao.vmName): failed to persist the SQLAO partner tombstone for '$missingPartner'; preserving the in-memory pair." -Failure
                 continue
             }
-            Write-Log "$($sqlao.vmName): SQLAO partner node '$missingPartner' was authoritatively absent and the tombstone was persisted. Treating '$($sqlao.vmName)' as a single-node (degraded) Availability Group using listener '$($sqlao.AlwaysOnListenerName)'." -Warning
+            Write-Log "$($sqlao.vmName): SQLAO partner node '$missingPartner' was absent from verified host inventory and the tombstone was persisted. Treating '$($sqlao.vmName)' as a single-node (degraded) Availability Group using listener '$($sqlao.AlwaysOnListenerName)'." -Warning
             $sqlao | Add-Member -MemberType NoteProperty -Name OtherNode -Value $null -Force
         }
     }
@@ -2708,21 +2933,21 @@ function Add-ExistingVMsToDeployConfig {
         if ($systemSite) {
             Add-ExistingVMToDeployConfig -vmName $systemSite.vmName -configToModify $config
             if ($systemSite.RemoteSQLVM) {
-                Add-RemoteSQLVMToDeployConfig -vmName $systemSite.RemoteSQLVM -configToModify $config
+                Add-RemoteSQLVMToDeployConfig -vmName $systemSite.RemoteSQLVM -configToModify $config -DomainName $systemSite.domain
             }            
         }
         $systemSite = Get-SiteServerForSiteCode -deployConfig $config -siteCode $siteCode -type VM -SmartUpdate:$false
         if ($systemSite) {
             Add-ExistingVMToDeployConfig -vmName $systemSite.vmName -configToModify $config
             if ($systemSite.RemoteSQLVM) {
-                Add-RemoteSQLVMToDeployConfig -vmName $systemSite.RemoteSQLVM -configToModify $config
+                Add-RemoteSQLVMToDeployConfig -vmName $systemSite.RemoteSQLVM -configToModify $config -DomainName $systemSite.domain
             }
         }
         if ($systemSite.pullDPSourceDP) {
             Add-ExistingVMToDeployConfig -vmName $systemSite.pullDPSourceDP -configToModify $config
         }
         if ($system.RemoteSQLVM) {
-            Add-RemoteSQLVMToDeployConfig -vmName $system.RemoteSQLVM -configToModify $config
+            Add-RemoteSQLVMToDeployConfig -vmName $system.RemoteSQLVM -configToModify $config -DomainName $system.domain
         }
         # MP database replica hosted on an EXISTING SQL server: pull it in as hidden
         # so Phase 4 reaches it and can add the SQL 'Replication' feature. New (in
@@ -2730,12 +2955,12 @@ function Add-ExistingVMsToDeployConfig {
         if ($system.replicaSqlServerVM) {
             $replicaAlreadyInConfig = $config.virtualMachines | Where-Object { $_.vmName -eq $system.replicaSqlServerVM -and -not $_.hidden }
             if (-not $replicaAlreadyInConfig) {
-                Add-RemoteSQLVMToDeployConfig -vmName $system.replicaSqlServerVM -configToModify $config
+                Add-RemoteSQLVMToDeployConfig -vmName $system.replicaSqlServerVM -configToModify $config -DomainName $system.domain
             }
         }
         if ($system.wsusDataBaseServer) {
             if ($system.wsusDataBaseServer -ne "WID") {
-                Add-RemoteSQLVMToDeployConfig -vmName $system.wsusDataBaseServer -configToModify $config
+                Add-RemoteSQLVMToDeployConfig -vmName $system.wsusDataBaseServer -configToModify $config -DomainName $system.domain
             }
         }
     }
@@ -2747,7 +2972,7 @@ function Add-ExistingVMsToDeployConfig {
         if ($primary) {
             Add-ExistingVMToDeployConfig -vmName $primary.vmName -configToModify $config
             if ($primary.RemoteSQLVM) {
-                Add-RemoteSQLVMToDeployConfig -vmName $primary.RemoteSQLVM -configToModify $config
+                Add-RemoteSQLVMToDeployConfig -vmName $primary.RemoteSQLVM -configToModify $config -DomainName $primary.domain
             }
         }
     }
@@ -2760,7 +2985,7 @@ function Add-ExistingVMsToDeployConfig {
             $ActiveNodeVM = Get-VMFromList2 -deployConfig $config -vmName $ActiveNode -SmartUpdate:$false
             if ($ActiveNodeVM) {
                 if ($ActiveNodeVM.remoteSQLVM) {
-                    Add-RemoteSQLVMToDeployConfig -vmName $ActiveNodeVM.remoteSQLVM -configToModify $config
+                    Add-RemoteSQLVMToDeployConfig -vmName $ActiveNodeVM.remoteSQLVM -configToModify $config -DomainName $ActiveNodeVM.domain
                 }
                 Add-ExistingVMToDeployConfig -vmName $ActiveNode -configToModify $config
             }
@@ -2778,7 +3003,7 @@ function Add-ExistingVMsToDeployConfig {
             if ($CAS) {
                 Add-ExistingVMToDeployConfig -vmName $CAS.vmName -configToModify $config
                 if ($CAS.RemoteSQLVM) {
-                    Add-RemoteSQLVMToDeployConfig -vmName $CAS.RemoteSQLVM -configToModify $config
+                    Add-RemoteSQLVMToDeployConfig -vmName $CAS.RemoteSQLVM -configToModify $config -DomainName $CAS.domain
                 }
             }
         }
@@ -2789,18 +3014,18 @@ function Add-ExistingVMsToDeployConfig {
     $vms = $config.virtualMachines
     foreach ($vm in $vms) {
         if ($vm.RemoteSQLVM) {
-            Add-RemoteSQLVMToDeployConfig -vmName $vm.RemoteSQLVM -configToModify $config
+            Add-RemoteSQLVMToDeployConfig -vmName $vm.RemoteSQLVM -configToModify $config -DomainName $vm.domain
         }
         if ($vm.wsusDataBaseServer) {
             if ($vm.wsusDataBaseServer -ne "WID") {
-                Add-RemoteSQLVMToDeployConfig -vmName $vm.wsusDataBaseServer -configToModify $config
+                Add-RemoteSQLVMToDeployConfig -vmName $vm.wsusDataBaseServer -configToModify $config -DomainName $vm.domain
             }
         }
     }
 
 
     # Add FS to list, when adding SQLAO
-    $SQLAOVMs = $config.virtualMachines | Where-Object { $_.role -eq "SQLAO" -and $_.OtherNode -and -not $_.Hidden }
+    $SQLAOVMs = $config.virtualMachines | Where-Object { $_.role -eq "SQLAO" -and $_.OtherNode }
     foreach ($SQLAOVM in $SQLAOVMs) {
         if ($SQLAOVM.FileServerVM) {
             Add-ExistingVMToDeployConfig -vmName $SQLAOVM.FileServerVM -configToModify $config
@@ -2817,7 +3042,7 @@ function Add-ExistingVMsToDeployConfig {
             if ($ss) {
                 Add-ExistingVMToDeployConfig -vmName $ss.vmName -configToModify $config
                 if ($ss.RemoteSQLVM) {
-                    Add-RemoteSQLVMToDeployConfig -vmName $ss.RemoteSQLVM -configToModify $config
+                    Add-RemoteSQLVMToDeployConfig -vmName $ss.RemoteSQLVM -configToModify $config -DomainName $ss.domain
                 }
             }
         }
@@ -2826,7 +3051,7 @@ function Add-ExistingVMsToDeployConfig {
     $vms = $config.virtualMachines
     foreach ($vm in $vms) {
         if ($vm.RemoteSQLVM) {
-            Add-RemoteSQLVMToDeployConfig -vmName $vm.RemoteSQLVM -configToModify $config
+            Add-RemoteSQLVMToDeployConfig -vmName $vm.RemoteSQLVM -configToModify $config -DomainName $vm.domain
         }
     }
 
@@ -2869,13 +3094,13 @@ function Add-ExistingVMsToDeployConfig {
         $roleVm = $config.virtualMachines | Where-Object { $_.vmName -ieq $roleVmName } | Select-Object -First 1
         if (-not $roleVm) { continue }
         if ($roleVm.remoteSQLVM) {
-            Add-RemoteSQLVMToDeployConfig -vmName $roleVm.remoteSQLVM -configToModify $config
+            Add-RemoteSQLVMToDeployConfig -vmName $roleVm.remoteSQLVM -configToModify $config -DomainName $roleVm.domain
         }
         if ($roleVm.replicaSqlServerVM) {
-            Add-RemoteSQLVMToDeployConfig -vmName $roleVm.replicaSqlServerVM -configToModify $config
+            Add-RemoteSQLVMToDeployConfig -vmName $roleVm.replicaSqlServerVM -configToModify $config -DomainName $roleVm.domain
         }
         if ($roleVm.wsusDataBaseServer -and $roleVm.wsusDataBaseServer -ne 'WID') {
-            Add-RemoteSQLVMToDeployConfig -vmName $roleVm.wsusDataBaseServer -configToModify $config
+            Add-RemoteSQLVMToDeployConfig -vmName $roleVm.wsusDataBaseServer -configToModify $config -DomainName $roleVm.domain
         }
         if ($roleVm.pullDPSourceDP) {
             Add-ExistingVMToDeployConfig -vmName $roleVm.pullDPSourceDP -configToModify $config
@@ -2910,9 +3135,9 @@ function Add-ExistingVMsToDeployConfig {
     # Heal a SQLAO node whose partner (OtherNode) no longer exists. If the
     # second AG node was removed (e.g. via the remove script / Remove-Lab),
     # the surviving node's note still carries a dangling OtherNode pointing at
-    # a VM that isn't on the host -- the OtherNode add above
-    # (Add-ExistingVMToDeployConfig) silently skips it because the VM is gone,
-    # so it never lands in virtualMachines. Left in place, every OtherNode-keyed
+    # a VM that isn't on the host. A missing deployConfig row alone is not proof:
+    # require a verified refresh and an existing owner before clearing the link.
+    # Left in place after a confirmed removal, every OtherNode-keyed
     # step tries to reach the missing node and fails: the Phase 8 host preflight
     # admin-add (Common.Phases.ps1), the Phase 8 DSC SQL pre-flight $sqlNode2
     # WMI probe (InstallAndUpdateSCCM.ps1), the Phase 11 AG-health validator
@@ -2943,7 +3168,8 @@ function ConvertFrom-MemLabsVmNoteScalar {
 function Test-MemLabsContextOnlyVM {
     param([Parameter(Mandatory)]$VM)
 
-    return $VM.hidden -eq $true -and $VM.ExistingVM -ne $true -and $VM.cmOptionsChanged -ne $true
+    return $VM.hidden -eq $true -and $VM.ExistingVM -ne $true -and
+        $VM.cmOptionsChanged -ne $true -and $VM.pkiReconfigure -ne $true
 }
 
 function Test-MemLabsPreserveExistingHierarchy {
@@ -2964,7 +3190,8 @@ function Get-MemLabsRequestedDeploymentVMs {
     param([Parameter(Mandatory)]$DeployConfig)
 
     $DeployConfig.virtualMachines | Where-Object {
-        $null -ne $_ -and (-not $_.hidden -or $_.ExistingVM -eq $true -or $_.cmOptionsChanged -eq $true)
+        $null -ne $_ -and (-not $_.hidden -or $_.ExistingVM -eq $true -or
+            $_.cmOptionsChanged -eq $true -or $_.pkiReconfigure -eq $true)
     }
 }
 
@@ -3008,12 +3235,12 @@ function Add-ModifiedExistingVMToDeployConfig {
     if ($matchingConfigVms.Count -gt 1) {
         throw "Cannot merge modified existing VM '$vmName': deployConfig contains $($matchingConfigVms.Count) matching entries."
     }
-    $existingVM = (get-list -Type VM | where-object { $_.vmName -eq $vmName })
-    if (-not $existingVM) {
-        Write-Log "Not adding $vmName as it does not exist as an existing VM" -LogOnly
-        return
+    $existingVmInventory = @(Get-List -Type VM -FailOnError)
+    $inventoryMatches = @($existingVmInventory | Where-Object { $_.vmName -ieq $vmName })
+    if ($inventoryMatches.Count -ne 1) {
+        throw "Cannot modify existing VM '$vmName': expected one inventory entry, found $($inventoryMatches.Count). Domain='$($configToModify.vmOptions.domainName)', prefix='$($configToModify.vmOptions.prefix)'."
     }
-
+    $existingVM = $inventoryMatches[0]
     Write-Log -Verbose "Adding $vmName as a modified existing VM"
     $newVMObject = [PSCustomObject]@{
         hidden = $hidden
@@ -3041,6 +3268,7 @@ function Add-ModifiedExistingVMToDeployConfig {
         "osdMetadataOnly",
         "osdValidate",
         "phase11Validate",
+        "pkiReconfigure",
         "state",
         "vmBuild",
         "DiskUsedGB",
@@ -3073,6 +3301,15 @@ function Add-ModifiedExistingVMToDeployConfig {
     if (-not $newVMObject.vmName) {
         throw "Could not add hidden VM, because it does not have a vmName property"
     }
+    $referenceDomain = "$($configToModify.vmOptions.domainName)"
+    if (-not $referenceDomain) { $referenceDomain = "$($existingVM.domain)" }
+    $referencePrefix = "$($vm.prefix)"
+    if (-not $referencePrefix) { $referencePrefix = "$($configToModify.vmOptions.prefix)" }
+    $knownReferenceVms = @(@($configToModify.virtualMachines) + @($existingVmInventory) | Where-Object { $null -ne $_ })
+    Update-ConfigVmReferences -VM $newVMObject -KnownVMs $knownReferenceVms -DomainName $referenceDomain -Prefix $referencePrefix
+    if ($existingVM.state -ne 'Running') {
+        Start-VM2 -Name $existingVM.vmName
+    }
     if ($matchingConfigVms.Count -eq 1) {
         $target = $matchingConfigVms[0]
         # Generated phase data belongs to the pre-edit shape. Retaining it after a
@@ -3104,29 +3341,48 @@ function Add-ExistingVMToDeployConfig {
         [Parameter(Mandatory = $false, HelpMessage = "Should this be added as hidden?")]
         [bool] $hidden = $true,
         [Parameter(Mandatory = $false, HelpMessage = "Is This a DC from another domain?")]
-        [bool] $OtherDC = $false
+        [bool] $OtherDC = $false,
+        [switch] $PkiReconfigure
     )
 
     Write-Log -verbose "Adding $vmName to Deploy config"
     $existingConfigVM = $configToModify.virtualMachines | Where-Object { $_.vmName -eq $vmName } | Select-Object -First 1
     if ($existingConfigVM) {
+        if ($PkiReconfigure) {
+            $existingConfigVM | Add-Member -MemberType NoteProperty -Name pkiReconfigure -Value $true -Force
+        }
         Set-AddToExistingCmOptionsOnHiddenSiteRole -Config $configToModify -VM $existingConfigVM
         Write-Log "Not adding $vmName as it already exists in deployConfig" -LogOnly
         return
     }
 
-    $existingVM = (get-list -Type VM | where-object { $_.vmName -eq $vmName })
-    if (-not $existingVM) {
+    $existingVmInventory = @(Get-List -Type VM -FailOnError)
+    $inventoryMatches = @($existingVmInventory | Where-Object { $_.vmName -ieq $vmName })
+    if ($inventoryMatches.Count -eq 0) {
         Write-Log "Not adding $vmName as it does not exist as an existing VM" -LogOnly
         return
     }
-
+    if ($inventoryMatches.Count -ne 1) {
+        throw "Cannot hydrate VM '$vmName': expected one inventory entry, found $($inventoryMatches.Count). Domain='$($configToModify.vmOptions.domainName)', prefix='$($configToModify.vmOptions.prefix)'."
+    }
+    $existingVM = $inventoryMatches[0]
     Write-Log -Verbose "Adding $vmName as an existing VM"
+
     $newVMObject = [PSCustomObject]@{
         hidden = $hidden
     }
 
     $vmNote = Get-VMNote -VMName $vmName
+    $noteName = ConvertFrom-MemLabsVmNoteScalar -Value $vmNote.vmName
+    if (-not $vmNote -or [string]::IsNullOrWhiteSpace("$noteName") -or
+        [string]::IsNullOrWhiteSpace("$($vmNote.role)")) {
+        throw "Cannot hydrate VM '$vmName': no readable MemLabs VM note with a name and role was returned. Inventory domain='$($existingVM.domain)', role='$($existingVM.role)'."
+    }
+    if ("$noteName" -ine $vmName -or
+        ($existingVM.domain -and "$($vmNote.domain)" -ine "$($existingVM.domain)") -or
+        ($existingVM.role -and "$($vmNote.role)" -ine "$($existingVM.role)")) {
+        throw "Cannot hydrate VM '$vmName': VM-note identity mismatch. Note name='$noteName', domain='$($vmNote.domain)', role='$($vmNote.role)'; inventory domain='$($existingVM.domain)', role='$($existingVM.role)'. Refresh inventory and inspect the VM note before retrying."
+    }
     $propsToExclude = @(
         "LastKnownIP",
         "inProgress",
@@ -3142,7 +3398,8 @@ function Add-ExistingVMToDeployConfig {
         "ExistingVM",
         "osdMetadataOnly",
         "osdValidate",
-        "phase11Validate"
+        "phase11Validate",
+        "pkiReconfigure"
     )
     foreach ($prop in $vmNote.PSObject.Properties) {
         if ($prop.Name -in $propsToExclude) {
@@ -3152,14 +3409,32 @@ function Add-ExistingVMToDeployConfig {
         $newVMObject | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $normalizedValue -Force
     }
 
+    if ($PkiReconfigure) {
+        $newVMObject | Add-Member -MemberType NoteProperty -Name pkiReconfigure -Value $true -Force
+    }
     Set-AddToExistingCmOptionsOnHiddenSiteRole -Config $configToModify -VM $newVMObject
 
     if (-not $newVMObject.vmName) {
         throw "Could not add hidden VM, because it does not have a vmName property"
     }
+    $referencePrefix = "$($vmNote.prefix)"
+    $referenceDomain = "$($newVMObject.domain)"
+    $configDomain = "$($configToModify.vmOptions.domainName)"
+    if (-not $referenceDomain) { $referenceDomain = $configDomain }
+    if (-not $referencePrefix -and $referenceDomain -ieq $configDomain) {
+        $referencePrefix = "$($configToModify.vmOptions.prefix)"
+    }
+    $knownReferenceVms = @(@($configToModify.virtualMachines) + @($existingVmInventory) | Where-Object {
+            if ($null -eq $_) { return $false }
+            $candidateDomain = if ($_.domain) { "$($_.domain)" } else { $configDomain }
+            $candidateDomain -ieq $referenceDomain
+        })
+    Update-ConfigVmReferences -VM $newVMObject -KnownVMs $knownReferenceVms `
+        -DomainName $referenceDomain -Prefix $referencePrefix
     if ($OtherDC) {
         $newVMObject.role = "OtherDC"
     }
+    Write-Log "[ConfigHydration] Verified note identity for '$vmName': domain='$referenceDomain', role='$($vmNote.role)', prefix='$referencePrefix', hidden=$hidden." -LogOnly
     if ($null -eq $configToModify.virtualMachines) {
         $configToModify | Add-Member -MemberType NoteProperty -Name "virtualMachines" -Value @($newVMObject) -Force
     }
@@ -3970,12 +4245,11 @@ function Get-SQLAOConfig {
         [object] $vmName
     )
     Write-Log "Running Get-SQLAOConfig for $vmName" -LogOnly
-    $PrimaryAO = $deployConfig.virtualMachines | Where-Object { $_.vmName -eq $vmName }
-
-    if (-not $PrimaryAO) {
-        Write-Log -Failure "Could not find Primary SQLAO VM $vmName"
-        return $null
+    $primaryRows = @($deployConfig.virtualMachines | Where-Object { $_.vmName -eq $vmName })
+    if ($primaryRows.Count -ne 1) {
+        throw "Cannot generate SQLAO configuration for '$vmName': expected one owner row, found $($primaryRows.Count)."
     }
+    $PrimaryAO = $primaryRows[0]
     $ownerVmPresent = $false
     if (-not $PrimaryAO.OtherNode -and $PrimaryAO.SQLAOOwnerVM) {
         $ownerVmPresent = $null -ne ($deployConfig.virtualMachines | Where-Object { $_.vmName -eq $PrimaryAO.SQLAOOwnerVM } | Select-Object -First 1)
@@ -3994,11 +4268,10 @@ function Get-SQLAOConfig {
     }
 
     $SecondAO = if ($PrimaryAO.OtherNode) { [string]$PrimaryAO.OtherNode } else { '' }
-    $FSAO = $deployConfig.virtualMachines | Where-Object { $_.Role -eq "FileServer" -and $_.vmName -eq $PrimaryAO.FileServerVM }
+    $fileServerRows = @($deployConfig.virtualMachines | Where-Object { $_.Role -eq "FileServer" -and $_.vmName -eq $PrimaryAO.FileServerVM })
     #$DC = $deployConfig.virtualMachines | Where-Object { $_.Role -eq "DC" }
 
     $ClusterName = $PrimaryAO.ClusterName
-    $ClusterNameNoPrefix = Remove-VmNamePrefix -Name $ClusterName -Prefix $deployConfig.vmOptions.prefix
 
     $ServiceAccount = $PrimaryAO.SqlServiceAccount
     $AgentAccount = $PrimaryAO.SqlAgentAccount
@@ -4031,6 +4304,19 @@ function Get-SQLAOConfig {
         write-log "Cluster IP is not yet set. Skipping SQLAO Config for $vmName" -LogOnly
         return
         #throw "Primary SQLAO $($PrimaryAO.vmName) does not have a ClusterIP assigned."
+    }
+    if ([string]::IsNullOrWhiteSpace("$ClusterName")) {
+        throw "Cannot generate SQLAO configuration for '$vmName': ClusterName is unmeasured although ClusterIPAddress='$($PrimaryAO.ClusterIPAddress)' is present. Inspect persisted VM topology."
+    }
+    $peerRows = @($deployConfig.virtualMachines | Where-Object { $_.vmName -ieq $PrimaryAO.OtherNode })
+    if ((-not $isDegraded -and $peerRows.Count -ne 1) -or $fileServerRows.Count -ne 1) {
+        throw "Cannot generate SQLAO configuration for '$vmName': peer='$($PrimaryAO.OtherNode)' matches=$($peerRows.Count), witness='$($PrimaryAO.FileServerVM)' FileServer matches=$($fileServerRows.Count), cluster='$ClusterName'. Required dependency hydration is incomplete."
+    }
+    $FSAO = $fileServerRows[0]
+    $ClusterNameNoPrefix = "$ClusterName"
+    $clusterPrefix = "$($deployConfig.vmOptions.prefix)"
+    if ($clusterPrefix) {
+        $ClusterNameNoPrefix = $ClusterNameNoPrefix.Replace($clusterPrefix, '')
     }
 
     # Warn if ClusterIP or AGIP are on the legacy heartbeat subnet.
@@ -6973,12 +7259,13 @@ Function Show-Summary {
 
             $hierarchyLabel = if ($top.Role -eq 'CAS') { "CAS hierarchy" } else { "Standalone Primary" }
             $baselineVersion = (Get-CMBaselineVersion -CMVersion $cmo.version).baselineVersion
+            $releaseVersion = $cmo.version -replace '^(\d{4})-SR[1-9]\d*$', '$1'
 
             # Version line per top-level site server.
-            if ($cmo.OfflineSCP -and $baselineVersion -ne $cmo.version) {
+            if ($cmo.OfflineSCP -and $baselineVersion -ne $releaseVersion) {
                 Write-RedX "$($top.VMName) [$($top.SiteCode)] ($hierarchyLabel): ConfigMgr $($cmo.version) selected, but Offline SCP forces baseline $baselineVersion"
             }
-            elseif ($baselineVersion -ne $cmo.version) {
+            elseif ($baselineVersion -ne $releaseVersion) {
                 Write-OrangePoint "$($top.VMName) [$($top.SiteCode)] ($hierarchyLabel): ConfigMgr $baselineVersion will be installed and upgraded to $($cmo.version)"
             }
             else {

@@ -80,7 +80,7 @@ $Fix_EnableLogMachine = {
 
 $fixesToPerform += [PSCustomObject]@{
     FixName           = "Fix-EnableLogMachine"
-    FixVersion        = "260911"
+    FixVersion        = "261201"
     NeededOnFreshDeploy = $true
     AppliesToExisting   = $true
     AppliesToRoles    = @()

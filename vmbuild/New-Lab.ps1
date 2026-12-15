@@ -563,6 +563,7 @@ if ($Automation) {
     if ($AutomationProfile -cne 'DomainMember') { $commonArguments.DevBranch = $true }
 }
 . $PSScriptRoot\Common.ps1 @commonArguments
+. $PSScriptRoot\common\Common.AdkDiagnostics.ps1
 
 if ($global:init_failed) {
     Write-Log "Failed to initialize common. Exiting." -Failure
@@ -1689,10 +1690,13 @@ try {
                 continue
             }
             $lastPhase = $currentPhase
+            $lastPhaseStartedUtc = $currentPhaseStartedUtc
             $currentPhase = $i
+            $currentPhaseStartedUtc = [DateTime]::UtcNow
             $configured = Resolve-PhaseResult -Raw (Start-Phase -Phase $i -deployConfig $deployConfig -WhatIf:$WhatIf) -Phase $i
             if ($global:PhaseSkipped) {
                 $currentPhase = $lastPhase
+                $currentPhaseStartedUtc = $lastPhaseStartedUtc
             }
             if (-not $configured) {
                 break
@@ -1745,10 +1749,12 @@ try {
                     # out if it hasn't closed yet. Phase 3 applies computer policy before these
                     # templates exist; Install-PKI verifies member autoenrollment after publishing
                     # them, without waiting for a later background cycle or client-push request.
-                    # Only trigger for NEW VMs (non-hidden). If only existing/hidden VMs have
-                    # InstallCA, PKI is already deployed and should not be re-orchestrated.
+                    # Ordinary expansions only provision a NEW CA. An explicit existing-
+                    # hierarchy conversion also reconciles templates on the existing CA
+                    # and verifies its selected members before the HTTPS flip.
                     $hasPKI = @($deployConfig.virtualMachines | Where-Object { $_.InstallCA -and -not $_.hidden }).Count -gt 0
-                    if ($hasPKI) {
+                    $hasPkiConversion = @($deployConfig.virtualMachines | Where-Object { $_.pkiReconfigure -eq $true }).Count -gt 0
+                    if ($hasPKI -or $hasPkiConversion) {
                         $pkiSuccess = Install-PKI -DeployConfig $deployConfig
                         if (-not $pkiSuccess) {
                             Write-Log "[PKI] PKI deployment failed." -Failure
@@ -2083,12 +2089,12 @@ finally {
     }
 
     # Stop running jobs with live progress. Kill child processes early to
-    # avoid Remove-Job -Force blocking for 10+ seconds per stuck job.
+    #    avoid Remove-Job -Force blocking for 10+ seconds per stuck job.
     $null = Write-PowerShellJobLeakDiag -Context 'before end-of-run job cleanup' -Quiet
     # PSEventJob entries are engine-event subscriptions (the log flush-on-exit
     # handler), not build work. Stopping and force-removing them tears down the
     # exit flush and loses the last buffered log lines.
-    $runningJobs = @(Get-Job | Where-Object { $_.State -eq 'Running' -and $_ -isnot [System.Management.Automation.PSEventJob] })
+    $runningJobs = @(Get-Job | Where-Object { $_.State -in @('Running', 'Stopping') -and $_ -isnot [System.Management.Automation.PSEventJob] })
     $totalJobs = $runningJobs.Count
     $stopWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $blankLine = " " * 100
@@ -2105,7 +2111,7 @@ finally {
 
     if ($totalJobs -gt 0) {
         # 1) Kill child pwsh.exe processes immediately — this is what actually
-        #    unblocks stuck PSDirect/WMI I/O. Do it before StopJobAsync so
+        #    unblocks stuck PSDirect/WMI I/O. Do it before requesting cancellation so
         #    the async stop finds the process already gone.
         if ($showJobProgress) { Write-Host -NoNewline "`r${blankLine}`rStopping $totalJobs job(s): killing child processes... ($(& $showElapsed)s)" }
         try {
@@ -2120,7 +2126,8 @@ finally {
 
         # 2) Signal all jobs to stop (fast — processes are already dead)
         foreach ($job in $runningJobs) {
-            try { $job.StopJobAsync() } catch { }
+            try { Request-MemLabsJobStop -Job $job }
+            catch { Write-Log "Job '$($job.Name)' cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
         }
 
         # 3) Wait-Job actively checks child process status and transitions
@@ -2131,12 +2138,17 @@ finally {
         $null = $runningJobs | Wait-Job -Timeout 10 -ErrorAction SilentlyContinue
     }
 
-    # 4) Remove EVERY job, running or not. Unconditional: a job left in the table
-    #    keeps its output (and any PSDirect session objects in it) referenced.
+    $null = Clear-MemLabsJobStopRequests
+    # A live stop operation still owns the job even if its state is already terminal.
     $remaining = @(Get-Job | Where-Object { $_ -isnot [System.Management.Automation.PSEventJob] })
     if ($remaining.Count -gt 0) {
         if ($showJobProgress -and $totalJobs -gt 0) { Write-Host -NoNewline "`r${blankLine}`rRemoving $($remaining.Count) job(s)... ($(& $showElapsed)s)" }
         foreach ($job in $remaining) {
+            if ($job.State -notin @('Completed', 'Failed', 'Stopped') -or
+                (Test-MemLabsJobStopPending -Job $job)) {
+                Write-Log "Job '$($job.Name)' still has active or nonterminal work; retaining it instead of blocking or disposing it during cancellation." -Warning
+                continue
+            }
             Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
         }
     }
@@ -2153,6 +2165,13 @@ finally {
     $leak = @(Write-PowerShellJobLeakDiag -Context 'after end-of-run job cleanup') | Select-Object -Last 1
     if ($leak -and $leak.WorkerProcs -gt 0) {
         Write-Log "$($leak.WorkerProcs) PowerShell job worker process(es) survived cleanup, holding $($leak.WorkerMB)MB. They will keep that memory until this shell exits; see the [JobLeak] lines above for pids." -Warning
+    }
+
+    if ($NewLabsuccess -ne $true -and $currentPhase -in @(3, 4, 5, 7) -and $deployConfig) {
+        try { Save-InterruptedAdkDiagnostics -DeployConfig $deployConfig -Phase $currentPhase -PhaseStartedUtc $currentPhaseStartedUtc }
+        catch {
+            Write-Log "Interrupted ADK diagnostic collection failed: $($_.Exception.Message)" -Warning
+        }
     }
 
     # Close PS Sessions. MUST be Remove-VmSession, not Remove-PSSession:

@@ -82,6 +82,8 @@ function Get-VMNote {
 . (Import-TestFunction -Path $configPath -Name 'Test-AddToExistingCmOptionsChanged')
 . (Import-TestFunction -Path $configPath -Name 'Set-AddToExistingCmOptionsOnHiddenSiteRole')
 . (Import-TestFunction -Path $configPath -Name 'Add-CmOptionsPersistenceTargetForPhase8')
+. (Import-TestFunction -Path $configPath -Name 'Resolve-ConfigVmReference')
+. (Import-TestFunction -Path $configPath -Name 'Update-ConfigVmReferences')
 . (Import-TestFunction -Path $configPath -Name 'Add-ModifiedExistingVMToDeployConfig')
 . (Import-TestFunction -Path $configPath -Name 'Add-ExistingVMToDeployConfig')
 . (Import-TestFunction -Path $configPath -Name 'Repair-SqlAoMissingPartners')
@@ -196,7 +198,7 @@ function Get-SiteServerForSiteCode {
 }
 function Get-VMFromList2 { param([object]$DeployConfig, [string]$VmName, [switch]$SmartUpdate) return $null }
 function Add-RemoteSQLVMToDeployConfig {
-    param([string]$VmName, [object]$ConfigToModify, [bool]$Hidden = $true)
+    param([string]$VmName, [object]$ConfigToModify, [bool]$Hidden = $true, [string]$DomainName)
     Add-ExistingVMToDeployConfig -VmName $VmName -ConfigToModify $ConfigToModify -Hidden $Hidden
 }
 function Add-Phase8DistributionPointMetadata {
@@ -354,13 +356,11 @@ $supportCas = $childValidationConfig.virtualMachines | Where-Object vmName -eq '
 Assert-Equal $true ([bool]$supportCas.hidden) 'Parent CAS support dependency is not hidden.'
 Assert-Equal $true ([bool]$supportCas.phase11Validate) `
     'Parent CAS support dependency was not scheduled for Phase 11.'
-Assert-Equal 'CAS1' (@($script:StartedVms) -join ',') `
-    'Powered-off parent CAS was not started as a hierarchy support dependency.'
-foreach ($phase in @(0, 2, 3, 4, 5, 6, 7, 8, 9, 11)) {
-    Assert-Equal $true (Test-MemLabsIncludeHiddenVmForPhase -Vm $supportCas -Phase $phase) `
-        "Parent CAS support dependency was excluded from Phase $phase."
-}
-foreach ($phase in @(1, 10)) {
+Assert-Equal 0 @($script:StartedVms).Count `
+    'Planning unexpectedly started a powered-off parent CAS support dependency.'
+Assert-Equal $true (Test-MemLabsIncludeHiddenVmForPhase -Vm $supportCas -Phase 11) `
+    'Parent CAS support dependency was excluded from its explicitly scoped read-only validation.'
+foreach ($phase in @(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)) {
     Assert-Equal $false (Test-MemLabsIncludeHiddenVmForPhase -Vm $supportCas -Phase $phase) `
         "Parent CAS support dependency violated hidden-VM safety in Phase $phase."
 }
@@ -594,5 +594,92 @@ Assert-True ($phasesSource -match 'Test-MemLabsIncludeHiddenVmForPhase -Vm \$cur
 $configSource = Get-Content -LiteralPath $configPath -Raw
 Assert-True ($configSource -match 'Get-ExistingConfigMgrRoleUpgradePlan -Config \$config') `
     'Existing role upgrade plan is not wired into deploy-config expansion.'
+
+& {
+    $inventoryBeforeAudit = @($script:Inventory)
+    try {
+        $script:Inventory = @(
+            [pscustomobject]@{
+                vmName='AO1'; role='SQLAO'; domain='upgrade.test'; state='Running'
+                OtherNode='AO2'; fileServerVM='WITNESS'; AlwaysOnListenerName='DEPLOYED-LISTENER'
+            },
+            [pscustomobject]@{ vmName='AO2'; role='SQLAO'; domain='upgrade.test'; state='Running' },
+            [pscustomobject]@{ vmName='WITNESS'; role='FileServer'; domain='upgrade.test'; state='Running' }
+        )
+        $config = [pscustomobject]@{
+            vmOptions=[pscustomobject]@{ domainName='upgrade.test'; prefix='' }
+            parameters=[pscustomobject]@{ ExistingDCName=$null }
+            virtualMachines=@([pscustomobject]@{
+                vmName='AO1'; role='SQLAO'; OtherNode='AO2'; fileServerVM='WITNESS'; hidden=$true
+            })
+        }
+        Add-ExistingVMsToDeployConfig -Config $config
+        Assert-True (($config.virtualMachines.vmName | Sort-Object) -join ',' -eq 'AO1,AO2,WITNESS') `
+            'Hidden SQLAO nodes bypassed peer/witness hydration even though phase-data generation consumes them.'
+        Assert-Equal 'AO2' "$($config.virtualMachines[0].OtherNode)" 'A present hidden SQLAO peer was silently treated as removed.'
+    }
+    finally { $script:Inventory = $inventoryBeforeAudit }
+}
+foreach ($mode in @('PresentButNotHydrated', 'UnverifiedMissing', 'PlannedOwner', 'WrongOwnerRole', 'ConfirmedDeleted')) {
+    & {
+        param($Mode)
+        $scenario = @{
+            Logs=[Collections.Generic.List[string]]::new()
+            Inventory=@([pscustomobject]@{ vmName='AO1'; role='SQLAO'; domain='upgrade.test'; state='Running' })
+            StoredOtherNode='AO2'
+        }
+        if ($Mode -eq 'PresentButNotHydrated') {
+            $scenario.Inventory += [pscustomobject]@{ vmName='AO2'; role='SQLAO'; domain='upgrade.test'; state='Running' }
+        }
+        if ($Mode -eq 'PlannedOwner') {
+            $scenario.Inventory = @([pscustomobject]@{ vmName='UNRELATED'; role='DomainMember'; domain='upgrade.test'; state='Running' })
+        }
+        if ($Mode -eq 'WrongOwnerRole') { $scenario.Inventory[0].role='DomainMember' }
+        function Get-List {
+            param($Type,$DomainName,[switch]$SmartUpdate)
+            $global:vm_List_LastUpdate = Get-Date
+            $global:vm_List_Dirty = $Mode -eq 'UnverifiedMissing'
+            $scenario.Inventory
+        }
+        function Add-ExistingVMToDeployConfig { param($VmName,$ConfigToModify,$Hidden,$OtherDC) }
+        function Get-VMNote {
+            param($VMName)
+            [pscustomobject]@{ vmName=$VMName; OtherNode=$scenario.StoredOtherNode }
+        }
+        function Set-VMNote {
+            param($VMName,$VMNote,[bool]$Force)
+            $scenario.StoredOtherNode = $VMNote.OtherNode
+        }
+        function Write-Log {
+            param($Message,[switch]$Verbose,[switch]$LogOnly,[switch]$Warning,[switch]$Failure)
+            $scenario.Logs.Add("$Message")
+        }
+        $owner = [pscustomobject]@{
+            vmName='AO1'; role='SQLAO'; OtherNode='AO2'; AlwaysOnListenerName='DEPLOYED-LISTENER'; hidden=$true
+        }
+        $config = [pscustomobject]@{
+            vmOptions=[pscustomobject]@{ domainName='upgrade.test'; prefix='' }
+            parameters=[pscustomobject]@{ ExistingDCName=$null }
+            virtualMachines=@($owner)
+        }
+        if ($Mode -eq 'ConfirmedDeleted') {
+            Add-ExistingVMsToDeployConfig -Config $config
+            Assert-True (-not $owner.OtherNode -and $owner.AlwaysOnListenerName -eq 'DEPLOYED-LISTENER' -and
+                ($scenario.Logs -join '; ') -match 'verified.*inventory') 'A confirmed removed peer did not retain the documented single-node fallback and its evidence.'
+            Assert-Equal $null $scenario.StoredOtherNode 'Confirmed peer removal did not persist its null tombstone.'
+        }
+        else {
+            $pattern = switch ($Mode) {
+                PresentButNotHydrated { '*AO2*present in refreshed*' }
+                UnverifiedMissing { '*Cannot confirm*AO2*inventory*' }
+                PlannedOwner { '*Cannot degrade*AO1*not an existing*' }
+                WrongOwnerRole { '*Cannot degrade*AO1*not an existing*SQLAO owner*' }
+            }
+            Assert-ThrowsLike { Add-ExistingVMsToDeployConfig -Config $config } $pattern `
+                "$Mode silently degraded a SQLAO pair without proof that its peer was removed."
+            Assert-Equal 'AO2' "$($owner.OtherNode)" "$Mode mutated peer topology after a failed hydration."
+        }
+    } $mode
+}
 
 Write-Host 'PASS -- main-era PKI, DP, MP, SUP/WSUS, RP, PXE, and cross-subnet role upgrades use develop repair and validation safeguards.'

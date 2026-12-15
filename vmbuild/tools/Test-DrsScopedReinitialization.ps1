@@ -51,6 +51,10 @@ foreach ($value in @($null, '', 'unknown', '-1%', '100.1%', 'NaN', '50%%')) {
     try { ConvertTo-MemLabsDrsInitializationPercent -Value $value } catch { $caught = $_ }
     Assert-True ([bool]$caught) 'An invalid percentage silently became zero/complete.'
 }
+foreach ($value in @('N/A', ' n/a ')) {
+    Assert-True ($null -eq (ConvertTo-MemLabsDrsInitializationPercent -Value $value)) `
+        'The provider not-applicable marker was treated as malformed or as a numeric completion percentage.'
+}
 
 & {
     $state = [pscustomobject]@{
@@ -216,7 +220,7 @@ $complete = [scriptblock]::Create($gates[0].Clauses[0].Item1.Extent.Text)
 & {
     $initializationPercent = ConvertTo-MemLabsDrsInitializationPercent -Value '50%'
     Assert-True (-not (& $complete)) '50% still takes the 100-percent recovery branch.'
-    $initializationPercent = $null
+    $initializationPercent = ConvertTo-MemLabsDrsInitializationPercent -Value 'N/A'
     Assert-True (-not (& $complete)) 'An unmeasured percentage takes the complete branch.'
     $initializationPercent = ConvertTo-MemLabsDrsInitializationPercent -Value '100%'
     Assert-True ([bool](& $complete)) 'A measured 100% no longer enters the intended gate.'

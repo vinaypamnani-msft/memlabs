@@ -78,6 +78,50 @@ if ($workgroupCredentialNames.Count -ne 1 -or $workgroupCredentialNames[0] -ne '
     throw 'Workgroup credential candidates included a domain fallback.'
 }
 
+& {
+    $tokens = $null
+    $errors = $null
+    $sessionAst = [Management.Automation.Language.Parser]::ParseFile($commonPath, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw 'Session source has parser errors.' }
+    $sessionDefinition = $sessionAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VmSession'
+        }, $true)
+    $statements = @($sessionDefinition.Body.EndBlock.Statements)
+    $first = $statements | Where-Object {
+        $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$credEntries'
+    } | Select-Object -First 1
+    $last = $statements | Where-Object {
+        $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$lastGood'
+    } | Select-Object -First 1
+    if (-not $first -or -not $last) { throw 'Cannot locate the production credential-candidate builder.' }
+    $builderStatements = @($statements | Where-Object {
+            $_.Extent.StartOffset -ge $first.Extent.StartOffset -and $_.Extent.EndOffset -le $last.Extent.StartOffset
+        })
+    $builder = [scriptblock]::Create(($builderStatements.Extent.Text -join "`n") + "`n`$credEntries")
+    $Common = [pscustomobject]@{
+        InJob = $true
+        LocalAdmin = [pscredential]::new('vmbuildadmin', (New-TestSecureString -Value 'fixture-password'))
+    }
+    $VmName = 'CT1-PS2SITE'
+    $VmDomainName = 'cstest1.com'
+    $requestedDomainName = $VmDomainName
+    $requireDomain = $false
+    $LocalOnly = $false
+    foreach ($requestedAccount in @('vmbuildadmin', 'Administrateur', 'Administrator')) {
+        $credentialUserNames = @(Get-VmSessionCredentialUserNames -VmName $VmName `
+                -VmDomainName $requestedDomainName -AccountName $requestedAccount)
+        $username = $credentialUserNames[0]
+        $cacheKey = "$VmName-$requestedDomainName-$requestedAccount"
+        $candidates = @(& $builder)
+        $expectedNames = @($credentialUserNames) + "$VmName\vmbuildadmin"
+        if (($candidates.Username -join '|') -cne ($expectedNames -join '|') -or
+            @($candidates | Where-Object Tag -eq 'administrator').Count -ne 0) {
+            throw 'Session credentials guessed an unconfigured built-in account or discarded an explicit account.'
+        }
+    }
+}
+
 $script:DiagnosticAttempts = [System.Collections.Generic.List[string]]::new()
 $script:DiagnosticRemovals = 0
 $script:DiagnosticLogs = [System.Collections.Generic.List[string]]::new()

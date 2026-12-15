@@ -2008,8 +2008,9 @@ function Copy-ItemSafe {
                 }
             }
             catch { }
-            try { $job.StopJobAsync() } catch { }
-            if ($job.State -ne 'Running') {
+            try { Request-MemLabsJobStop -Job $job }
+            catch { Write-Log "$VMName copy cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
+            if ($job.State -in @('Completed', 'Failed', 'Stopped') -and -not (Test-MemLabsJobStopPending -Job $job)) {
                 Write-VmJobLedger -Op 'disposed' -Job $job -VmName $VMName -DisplayName 'Copy-ItemSafe' -Detail 'reason=copy-timeout-terminal'
                 Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
             }
@@ -4134,7 +4135,7 @@ function New-VmNote {
         foreach ($prop in $ThisVM.PSObject.Properties) {
             if ($prop.Name -in @(
                     'thisParams', 'SQLAO', 'network',
-                    'ExistingVM', 'osdMetadataOnly', 'osdValidate', 'phase11Validate'
+                    'ExistingVM', 'osdMetadataOnly', 'osdValidate', 'phase11Validate', 'pkiReconfigure'
                 )) {
                 continue
             }
@@ -8906,7 +8907,8 @@ function Invoke-VmCommand {
                             # this process exits. (We do NOT Receive/Remove it -- it never
                             # produced output and a forced remove would block on the same dead
                             # transport.)
-                            try { $job.StopJobAsync() } catch {}
+                            try { Request-MemLabsJobStop -Job $job }
+                            catch { Write-Log "$VmName cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
                             Write-VmJobLedger -Op 'abandoned' -Job $job -VmName $VmName -DisplayName $DisplayName -Detail 'reason=timeout-still-running'
                         }
                         else {
@@ -8925,7 +8927,8 @@ function Invoke-VmCommand {
                             # treat it like the timeout path: ABANDON the job (do NOT dispose --
                             # a later callback then finds a live object) and leak its session.
                             if ($jobChannelBroken) {
-                                try { $job.StopJobAsync() } catch {}
+                                try { Request-MemLabsJobStop -Job $job }
+                                catch { Write-Log "$VmName cancellation request failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
                                 Write-VmJobLedger -Op 'abandoned' -Job $job -VmName $VmName -DisplayName $DisplayName -Detail 'reason=channel-broken'
                             }
                             else {
@@ -8943,7 +8946,7 @@ function Invoke-VmCommand {
                             # a full phase hang.
                             $return.TimedOut = $true
                             # -LeakSession (do NOT dispose): the timed-out job above
-                            # was only StopJobAsync'd (abandoned, NOT removed -- a
+                            # only received an asynchronous stop request (abandoned, NOT removed -- a
                             # synchronous Remove-Job blocks on the dead VMBus). If we
                             # DISPOSE its session now, the job's later transport-break
                             # StateChanged callback -- fired when the VM is rebooted to
@@ -9481,7 +9484,7 @@ function New-PSSessionWithTimeout {
     $result = @{ Session = $null; TimedOut = $false; ErrorMessage = $null }
 
     # NO sweep here. This runs on every new PSDirect session, i.e. constantly MID-PHASE,
-    # and it silently broke the contract the abandon paths depend on: they StopJobAsync a
+    # and it silently broke the contract the abandon paths depend on: they request a stop for a
     # job and leak its session specifically so a later transport break finds a LIVE object,
     # documented as "reaped at process exit". Once parking existed, this call reaped them
     # 120s later instead -- disposing a session with a still-running abandoned job riding
@@ -10203,6 +10206,7 @@ function Clear-OrphanRunspaces {
     $reclaimed = 0
     $deferred = 0
     try {
+        $null = Clear-MemLabsJobStopRequests
         foreach ($entry in @($global:ps_orphanRunspaces)) {
             if (-not $entry) { continue }
             $age = ((Get-Date) - $entry.At).TotalSeconds
@@ -10227,7 +10231,8 @@ function Clear-OrphanRunspaces {
                 $deferred++
                 continue
             }
-            if (($entry.Job -and $jobState -notin @('Completed', 'Failed', 'Stopped')) -or $availability -eq 'Busy') {
+            if (($entry.Job -and ($jobState -notin @('Completed', 'Failed', 'Stopped') -or
+                        (Test-MemLabsJobStopPending -Job $entry.Job))) -or $availability -eq 'Busy') {
                 $deferred++
                 continue
             }
@@ -10665,7 +10670,7 @@ function Remove-VmSessionFromCache {
         # process. Leaking the session object (reaped at process exit) is the safe
         # trade -- the channel is dead and is no longer reachable via the cache.
         [switch]$LeakSession,
-        # The job StopJobAsync'd onto this session. Parked with it so the reaper can tell
+        # The job whose stop was requested on this session. Parked with it so the reaper can tell
         # a quiet session from one that still has a live pipeline riding it.
         $AbandonedJob
     )
@@ -13709,7 +13714,7 @@ function Get-CMVersions {
         #If there is a downloadURL keep it in the list, since this means the file is available from the web.
         Foreach ($cmVersion in $cmVersions) {
                        
-            $filesForVersion = $Common.AzureFileList.CMVersions | Where-Object { $null -ne $_.filename } 
+            $filesForVersion = $Common.AzureFileList.CMVersions | Where-Object { $_.versions -contains $cmVersion -and $null -ne $_.filename }
             foreach ($file in $filesForVersion) {
                 if (-not (Test-Path (Join-Path $Common.AzureFilesPath $file.filename))) {
                     Write-Log "In Offline Mode, removing CM version $cmVersion from supported CM version list since file $file is not downloaded."
@@ -13742,7 +13747,11 @@ function Get-CMLatestBaselineVersion {
         $CMVersion
     )
 
-    return ($Common.AzureFileList.CMVersions.baselineVersion | Where-Object { $_ -notin "tech-preview", "current-branch" } | Sort-Object -Descending | Select-Object -First 1)
+    $latest = $Common.AzureFileList.CMVersions |
+        Where-Object { $_.baselineVersion -notin "tech-preview", "current-branch" -and -not $_.withdrawn } |
+        Sort-Object -Property baselineVersion -Descending | Select-Object -First 1
+    if ($latest.mediaVersion) { return $latest.mediaVersion }
+    return $latest.baselineVersion
 
 }
 
@@ -13754,7 +13763,9 @@ function Get-CMLatestVersion {
         $CMVersion
     )
 
-    return (Get-CMVersions | Where-Object { $_ -notin "tech-preview", "current-branch" } | Select-Object -First 1)
+    return (Get-CMVersions | Where-Object {
+            $_ -notin "tech-preview", "current-branch" -and -not (Get-CMBaselineVersion -CMVersion $_).withdrawn
+        } | Select-Object -First 1)
 
 }
 
@@ -14040,6 +14051,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         return $false
     }
 }
+
+. $PSScriptRoot\common\Common.Jobs.ps1
 
 if ($removeOnlyProfile) {
     . $PSScriptRoot\common\Common.StorageToken.ps1

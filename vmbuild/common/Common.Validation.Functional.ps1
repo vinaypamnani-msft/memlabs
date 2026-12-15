@@ -7901,6 +7901,10 @@ function Test-ReportingDiagnosticEvidence {
     if ($Evidence.CollectionStatus -eq 'Partial') {
         $results.Details.Add("WARN: Diagnostic capture is partial; independent raw files and checkpoints are retained. $((@($Evidence.CollectionErrors)+@($Evidence.Warnings)) -join '; ')")
     }
+    $recoveredAttempts = @($Evidence.Attempts | Where-Object { $_.Error -and $_.Recovered })
+    if ($recoveredAttempts.Count -gt 0) {
+        $results.Details.Add("OK: Diagnostic capture recovered $($recoveredAttempts.Count) transport probe failure(s) using verified alternative evidence; errors and recovery sources are retained in Attempts.")
+    }
     $failures = [System.Collections.Generic.List[string]]::new()
     $expectedFolder = if ($SiteCode) { "/ConfigMgr_$SiteCode" } else { 'a ConfigMgr_* folder' }
     $edgeVersions = @(
@@ -8727,6 +8731,219 @@ function Test-CAFunctionality {
     return (Format-TestResult -VMName $VMName -RoleLabel $label -Result $result)
 }
 
+function Get-Phase11InterruptionEvents {
+    param(
+        [Parameter(Mandatory)][string]$Channel,
+        [Parameter(Mandatory)][datetime]$StartUtc,
+        [Parameter(Mandatory)][datetime]$EndUtc,
+        [int[]]$Id = @(),
+        [string[]]$TargetIdentities = @()
+    )
+
+    $result = [ordered]@{ Channel = $Channel; Measured = $false; Truncated = $false; CandidatesExamined = 0; IdentityMode = 'Unscoped'; Events = @(); Errors = @() }
+    $queryTargets = @($TargetIdentities)
+    if ($queryTargets.Count) {
+        $result.IdentityMode = 'ExactName'
+        $guidTargets = @($queryTargets | Where-Object { $parsed = [guid]::Empty; [guid]::TryParse($_, [ref]$parsed) })
+        if ($guidTargets.Count) { $queryTargets = $guidTargets; $result.IdentityMode = 'VmId' }
+    }
+    try {
+        $filter = @{ LogName = $Channel; StartTime = $StartUtc.ToLocalTime(); EndTime = $EndUtc.ToLocalTime() }
+        if ($Id.Count) { $filter.Id = $Id }
+        $events = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 201 -ErrorAction Stop)
+        $result.Measured = $true
+        $result.Truncated = $events.Count -gt 200
+        foreach ($entry in @($events | Select-Object -First 200)) {
+            $result.CandidatesExamined++
+            try {
+                $xml = [xml]$entry.ToXml()
+                $fields = $xml.SelectNodes('/*[local-name()="Event"]/*[local-name()="EventData"]/* | /*[local-name()="Event"]/*[local-name()="UserData"]//*[not(*)]')
+                if ($queryTargets.Count) {
+                    $matched = $false
+                    foreach ($identity in $queryTargets) {
+                        if (-not $identity) { continue }
+                        $guid = [guid]::Empty
+                        $isGuid = [guid]::TryParse($identity, [ref]$guid)
+                        foreach ($field in @($fields)) {
+                            $key = $field.LocalName
+                            if ($field.HasAttribute('Name')) { $key = $field.GetAttribute('Name') }
+                            $recordGuid = [guid]::Empty
+                            if ($isGuid -and $key -in 'VmId', 'VirtualMachineId' -and
+                                [guid]::TryParse($field.InnerText, [ref]$recordGuid) -and $recordGuid -eq $guid) {
+                                $matched = $true; break
+                            }
+                            if (-not $isGuid -and $key -in 'VmName', 'VirtualMachineName', 'ElementName' -and $field.InnerText -ieq $identity) {
+                                $matched = $true; break
+                            }
+                        }
+                        if ($matched) { break }
+                    }
+                    if (-not $matched) { continue }
+                }
+                if ($result.Events.Count -ge 50) { $result.Truncated = $true; break }
+                $data = [ordered]@{}
+                $dataTruncated = $false
+                if ($Channel -notmatch 'PowerShell') {
+                    foreach ($field in @($fields)) {
+                        $name = $field.LocalName
+                        if ($field.HasAttribute('Name')) { $name = $field.GetAttribute('Name') }
+                        $allowed = $name -match '^(VmId|VmName|VirtualMachineId|VirtualMachineName|ProcessId|ProcessCreationTime|UserSid|UserName|Operation|State|OldState|NewState|Reason|ErrorCode|ResultCode|AppName|AppVersion|AppPath|ModuleName|ModuleVersion|ModulePath|ExceptionCode|FaultingOffset|ReportId)$'
+                        if ($Channel -eq 'System' -and [int]$entry.Id -in 1074, 1076) {
+                            $allowed = $allowed -or $name -in 'param1', 'param2', 'param3', 'param4', 'param5', 'param7'
+                        }
+                        if ($allowed) {
+                            $value = "$($field.InnerText)"
+                            if ($value.Length -gt 2000) { $dataTruncated = $true; $result.Truncated = $true }
+                            $data[$name] = $value.Substring(0, [math]::Min(2000, $value.Length))
+                        }
+                    }
+                }
+                $userSid = ''
+                if ($entry.UserId) { $userSid = "$($entry.UserId.Value)" }
+                $result.Events += [pscustomobject]@{
+                    TimeCreatedUtc = $entry.TimeCreated.ToUniversalTime().ToString('o')
+                    Id = $entry.Id; RecordId = $entry.RecordId; Provider = $entry.ProviderName
+                    Level = $entry.Level; UserSid = $userSid; Data = $data; DataTruncated = $dataTruncated
+                }
+            }
+            catch { $result.Errors += "Event $($entry.RecordId) could not be projected: $($_.Exception.GetType().FullName)" }
+        }
+    }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $result.Measured = $true }
+        else { $result.Errors += $_.Exception.Message }
+    }
+    return [pscustomobject]$result
+}
+
+function Save-Phase11VmInterruptionDiagnostics {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$VMName,
+        [Parameter(Mandatory)][string]$Domain,
+        [Parameter(Mandatory)][datetime]$ProbeStartedUtc
+    )
+
+    $startUtc = $ProbeStartedUtc.ToUniversalTime().AddMinutes(-20)
+    $endUtc = [datetime]::UtcNow
+    $snapshot = [ordered]@{
+        SchemaVersion = 1; CapturedAtUtc = $endUtc.ToString('o'); HostName = $env:COMPUTERNAME
+        VMName = $VMName; ProbeStartedUtc = $ProbeStartedUtc.ToUniversalTime().ToString('o')
+        WindowStartUtc = $startUtc.ToString('o'); WindowEndUtc = $endUtc.ToString('o')
+        HostVm = @(); HostEvents = @(); Guest = $null; Errors = @()
+        Caveat = 'A broken transport is not a certificate verdict. VM state and events are observations, not proof of the shutdown initiator.'
+    }
+    $identities = @($VMName)
+    $vm = $null
+    try {
+        $matches = @(Get-VM -Name $VMName -ErrorAction Stop)
+        if ($matches.Count -ne 1 -or $matches[0].Name -ine $VMName) { throw 'The exact VM was not uniquely resolved.' }
+        $vm = $matches[0]
+        $identities += "$($vm.Id)"
+        $identities += $vm.Id.ToString('N')
+        $snapshot.HostVm += [pscustomobject]@{
+            CapturedAtUtc = [datetime]::UtcNow.ToString('o'); Id = "$($vm.Id)"
+            State = "$($vm.State)"; Status = "$($vm.Status)"; Heartbeat = "$($vm.Heartbeat)"
+            UptimeSeconds = $vm.Uptime.TotalSeconds
+        }
+    }
+    catch { $snapshot.Errors += "Host VM observation: $($_.Exception.Message)" }
+    foreach ($channel in @('Microsoft-Windows-Hyper-V-VMMS/Admin', 'Microsoft-Windows-Hyper-V-Worker/Admin')) {
+        if ($vm) {
+            $snapshot.HostEvents += Get-Phase11InterruptionEvents -Channel $channel -StartUtc $startUtc -EndUtc $endUtc -TargetIdentities $identities
+        }
+        else {
+            $snapshot.HostEvents += [pscustomobject]@{ Channel = $channel; Measured = $false; Events = @(); Errors = @('Exact VM identity unavailable; lifecycle events were not collected by name.') }
+        }
+    }
+    $snapshot.Guest = [pscustomobject]@{ Attempted = $false; Reason = 'Exact running VM not observed; no guest connection or VM start was attempted.' }
+    if ($vm -and "$($vm.State)" -eq 'Running') {
+        try {
+            $fresh = @(Get-VM -Name $VMName -ErrorAction Stop)
+            if ($fresh.Count -eq 1) {
+                $snapshot.HostVm += [pscustomobject]@{
+                    CapturedAtUtc = [datetime]::UtcNow.ToString('o'); Id = "$($fresh[0].Id)"
+                    State = "$($fresh[0].State)"; Status = "$($fresh[0].Status)"; Heartbeat = "$($fresh[0].Heartbeat)"
+                    UptimeSeconds = $fresh[0].Uptime.TotalSeconds
+                }
+            }
+            if ($fresh.Count -ne 1 -or $fresh[0].Id -ne $vm.Id -or "$($fresh[0].State)" -ne 'Running') {
+                throw 'VM identity/state changed during host capture; guest collection was skipped.'
+            }
+            $readerDefinition = (Get-Command Get-Phase11InterruptionEvents -CommandType Function -ErrorAction Stop).Definition
+            $collector = {
+                param($StartText, $ReaderDefinition)
+                Set-Item Function:\Get-Phase11InterruptionEvents -Value ([scriptblock]::Create($ReaderDefinition)) -ErrorAction Stop
+                $out = [ordered]@{
+                    ComputerName = $env:COMPUTERNAME; CapturedAtUtc = [datetime]::UtcNow.ToString('o')
+                    OperatingSystem = $null; Services = @(); Processes = @(); ProcessesTruncated = $false; PendingReboot = @()
+                    Events = @(); Errors = @()
+                }
+                try {
+                    $out.OperatingSystem = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction Stop |
+                        Select-Object LastBootUpTime, LocalDateTime, FreePhysicalMemory
+                }
+                catch { $out.Errors += "Guest OS: $($_.Exception.Message)" }
+                try {
+                    $out.Services = @(Get-CimInstance Win32_Service -Filter "Name='CcmExec' OR Name='Winmgmt' OR Name='RpcSs' OR Name='vmicvmsession' OR Name='SMS_EXECUTIVE'" -OperationTimeoutSec 10 -ErrorAction Stop |
+                        Select-Object Name, State, StartMode, ProcessId)
+                }
+                catch { $out.Errors += "Guest services: $($_.Exception.Message)" }
+                try {
+                    $processes = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe' OR Name='wsmprovhost.exe' OR Name='WmiPrvSE.exe'" -OperationTimeoutSec 10 -ErrorAction Stop | Select-Object -First 21)
+                    $out.ProcessesTruncated = $processes.Count -gt 20
+                    $out.Processes = @($processes | Select-Object -First 20 -Property Name, ProcessId, ParentProcessId, CreationDate)
+                }
+                catch { $out.Errors += "Guest process metadata: $($_.Exception.Message)" }
+                foreach ($path in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')) {
+                    try { $out.PendingReboot += [pscustomobject]@{ Path = $path; Present = (Test-Path -LiteralPath $path -ErrorAction Stop) } }
+                    catch { $out.Errors += "Pending reboot '$path': $($_.Exception.Message)" }
+                }
+                $start = [datetime]::Parse($StartText).ToUniversalTime()
+                $end = [datetime]::UtcNow
+                $out.EventWindowEndUtc = $end.ToString('o')
+                foreach ($query in @(
+                        @{ Channel = 'System'; Id = @(1074, 1076, 41, 12, 13, 6005, 6006, 6008, 7031, 7034) },
+                        @{ Channel = 'Application'; Id = @(1000, 1001, 1026) },
+                        @{ Channel = 'Windows PowerShell'; Id = @(400, 403, 600) },
+                        @{ Channel = 'Microsoft-Windows-PowerShell/Operational'; Id = @(4100) },
+                        @{ Channel = 'Microsoft-Windows-WMI-Activity/Operational'; Id = @(5857, 5858, 5859, 5860, 5861) }
+                    )) {
+                    $out.Events += Get-Phase11InterruptionEvents -Channel $query.Channel -StartUtc $start -EndUtc $end -Id $query.Id
+                }
+                return [pscustomobject]$out
+            }
+            $snapshot.Guest = [pscustomobject]@{ Attempted = $true; ResultReceived = $false; Error = 'Guest collection did not return.' }
+            $guest = Invoke-VmCommand -VmName $VMName -VmDomainName $Domain -ScriptBlock $collector `
+                -ArgumentList $startUtc.ToString('o'), $readerDefinition `
+                -DisplayName 'Phase11-PKI interruption evidence' -SuppressLog -AsJob -TimeoutSeconds 90 `
+                -SessionMaxRetries 1 -SkipDomainFallback -RebootIfUnresponsive:$false
+            if (-not $guest -or $guest.ScriptBlockFailed -or -not $guest.ScriptBlockOutput) {
+                $details = if ($guest) { "$($guest.ErrorDetails)" } else { 'No diagnostic result returned.' }
+                $snapshot.Guest = [pscustomobject]@{ Attempted = $true; ResultReceived = $false; Error = $details }
+            }
+            elseif ($guest.ScriptBlockOutput.ComputerName -ine $VMName -or
+                -not $guest.ScriptBlockOutput.PSObject.Properties['Errors'] -or
+                -not $guest.ScriptBlockOutput.PSObject.Properties['Events']) {
+                $snapshot.Guest = [pscustomobject]@{ Attempted = $true; ResultReceived = $false; Error = 'Guest evidence had an invalid shape or a different computer identity.' }
+            }
+            else {
+                $snapshot.Guest = [pscustomobject]@{ Attempted = $true; ResultReceived = $true; Evidence = $guest.ScriptBlockOutput }
+            }
+        }
+        catch { $snapshot.Errors += "Guest interruption capture: $($_.Exception.Message)" }
+    }
+    try {
+        $content = ConvertTo-ConfigDiagnosticJson -Config $snapshot -Depth 12
+        return (Save-Phase11GuestLogs -VMName $VMName -DomainName $Domain -RoleLabel 'PKI-Interruption' `
+                -CollectedContent @{ 'VmInterruption.json' = $content })
+    }
+    catch {
+        Write-Log "[Phase 11] $VMName [PKI-Interruption]: interruption evidence could not be safely saved: $($_.Exception.Message)" -Warning
+        return @()
+    }
+}
+
 function Test-PKICertificatesOnVM {
     <#
     .SYNOPSIS
@@ -9169,11 +9386,19 @@ function Test-PKICertificatesOnVM {
         return $results
     }
 
+    $probeStartedUtc = [datetime]::UtcNow
     $result = Invoke-VmCommand -VmName $VMName -VmDomainName $Domain `
         -ScriptBlock $scriptBlock -ArgumentList $isPrimaryFlag `
         -DisplayName "Phase11-PKI-Certs-Test" -SuppressLog `
         -AsJob -TimeoutSeconds 300
 
+    $failureText = if ($result) { (@($result.ErrorDetails) + @($result.ScriptBlockOutput)) -join ' ' } else { '' }
+    if (-not $result -or $result.ChannelBroken -eq $true -or $result.TimedOut -eq $true -or
+        ($result.ScriptBlockFailed -and $failureText -match 'PSRemotingTransportException|Hyper-V socket|runspace.*(broken|closed)')) {
+        Add-Phase11Output "[Phase 11] $VMName [PKI-Interruption]: collecting VM lifecycle/transport evidence; certificate validation remains unverified."
+        try { $null = Save-Phase11VmInterruptionDiagnostics -VMName $VMName -Domain $Domain -ProbeStartedUtc $probeStartedUtc }
+        catch { Write-Log "[Phase 11] $VMName [PKI-Interruption]: diagnostic capture failed: $($_.Exception.Message)" -Warning }
+    }
     return (Format-TestResult -VMName $VMName -RoleLabel 'PKI-Certs' -Result $result)
 }
 
@@ -10481,12 +10706,13 @@ function Save-Phase11GuestLogs {
         logs without hand-running commands against the VM. Best-effort and
         non-fatal. Returns the List of host paths written (may be empty).
     #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Collect')]
     param(
         [Parameter(Mandatory)][string]$VMName,
         [Parameter(Mandatory)][string]$DomainName,
         [Parameter(Mandatory)][string]$RoleLabel,
-        [Parameter(Mandatory)][scriptblock]$Collector,
+        [Parameter(Mandatory, ParameterSetName = 'Collect')][scriptblock]$Collector,
+        [Parameter(Mandatory, ParameterSetName = 'Captured')][hashtable]$CollectedContent,
         [int]$TimeoutSeconds = 150
     )
 
@@ -10499,6 +10725,10 @@ function Save-Phase11GuestLogs {
         return $saved
     }
 
+    if ($PSCmdlet.ParameterSetName -eq 'Captured') {
+        $res = [pscustomobject]@{ ScriptBlockFailed = $false; ScriptBlockOutput = $CollectedContent }
+    }
+    else {
     try {
         $res = Invoke-VmCommand -VmName $VMName -VmDomainName $DomainName -ScriptBlock $Collector `
             -SuppressLog -AsJob -TimeoutSeconds $TimeoutSeconds -DisplayName "Pull $RoleLabel logs"
@@ -10506,6 +10736,7 @@ function Save-Phase11GuestLogs {
     catch {
         Write-Log "[Phase $Phase] $VMName [$RoleLabel]: log capture PSDirect call threw: $($_.Exception.Message)" -Warning -LogOnly
         return $saved
+    }
     }
     if (-not $res -or $res.ScriptBlockFailed -or -not ($res.ScriptBlockOutput -is [hashtable]) -or $res.ScriptBlockOutput.Count -eq 0) {
         # This used to collapse four very different causes into one useless string.
@@ -10543,7 +10774,8 @@ function Save-Phase11GuestLogs {
         try {
             Set-Content -LiteralPath $dest -Value $content -Encoding UTF8 -ErrorAction Stop
             $kb = [math]::Round(([System.Text.Encoding]::UTF8.GetByteCount($content)) / 1KB, 1)
-            Add-Phase11Output "[Phase $Phase] $VMName [$RoleLabel]: Pulled $name (${kb}KB tail) -> $dest"
+            $verb = if ($PSCmdlet.ParameterSetName -eq 'Captured') { 'Saved' } else { 'Pulled' }
+            Add-Phase11Output "[Phase $Phase] $VMName [$RoleLabel]: $verb $name (${kb}KB tail) -> $dest"
             $saved.Add($dest)
         }
         catch {
@@ -11788,7 +12020,7 @@ $Phase11SmsSiteLogCollector = {
     foreach ($signal in $transportSignals) { $transferDiagnostics += "PkgXferMgr: $signal" }
     $out['ContentTransferSmbDiagnostics.txt'] = ($transferDiagnostics -join "`r`n")
 
-    foreach ($name in @('InstallCMLog.log', 'DSC_Log.log', 'DSC_Status.txt')) {
+    foreach ($name in @('InstallCMLog.log', 'DSC_Log.log', 'DSC_Status.txt', 'OsdSourceImportDiagnostics.json')) {
         $path = "C:\staging\DSC\$name"
         try {
             $file = Get-Item -LiteralPath $path -ErrorAction Stop
@@ -12577,6 +12809,56 @@ function Get-ClientScriptValidationProbe {
             return $results
         }
 
+        $isMissingClientWmi = {
+            param([Exception]$Exception)
+            $cause = $Exception
+            for ($depth = 0; $cause -and $depth -lt 8; $depth++) {
+                if ($cause.HResult -in @(-2147217392, -2147217394) -or
+                    ($cause.GetType().FullName -eq 'Microsoft.Management.Infrastructure.CimException' -and
+                        [int]$cause.NativeErrorCode -in @(3, 5))) { return $true }
+                $cause = $cause.InnerException
+            }
+            return $false
+        }
+        $identityError = $null
+        try {
+            $clientIdentity = @(Get-CimInstance -Namespace 'root\ccm' -ClassName SMS_Client `
+                -OperationTimeoutSec 10 -ErrorAction Stop)
+        }
+        catch {
+            if (-not (& $isMissingClientWmi $_.Exception)) {
+                $results.Details.Add("WARN: ConfigMgr client identity could not be measured: $($_.Exception.Message)")
+                return $results
+            }
+            $identityError = $_.Exception.Message
+            $clientIdentity = @()
+        }
+        if ($clientIdentity.Count -eq 0) {
+            try {
+                $registered = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\SMS\Mobile Client' -ErrorAction Stop
+            }
+            catch {
+                $results.Details.Add("WARN: ConfigMgr full-client registration could not be measured: $($_.Exception.Message)")
+                return $results
+            }
+            if (-not $registered) {
+                $results.Skipped = $true
+                $results.Details.Add('INFO: CcmExec is present, but SMS_Client identity and full-client registration are absent; framework-only site-system components do not have client script policy or baselines.')
+            }
+            else {
+                $results.Details.Add("WARN: Full-client registration exists but SMS_Client identity is missing; client health is unverified. $identityError")
+            }
+            return $results
+        }
+        $clientType = 0
+        $clientVersion = $null
+        if ($clientIdentity.Count -ne 1 -or
+            -not [int]::TryParse("$($clientIdentity[0].ClientType)", [ref]$clientType) -or $clientType -ne 1 -or
+            -not [version]::TryParse("$($clientIdentity[0].ClientVersion)", [ref]$clientVersion)) {
+            $results.Details.Add('WARN: ConfigMgr returned an invalid full-client identity; script policy and baselines are unverified.')
+            return $results
+        }
+
         $machinePolicy = ''
         try {
             $machinePolicy = "$((Get-ExecutionPolicy -List -ErrorAction Stop |
@@ -12587,10 +12869,19 @@ function Get-ClientScriptValidationProbe {
         }
         catch { $results.Details.Add("WARN: PowerShell Group Policy could not be measured: $($_.Exception.Message)") }
 
+        $policyReadState = @{ Error = $null }
         $readClientPolicy = {
-            $configuration = @(Get-CimInstance -Namespace 'root\ccm\Policy\Machine\ActualConfig' `
-                -ClassName CCM_ClientAgentConfig -OperationTimeoutSec 10 -ErrorAction Stop |
-                Where-Object { $_.PSObject.Properties['PowerShellExecutionPolicy'] -and $null -ne $_.PowerShellExecutionPolicy })
+            $policyReadState.Error = $null
+            try {
+                $configuration = @(Get-CimInstance -Namespace 'root\ccm\Policy\Machine\ActualConfig' `
+                    -ClassName CCM_ClientAgentConfig -OperationTimeoutSec 10 -ErrorAction Stop |
+                    Where-Object { $_.PSObject.Properties['PowerShellExecutionPolicy'] -and $null -ne $_.PowerShellExecutionPolicy })
+            }
+            catch {
+                if (-not (& $isMissingClientWmi $_.Exception)) { throw }
+                $policyReadState.Error = $_.Exception.Message
+                return $null
+            }
             if ($configuration.Count -eq 0) { return $null }
             $values = @(
                 foreach ($item in $configuration) {
@@ -12612,10 +12903,13 @@ function Get-ClientScriptValidationProbe {
                     param([string]$ScheduleId)
                     $response = Invoke-CimMethod -Namespace 'root\ccm' -ClassName SMS_Client -MethodName TriggerSchedule `
                         -Arguments @{ sScheduleID = $ScheduleId } -OperationTimeoutSec 10 -ErrorAction Stop
+                    $value = if ($response -is [uint32] -or $response -is [int] -or $response -is [long]) { $response }
+                        else { $response.ReturnValue }
                     $returnValue = -1
-                    if (-not $response -or
-                        -not [int]::TryParse("$($response.ReturnValue)", [ref]$returnValue) -or $returnValue -ne 0) {
-                        throw "Machine-policy schedule $ScheduleId returned '$($response.ReturnValue)'."
+                    if ($null -eq $value -or
+                        -not [int]::TryParse("$value", [ref]$returnValue) -or $returnValue -ne 0) {
+                        $responseType = if ($null -eq $response) { '<no response>' } else { $response.GetType().FullName }
+                        throw "Machine-policy schedule $ScheduleId returned '$value' (response type=$responseType)."
                     }
                 }
                 try {
@@ -12638,7 +12932,8 @@ function Get-ClientScriptValidationProbe {
             }
             $policyNames = @{ 0 = 'AllSigned'; 1 = 'Bypass'; 2 = 'Restricted'; 3 = 'Unrestricted' }
             if ($null -eq $policy) {
-                $results.Details.Add('WARN: Effective ConfigMgr PowerShell policy is not present; policy receipt is unverified.')
+                $errorNote = if ($policyReadState.Error) { " $($policyReadState.Error)" } else { '' }
+                $results.Details.Add("WARN: Effective ConfigMgr PowerShell policy is not present; policy receipt is unverified.$errorNote")
             }
             elseif ($ExpectLabBypass -and $policy -ne 1) {
                 $results.Details.Add("WARN: Effective ConfigMgr PowerShellExecutionPolicy=$policy ($($policyNames[[int]$policy])); lab Bypass policy was not verified. Check MEMLABS-powershellbypass deployment, policy receipt, and competing client settings.")
@@ -16206,7 +16501,7 @@ function Resolve-EffectiveHierarchyCmRelease {
     }
 
     $configuredVersion = Resolve-CmVersionAlias -Version ([string]$releaseOptions.version)
-    $effectiveVersion = $configuredVersion
+    $effectiveVersion = $configuredVersion -replace '^(\d{4})-SR[1-9]\d*$', '$1'
     $baselineVersion = "$($releaseItem.thisParams.cmDownloadVersion.baselineVersion)".Trim()
     $baselineResolutionError = ''
     if ([bool]$releaseOptions.OfflineSCP) {
@@ -16524,6 +16819,177 @@ function Test-CMSiteWideFunctionality {
             return 'Problem'
         }
 
+        function Get-MemLabsOsdFileUsers {
+            param([Parameter(Mandatory)][string]$Path)
+
+            if (-not ('MemLabs.OsdFileUsers' -as [type])) {
+                Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace MemLabs {
+    public static class OsdFileUsers {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct UniqueProcess {
+            public int ProcessId;
+            public System.Runtime.InteropServices.ComTypes.FILETIME StartTime;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct ProcessInfo {
+            public UniqueProcess Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Application;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service;
+            public uint ApplicationType, Status, SessionId;
+            [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
+        }
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmStartSession(out uint session, int flags, StringBuilder key);
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmRegisterResources(uint session, uint files, string[] paths, uint apps, IntPtr processes, uint services, IntPtr names);
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] ProcessInfo[] processes, ref uint reasons);
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmEndSession(uint session);
+        public static ProcessInfo[] Get(string path) {
+            uint session;
+            int code = RmStartSession(out session, 0, new StringBuilder(33));
+            if (code != 0) throw new Win32Exception(code, "RmStartSession failed");
+            int closeCode = 0;
+            string stage = "RmRegisterResources";
+            ProcessInfo[] data = null;
+            uint count = 0, needed = 0, reasons = 0;
+            try {
+                code = RmRegisterResources(session, 1, new string[] { path }, 0, IntPtr.Zero, 0, IntPtr.Zero);
+                if (code == 0) {
+                    stage = "RmGetList (at most 64 possible users, three attempts)";
+                    for (int attempt = 0; attempt < 3; attempt++) {
+                        code = RmGetList(session, out needed, ref count, data, ref reasons);
+                        if (code != 234) break;
+                        if (needed > 64) break;
+                        count = needed;
+                        data = new ProcessInfo[count];
+                    }
+                }
+            }
+            finally { closeCode = RmEndSession(session); }
+            if (code != 0 || closeCode != 0)
+                throw new Win32Exception(code != 0 ? code : closeCode, stage + " returned " + code + "; RmEndSession returned " + closeCode);
+            if (data == null) return new ProcessInfo[0];
+            Array.Resize(ref data, (int)count);
+            return data;
+        }
+    }
+}
+'@
+            }
+            foreach ($user in @([MemLabs.OsdFileUsers]::Get($Path))) {
+                $fileTime = ([long]$user.Process.StartTime.dwHighDateTime -shl 32) -bor ([long]$user.Process.StartTime.dwLowDateTime -band 4294967295)
+                [pscustomobject]@{
+                    ProcessId = $user.Process.ProcessId
+                    ProcessStartedAtUtc = [datetime]::FromFileTimeUtc($fileTime).ToString('o')
+                    Application = $user.Application
+                    Service = $user.Service
+                }
+            }
+        }
+
+        function Get-MemLabsOsdSourceImportSnapshot {
+            param(
+                [Parameter(Mandatory)]$Failure,
+                [Parameter(Mandatory)][string]$Namespace,
+                [string]$Observation = 'FailureObserved'
+            )
+
+            $snapshot = [ordered]@{
+                CapturedAtUtc = [datetime]::UtcNow.ToString('o')
+                ComputerName = $env:COMPUTERNAME
+                Observation = $Observation
+                PackageId = $Failure.PackageId
+                SourceVersion = $Failure.SourceVersion
+                FailureAtUtc = $Failure.AtUtc.ToString('o')
+                Win32Error = $Failure.ErrorCode
+                FromPath = $Failure.FromPath
+                ToPath = $Failure.ToPath
+                SourcePackage = @()
+                Distribution = @()
+                Paths = @()
+                FileUserCaveat = 'Restart Manager lists possible local users, not proven blocking handles or share modes. Zero users does not prove a file is unlocked.'
+                Defender = [ordered]@{}
+                Errors = @()
+            }
+            foreach ($probe in @(
+                    @{ Class = 'SMS_PackageBaseclass'; Field = 'SourcePackage'; Properties = @('PackageID', 'SourceSite', 'SourceVersion', 'StoredPkgVersion', 'ActionInProgress') },
+                    @{ Class = 'SMS_PackageStatusDistPointsSummarizer'; Field = 'Distribution'; Properties = @('PackageID', 'SiteCode', 'State', 'SourceVersion', 'ServerNALPath') }
+                )) {
+                try {
+                    $rows = @(Get-CimInstance -Namespace $Namespace -ClassName $probe.Class -Filter "PackageID='$($Failure.PackageId)'" -OperationTimeoutSec 10 -ErrorAction Stop | Select-Object -First 21)
+                    if ($rows.Count -gt 20) { $snapshot.Errors += "$($probe.Class) truncated to 20 rows." }
+                    if ($probe.Field -eq 'SourcePackage' -and $rows.Count -ne 1) { $snapshot.Errors += "Source package metadata was not uniquely measured; found $($rows.Count) rows." }
+                    $snapshot[$probe.Field] = @($rows | Select-Object -First 20 -Property $probe.Properties)
+                }
+                catch { $snapshot.Errors += "$($probe.Class): $($_.Exception.Message)" }
+            }
+            $destination = [regex]::Match("$($Failure.ToPath)", '^(?<Root>[A-Za-z]:\\.+\\FileLib)\\(?<Prefix>[A-Fa-f0-9]{4})\\(?<Hash>[A-Fa-f0-9]{64})$')
+            if (-not $destination.Success -or
+                $destination.Groups['Hash'].Value.Substring(0, 4) -ine $destination.Groups['Prefix'].Value -or
+                [IO.Path]::GetDirectoryName("$($Failure.FromPath)") -ine $destination.Groups['Root'].Value) {
+                $snapshot.Errors += 'No correlated local FileLib rename paths were measured; file metadata and file users were not probed.'
+                return [pscustomobject]$snapshot
+            }
+            $filePaths = @("$($Failure.FromPath)", "$($Failure.ToPath)")
+            $paths = @($filePaths + @([IO.Path]::GetDirectoryName("$($Failure.ToPath)"), $destination.Groups['Root'].Value) | Select-Object -Unique)
+            foreach ($path in $paths) {
+                $state = [ordered]@{ Path = $path; Exists = $null; Attributes = ''; Length = $null; ModifiedUtc = $null; Owner = ''; Sddl = ''; UsersMeasured = $false; PossibleUsers = @(); Errors = @() }
+                try {
+                    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+                    $state.Exists = $true
+                    $state.Attributes = "$($item.Attributes)"
+                    if (-not $item.PSIsContainer) { $state.Length = $item.Length }
+                    $state.ModifiedUtc = $item.LastWriteTimeUtc.ToString('o')
+                    try {
+                        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+                        $state.Owner = "$($acl.Owner)"
+                        $state.Sddl = "$($acl.Sddl)"
+                    }
+                    catch { $state.Errors += "ACL: $($_.Exception.Message)" }
+                    if ($path -in $filePaths) {
+                        try {
+                            $state.PossibleUsers = @(Get-MemLabsOsdFileUsers -Path $path)
+                            $state.UsersMeasured = $true
+                        }
+                        catch { $state.Errors += "Possible local file users: $($_.Exception.Message)" }
+                    }
+                }
+                catch [Management.Automation.ItemNotFoundException] { $state.Exists = $false }
+                catch { $state.Errors += "Metadata: $($_.Exception.Message)" }
+                $snapshot.Paths += [pscustomobject]$state
+            }
+            try {
+                $status = Get-MpComputerStatus -ErrorAction Stop
+                $snapshot.Defender.Status = $status | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, AMProductVersion
+                $preferences = Get-MpPreference -ErrorAction Stop
+                $snapshot.Defender.ExclusionPaths = @($preferences.ExclusionPath | Select-Object -First 20)
+                $snapshot.Defender.ExclusionPathsTruncated = @($preferences.ExclusionPath).Count -gt 20
+            }
+            catch { $snapshot.Errors += "Defender state: $($_.Exception.Message)" }
+            try {
+                $events = @(Get-WinEvent -FilterHashtable @{
+                        LogName = 'Microsoft-Windows-Windows Defender/Operational'
+                        StartTime = $Failure.AtUtc.ToLocalTime().AddMinutes(-2)
+                        EndTime = [datetime]::Now
+                        Id = @(1116, 1117, 1123, 1124, 5007)
+                    } -MaxEvents 21 -ErrorAction Stop)
+                $snapshot.Defender.EventsTruncated = $events.Count -gt 20
+                $snapshot.Defender.Events = @($events | Select-Object -First 20 -Property TimeCreated, Id, RecordId, @{ Name = 'Message'; Expression = { "$($_.Message)".Substring(0, [math]::Min(2000, "$($_.Message)".Length)) } })
+            }
+            catch {
+                if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $snapshot.Defender.Events = @() }
+                else { $snapshot.Errors += "Defender events: $($_.Exception.Message)" }
+            }
+            return [pscustomobject]$snapshot
+        }
+
         function ConvertFrom-MemLabsOsdTransferEvent {
             param([Parameter(Mandatory)][string]$Line)
 
@@ -16531,6 +16997,12 @@ function Test-CMSiteWideFunctionality {
                 'Sending thread starting for Job:\s*\d+,\s*package:\s*(?<PackageId>[A-Za-z0-9]{8}),\s*Version:\s*(?<Version>\d+).*?\bserver:\s*(?<DP>[^,\s]+)',
                 [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
             $kind = 'TransferStarted'
+            if (-not $entry.Success) {
+                $entry = [regex]::Match($Line,
+                    'MoveFileW failed for (?<FromPath>.+?) to (?<ToPath>.+?)(?=\s+\$\$<|\]LOG\]!)',
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                $kind = 'SourceImportRenameFailed'
+            }
             if (-not $entry.Success) {
                 $entry = [regex]::Match($Line,
                     'Adding (?<FileName>.+) file in (?<PackageId>[A-Za-z0-9]{8})\.(?<Version>\d+)\.',
@@ -16544,8 +17016,31 @@ function Test-CMSiteWideFunctionality {
                 $kind = 'PackageTransferred'
             }
             if (-not $entry.Success) {
-                if ($Line -match 'Sending thread starting for Job:|Adding .+ file in |Finished sending SWD package') {
-                    throw "Malformed PkgXferMgr transfer record: $Line"
+                $entry = [regex]::Match($Line,
+                    'Received package (?<PackageId>[A-Za-z0-9]{8}) version (?<Version>\d+)\.',
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                $kind = 'SourceImportStarted'
+            }
+            if (-not $entry.Success) {
+                $entry = [regex]::Match($Line,
+                    'STATMSG:\s*ID=4402\b.*?\bISTR0="(?<PackageId>[A-Za-z0-9]{8})".*?\bLE=0X(?<ErrorCode>[0-9A-F]+)\b',
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                $kind = 'SourceImportFailed'
+            }
+            if (-not $entry.Success) {
+                $entry = [regex]::Match($Line, 'Created retry instruction for job \S+',
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                $kind = 'SourceImportRetryScheduled'
+            }
+            if (-not $entry.Success) {
+                $entry = [regex]::Match($Line,
+                    'Despooler (?:successfully executed one instruction|failed to execute the instruction)',
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                $kind = 'SourceImportEnded'
+            }
+            if (-not $entry.Success) {
+                if ($Line -match 'Sending thread starting for Job:|Adding .+ file in |Finished sending SWD package|Received package |MoveFileW failed for |STATMSG:\s*ID=4402\b|Created retry instruction for job') {
+                    throw "Malformed PkgXferMgr/despool content record: $Line"
                 }
                 return
             }
@@ -16560,7 +17055,7 @@ function Test-CMSiteWideFunctionality {
                 $dateField = [regex]::Match($Line, '\bdate="(?<Date>\d{1,2}-\d{1,2}-\d{4})"')
                 $timeField = [regex]::Match($Line, '\btime="(?<Time>\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?)(?<Offset>[+-]\d+)"')
                 if (-not $dateField.Success -or -not $timeField.Success) {
-                    throw "No supported timestamp in PkgXferMgr transfer record: $Line"
+                    throw "No supported timestamp in OSD content record: $Line"
                 }
                 $dateText = $dateField.Groups['Date'].Value
                 $timeText = $timeField.Groups['Time'].Value
@@ -16569,22 +17064,30 @@ function Test-CMSiteWideFunctionality {
             $stamp = [datetime]::MinValue
             $offsetMinutes = 0
             $sourceVersion = 0
+            [uint32]$errorCode = 0
+            $hasVersion = $kind -notin 'SourceImportFailed', 'SourceImportRenameFailed', 'SourceImportRetryScheduled', 'SourceImportEnded'
             if (-not [datetime]::TryParseExact("$dateText $timeText",
                     [string[]]@('M-d-yyyy HH:mm:ss.FFFFFFF', 'M-d-yyyy HH:mm:ss'),
                     [System.Globalization.CultureInfo]::InvariantCulture,
                     [System.Globalization.DateTimeStyles]::None, [ref]$stamp) -or
                 -not [int]::TryParse($offsetText, [ref]$offsetMinutes) -or
                 [math]::Abs([long]$offsetMinutes) -gt 840 -or
-                -not [int]::TryParse($entry.Groups['Version'].Value, [ref]$sourceVersion) -or
-                $sourceVersion -lt 1) {
-                throw "Invalid timestamp or version in PkgXferMgr transfer record: $Line"
+                ($hasVersion -and (-not [int]::TryParse($entry.Groups['Version'].Value, [ref]$sourceVersion) -or
+                    $sourceVersion -lt 1)) -or
+                ($kind -eq 'SourceImportFailed' -and -not [uint32]::TryParse($entry.Groups['ErrorCode'].Value,
+                    [System.Globalization.NumberStyles]::HexNumber,
+                    [System.Globalization.CultureInfo]::InvariantCulture, [ref]$errorCode))) {
+                throw "Invalid timestamp or version in OSD content record: $Line"
             }
             $thread = [regex]::Match($Line, '\bthread="?(?<ThreadId>\d+)')
-            if (-not $thread.Success) { throw "No thread identity in PkgXferMgr transfer record: $Line" }
+            if (-not $thread.Success) { throw "No thread identity in OSD content record: $Line" }
             $atUtc = [datetimeoffset]::new($stamp, [timespan]::FromMinutes(-$offsetMinutes)).UtcDateTime
             $startedAtUtc = $null
             $sortOrder = 1
             if ($kind -eq 'TransferStarted') { $startedAtUtc = $atUtc; $sortOrder = 0 }
+            elseif ($kind -eq 'SourceImportStarted') { $sortOrder = 0 }
+            elseif ($kind -eq 'SourceImportRetryScheduled') { $sortOrder = 2 }
+            elseif ($kind -eq 'SourceImportEnded') { $sortOrder = 3 }
             [pscustomobject]@{
                 PackageId = $entry.Groups['PackageId'].Value
                 DP = $entry.Groups['DP'].Value.TrimEnd('\')
@@ -16592,6 +17095,9 @@ function Test-CMSiteWideFunctionality {
                 Kind = $kind
                 FileName = $entry.Groups['FileName'].Value
                 ThreadId = $thread.Groups['ThreadId'].Value
+                ErrorCode = $errorCode
+                FromPath = $entry.Groups['FromPath'].Value
+                ToPath = $entry.Groups['ToPath'].Value
                 AtUtc = $atUtc
                 StartedAtUtc = $startedAtUtc
                 SortOrder = $sortOrder
@@ -16604,6 +17110,9 @@ function Test-CMSiteWideFunctionality {
             $events = [System.Collections.Generic.List[object]]::new()
             $starts = [System.Collections.Generic.List[object]]::new()
             $progress = [System.Collections.Generic.List[object]]::new()
+            $sourceRetries = [System.Collections.Generic.List[object]]::new()
+            $sourceFailures = [System.Collections.Generic.List[object]]::new()
+            $failureKeys = @{}
             $smsDir = ''
             foreach ($key in @('HKLM:\SOFTWARE\Microsoft\SMS\Identification', 'HKLM:\SOFTWARE\Microsoft\SMS\Setup')) {
                 try {
@@ -16615,15 +17124,20 @@ function Test-CMSiteWideFunctionality {
                 }
                 if ($smsDir) { break }
             }
-            $foundLog = $false
+            $foundLogs = @{ PkgXferMgr = $false; despool = $false }
             if ($smsDir) {
+                foreach ($logName in @('PkgXferMgr', 'despool')) {
                 foreach ($extension in @('.log', '.lo_')) {
-                    $path = Join-Path $smsDir "Logs\PkgXferMgr$extension"
+                    $path = Join-Path $smsDir "Logs\$logName$extension"
                     try {
                         if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
-                        $foundLog = $true
+                        $foundLogs[$logName] = $true
+                        $pattern = 'Sending thread starting for Job:|Adding .+ file in |Finished sending SWD package'
+                        if ($logName -eq 'despool') {
+                            $pattern = 'Received package |MoveFileW failed for |STATMSG:\s*ID=4402\b|Created retry instruction for job|Despooler (?:successfully executed one instruction|failed to execute the instruction)'
+                        }
                         foreach ($line in @(Get-Content -LiteralPath $path -Tail 10000 -ErrorAction Stop |
-                                Where-Object { $_ -match 'Sending thread starting for Job:|Adding .+ file in |Finished sending SWD package' })) {
+                                Where-Object { $_ -match $pattern })) {
                             try { $events.Add((ConvertFrom-MemLabsOsdTransferEvent -Line "$line")) }
                             catch {
                                 $message = "DIAG: OSD transfer-evidence parse failed in '$path': $($_.Exception.Message)"
@@ -16636,15 +17150,71 @@ function Test-CMSiteWideFunctionality {
                         if (-not $Details.Contains($message)) { $Details.Add($message) }
                     }
                 }
+                }
             }
-            if (-not $foundLog) {
+            if (-not $foundLogs.PkgXferMgr) {
                 $message = 'DIAG: PkgXferMgr transfer evidence was not measured; no readable log path was found. A pending state is not proof of progress.'
                 if (-not $Details.Contains($message)) { $Details.Add($message) }
             }
+            if (-not $foundLogs.despool) {
+                $message = 'DIAG: Native source-import retry evidence was not measured; no despool log path was found. The normal no-progress deadline still applies.'
+                if (-not $Details.Contains($message)) { $Details.Add($message) }
+            }
             $sessions = @{}
+            $imports = @{}
             $uncorrelated = $false
+            $uncorrelatedImport = $false
             foreach ($transferEvent in @($events | Sort-Object AtUtc, SortOrder)) {
-                if ($transferEvent.Kind -eq 'TransferStarted') {
+                if ($transferEvent.Kind -eq 'SourceImportStarted') {
+                    $imports[$transferEvent.ThreadId] = @{ Start = $transferEvent; Failure = $null; Rename = $null }
+                }
+                elseif ($transferEvent.Kind -eq 'SourceImportRenameFailed') {
+                    $import = $imports[$transferEvent.ThreadId]
+                    if ($import -and $import.Start.AtUtc -le $transferEvent.AtUtc) { $import.Rename = $transferEvent }
+                }
+                elseif ($transferEvent.Kind -eq 'SourceImportFailed') {
+                    $import = $imports[$transferEvent.ThreadId]
+                    if ($import -and $import.Start.PackageId -ieq $transferEvent.PackageId -and
+                        $import.Start.AtUtc -le $transferEvent.AtUtc) {
+                        $import.Failure = $transferEvent
+                        $failureKey = "$($transferEvent.PackageId)|$($import.Start.SourceVersion)|$($transferEvent.AtUtc.ToString('o'))"
+                        if (-not $failureKeys.ContainsKey($failureKey)) {
+                            $failureKeys[$failureKey] = $true
+                            $fromPath = ''
+                            $toPath = ''
+                            if ($import.Rename -and $import.Rename.AtUtc -le $transferEvent.AtUtc) {
+                                $fromPath = $import.Rename.FromPath
+                                $toPath = $import.Rename.ToPath
+                            }
+                            $sourceFailures.Add([pscustomobject]@{
+                                    PackageId = $transferEvent.PackageId; SourceVersion = $import.Start.SourceVersion
+                                    AtUtc = $transferEvent.AtUtc; ErrorCode = $transferEvent.ErrorCode
+                                    FromPath = $fromPath; ToPath = $toPath
+                                })
+                        }
+                    }
+                    else {
+                        $imports.Remove($transferEvent.ThreadId)
+                        $uncorrelatedImport = $true
+                    }
+                }
+                elseif ($transferEvent.Kind -eq 'SourceImportRetryScheduled') {
+                    $import = $imports[$transferEvent.ThreadId]
+                    if ($import -and $import.Failure -and $import.Failure.ErrorCode -eq 5 -and
+                        $import.Failure.AtUtc -le $transferEvent.AtUtc) {
+                        $sourceRetries.Add([pscustomobject]@{
+                                PackageId = $import.Start.PackageId; DP = ''; SourceVersion = $import.Start.SourceVersion
+                                Kind = $transferEvent.Kind; Identity = 'SourceImportRetryScheduled'
+                                AtUtc = $transferEvent.AtUtc; SortOrder = 1
+                                FailureAtUtc = $import.Failure.AtUtc; ErrorCode = $import.Failure.ErrorCode
+                            })
+                    }
+                    $imports.Remove($transferEvent.ThreadId)
+                }
+                elseif ($transferEvent.Kind -eq 'SourceImportEnded') {
+                    $imports.Remove($transferEvent.ThreadId)
+                }
+                elseif ($transferEvent.Kind -eq 'TransferStarted') {
                     $sessions[$transferEvent.ThreadId] = $transferEvent
                     $starts.Add($transferEvent)
                 }
@@ -16672,7 +17242,14 @@ function Test-CMSiteWideFunctionality {
                 $message = 'DIAG: Some file-copy records had no matching package/version sending thread in the bounded log tail; they were not used as progress.'
                 if (-not $Details.Contains($message)) { $Details.Add($message) }
             }
-            [pscustomobject]@{ Starts = $starts.ToArray(); Progress = $progress.ToArray() }
+            if ($uncorrelatedImport) {
+                $message = 'DIAG: Some despool import failures had no matching package/version receive record on the same thread in the bounded log tail; they did not authorize extra waiting.'
+                if (-not $Details.Contains($message)) { $Details.Add($message) }
+            }
+            [pscustomobject]@{
+                Starts = $starts.ToArray(); Progress = $progress.ToArray(); SourceRetries = $sourceRetries.ToArray()
+                SourceFailures = $sourceFailures.ToArray()
+            }
         }
 
         function Get-MemLabsOsdContentWaitState {
@@ -16680,6 +17257,7 @@ function Test-CMSiteWideFunctionality {
                 [object[]]$PendingTargets,
                 [object[]]$TransferStarts,
                 [object[]]$ProgressEvents = @(),
+                [object[]]$SourceImportRetries = @(),
                 [Parameter(Mandatory)][datetime]$StartedAtUtc,
                 [Parameter(Mandatory)][datetime]$NowUtc,
                 [Parameter(Mandatory)][hashtable]$TransferClocks,
@@ -16698,7 +17276,7 @@ function Test-CMSiteWideFunctionality {
                         Kind = 'TransferStarted'; Identity = 'TransferStarted'; AtUtc = $start.StartedAtUtc; SortOrder = 0
                     }
                 }
-            ) + @($ProgressEvents)
+            ) + @($ProgressEvents) + @($SourceImportRetries)
             $targets = [System.Collections.Generic.List[object]]::new()
             foreach ($target in $PendingTargets) {
                 $sourceVersion = 0
@@ -16715,6 +17293,7 @@ function Test-CMSiteWideFunctionality {
                         LastProgressUtc = $StartedAtUtc; LastVerifiedProgressUtc = $null
                         LastKind = 'ValidationStarted'; Seen = @{}; CopiedFiles = 0; TransferCompleted = $false
                         SourceWasPending = ($storedMeasured -and $storedVersion -lt $sourceVersion)
+                        SourceImportRetryScheduledUtc = $null; SourceImportFailureUtc = $null
                         BrokenDeadlineUtc = $null
                     }
                 }
@@ -16724,30 +17303,47 @@ function Test-CMSiteWideFunctionality {
                         $sameDp = $actualDp -ieq $wantedDp -or (
                             (-not $actualDp.Contains('.') -or -not $wantedDp.Contains('.')) -and
                             ($actualDp -split '\.')[0] -ieq ($wantedDp -split '\.')[0])
-                        "$($_.PackageId)" -ieq "$($target.PackageId)" -and $sameDp -and
+                        "$($_.PackageId)" -ieq "$($target.PackageId)" -and
+                        ($sameDp -or $_.Kind -eq 'SourceImportRetryScheduled') -and
                         $_.SourceVersion -eq $sourceVersion -and $_.AtUtc -ge $StartedAtUtc -and $_.AtUtc -le $NowUtc
                     })
                 if ($clock.SourceWasPending -and $storedMeasured -and $storedVersion -ge $sourceVersion) {
                     $eligible += [pscustomobject]@{
                         Kind = 'SourceContentReady'; Identity = 'SourceContentReady'; AtUtc = $NowUtc; SortOrder = 1
                     }
-                    $clock.SourceWasPending = $false
                 }
                 foreach ($transferEvent in @($eligible | Sort-Object AtUtc, SortOrder)) {
                     if ($clock.Seen.ContainsKey($transferEvent.Identity)) { continue }
                     if ($transferEvent.Kind -eq 'TransferStarted' -and $TransferClocks.ContainsKey($key)) { continue }
+                    if ($transferEvent.Kind -eq 'SourceImportRetryScheduled' -and
+                        (-not $clock.SourceWasPending -or $transferEvent.ErrorCode -ne 5 -or
+                            $transferEvent.FailureAtUtc -lt $StartedAtUtc -or
+                            $TransferClocks.ContainsKey($key) -or $clock.CopiedFiles -gt 0 -or $clock.TransferCompleted)) {
+                        continue
+                    }
                     if ($null -ne $clock.BrokenDeadlineUtc) { break }
                     $budget = $PreparationWaitSeconds
                     if ($TransferClocks.ContainsKey($key) -or $clock.CopiedFiles -gt 0 -or $clock.TransferCompleted) {
                         $budget = $TransferWaitSeconds
                     }
                     $previousDeadline = $clock.LastProgressUtc.AddSeconds($budget)
+                    if ($clock.SourceWasPending -and $null -ne $clock.SourceImportRetryScheduledUtc -and
+                        -not $TransferClocks.ContainsKey($key) -and $clock.CopiedFiles -eq 0 -and
+                        -not $clock.TransferCompleted) {
+                        $previousDeadline = $overallDeadline
+                    }
                     if ($transferEvent.AtUtc -gt $previousDeadline) {
                         $clock.BrokenDeadlineUtc = $previousDeadline
                         break
                     }
                     if ($transferEvent.AtUtc -gt $overallDeadline) { continue }
                     $clock.Seen[$transferEvent.Identity] = $true
+                    if ($transferEvent.Kind -eq 'SourceImportRetryScheduled') {
+                        $clock.SourceImportRetryScheduledUtc = $transferEvent.AtUtc
+                        $clock.SourceImportFailureUtc = $transferEvent.FailureAtUtc
+                        continue
+                    }
+                    if ($transferEvent.Kind -eq 'SourceContentReady') { $clock.SourceWasPending = $false }
                     if ($transferEvent.Kind -eq 'TransferStarted') { $TransferClocks[$key] = $transferEvent.AtUtc }
                     elseif ($transferEvent.Kind -eq 'FileCopiedToStaging') { $clock.CopiedFiles++ }
                     elseif ($transferEvent.Kind -eq 'PackageTransferred') { $clock.TransferCompleted = $true }
@@ -16770,6 +17366,13 @@ function Test-CMSiteWideFunctionality {
                     $budget = $TransferWaitSeconds
                 }
                 $noProgressDeadline = $clock.LastProgressUtc.AddSeconds($budget)
+                $retryPending = $clock.SourceWasPending -and $null -ne $clock.SourceImportRetryScheduledUtc -and
+                    $storedMeasured -and $storedVersion -lt $sourceVersion -and $null -eq $transferStart -and
+                    $clock.CopiedFiles -eq 0 -and -not $clock.TransferCompleted
+                if ($retryPending) {
+                    $stage = 'SourceImportRetry'
+                    $noProgressDeadline = $overallDeadline
+                }
                 if ($null -ne $clock.BrokenDeadlineUtc -and $clock.BrokenDeadlineUtc -lt $noProgressDeadline) {
                     $noProgressDeadline = $clock.BrokenDeadlineUtc
                 }
@@ -16777,7 +17380,11 @@ function Test-CMSiteWideFunctionality {
                 $limitKind = 'NoVerifiedProgress'
                 if ($overallDeadline -le $deadline) { $deadline = $overallDeadline; $limitKind = 'OverallHardCap' }
                 $noProgressSeconds = [math]::Max(0, [int]($NowUtc - $clock.LastProgressUtc).TotalSeconds)
-                $description = "${budget}s without verified forward progress; lastClockEvidence=$($clock.LastKind) atUtc=$($clock.LastProgressUtc.ToString('o')) copiedFiles=$($clock.CopiedFiles) deadlineUtc=$($deadline.ToString('o')) overallDeadlineUtc=$($overallDeadline.ToString('o')); intra-file byte progress is unmeasured"
+                $windowDescription = "${budget}s without verified forward progress"
+                if ($retryPending) {
+                    $windowDescription = "Source import failed with Win32 5 atUtc=$($clock.SourceImportFailureUtc.ToString('o')); allowing the scheduled native despooler retry atUtc=$($clock.SourceImportRetryScheduledUtc.ToString('o')) within the unchanged overall hard cap; the failure is not verified progress"
+                }
+                $description = "$windowDescription; lastClockEvidence=$($clock.LastKind) atUtc=$($clock.LastProgressUtc.ToString('o')) copiedFiles=$($clock.CopiedFiles) deadlineUtc=$($deadline.ToString('o')) overallDeadlineUtc=$($overallDeadline.ToString('o')); intra-file byte progress is unmeasured"
                 $targets.Add([pscustomobject]@{
                         Key = $key; PackageId = "$($target.PackageId)"; DP = $wantedDp
                         SourceVersion = $sourceVersion; SourceSite = "$($target.SourceSite)"
@@ -16788,6 +17395,8 @@ function Test-CMSiteWideFunctionality {
                         NoProgressSeconds = $noProgressSeconds; VerifiedCopiedFiles = $clock.CopiedFiles
                         OverallDeadlineUtc = $overallDeadline; LimitKind = $limitKind
                         IntraFileBytesMeasured = $false; SourceStoredVersionMeasured = $storedMeasured
+                        SourceImportRetryScheduledAtUtc = $clock.SourceImportRetryScheduledUtc
+                        SourceImportFailureAtUtc = $clock.SourceImportFailureUtc
                         RemainingSeconds = [math]::Max(0, [int][math]::Ceiling(($deadline - $NowUtc).TotalSeconds))
                         Expired = $NowUtc -ge $deadline; Description = $description
                     })
@@ -16829,6 +17438,8 @@ function Test-CMSiteWideFunctionality {
             OsdContentSourceSiteCodes = [System.Collections.Generic.List[string]]::new()
             OsdContentWaitProblems = [System.Collections.Generic.List[string]]::new()
             OsdContentWaitTargets = @()
+            OsdSourceImportDiagnostics = [System.Collections.Generic.List[object]]::new()
+            OsdSourceImportDiagnosticsTruncated = $false
         }
 
         $getContentTransferFailureEvidence = {
@@ -18069,6 +18680,17 @@ SELECT CAST(dbo.fnIsPkgVersionAvailable(@pkg, @site, @version) AS INT) AS Availa
             $osdTransferClocks = @{}
             $osdProgressClocks = @{}
             $osdClockDescriptions = @{}
+            $osdSourceDiagnosticKeys = @{}
+            $osdSourceDiagnosticRunId = [guid]::NewGuid().ToString('N')
+            $results.OsdSourceImportDiagnosticRunId = $osdSourceDiagnosticRunId
+            $saveOsdSourceDiagnosticCache = {
+                try {
+                    @{ RunId = $osdSourceDiagnosticRunId; StartedAtUtc = $pendingStart.ToUniversalTime().ToString('o'); Captures = @($results.OsdSourceImportDiagnostics.ToArray()); Truncated = $results.OsdSourceImportDiagnosticsTruncated } |
+                        ConvertTo-Json -Depth 10 -ErrorAction Stop |
+                        Set-Content -LiteralPath 'C:\staging\DSC\OsdSourceImportDiagnostics.json' -Encoding UTF8 -ErrorAction Stop
+                }
+                catch { $results.Details.Add("WARN: Could not persist source-import diagnostic cache: $($_.Exception.Message)") }
+            }
             $pendingOsdContent = @()
             try { $pendingOsdContent = @(& $readPendingOsdContent) }
             catch {
@@ -18079,20 +18701,43 @@ SELECT CAST(dbo.fnIsPkgVersionAvailable(@pkg, @site, @version) AS INT) AS Availa
             if ($pendingOsdContent.Count -gt 0 -and $results.OsdContentWaitProblems.Count -eq 0) {
                 $osdContentWaitStarted = $true
                 $pendingStart = Get-Date
+                $results.OsdSourceImportDiagnosticStartedAtUtc = $pendingStart.ToUniversalTime().ToString('o')
                 $initialPendingSummary = @($pendingOsdContent | ForEach-Object {
                         "$($_.PackageId) '$($_.Name)' on $($_.DP) is $($_.StateName) (State=$($_.State), SourceSite=$($_.SourceSite), SourceVersion=$($_.SourceVersion), StoredPkgVersion=$($_.StoredPkgVersion))"
                     }) -join '; '
-                $results.Details.Add("INFO: Required OSD content has ${osdContentWaitSeconds}s without verified progress per package/DP/version and a ${osdOverallWaitSeconds}s overall hard cap. A first transfer start seeds its transfer window; unique staged-file confirmations, package-transfer completion and observed source-content readiness renew progress. Retries, pending states and log freshness do not: $initialPendingSummary")
+                $results.Details.Add("INFO: Required OSD content has ${osdContentWaitSeconds}s without verified progress per package/DP/version and a ${osdOverallWaitSeconds}s overall hard cap. A first transfer start seeds its transfer window; unique staged-file confirmations, package-transfer completion and observed source-content readiness renew progress. A correlated native despooler retry after a source-import Win32 5 failure may use the existing hard cap while local source content is missing; the failure does not count as progress. Other retries, pending states and log freshness do not renew progress: $initialPendingSummary")
                 while ($pendingOsdContent.Count -gt 0 -and $results.OsdContentWaitProblems.Count -eq 0) {
                     $now = Get-Date
                     $elapsedSeconds = [int]($now - $pendingStart).TotalSeconds
                     try {
                         $transferEvidence = Get-MemLabsOsdTransferEvidence -Details $results.Details
+                        foreach ($failure in @($transferEvidence.SourceFailures | Where-Object { $_.ErrorCode -eq 5 })) {
+                            $matching = @($pendingOsdContent | Where-Object {
+                                    $_.PackageId -ieq $failure.PackageId -and "$($_.SourceVersion)" -eq "$($failure.SourceVersion)" -and
+                                    "$($_.StoredPkgVersion)" -match '^\d+$' -and [long]$_.StoredPkgVersion -lt [long]$_.SourceVersion
+                                })
+                            $key = "$($failure.PackageId)|$($failure.SourceVersion)"
+                            if ($matching.Count -eq 0 -or $osdSourceDiagnosticKeys.ContainsKey($key)) { continue }
+                            if ($osdSourceDiagnosticKeys.Count -ge 3) {
+                                if (-not $results.OsdSourceImportDiagnosticsTruncated) {
+                                    $results.OsdSourceImportDiagnosticsTruncated = $true
+                                    $results.Details.Add('WARN: Source-import diagnostics were limited to three package/version pairs; further failures remain in the raw logs.')
+                                    & $saveOsdSourceDiagnosticCache
+                                }
+                                continue
+                            }
+                            $osdSourceDiagnosticKeys[$key] = $failure
+                            $capture = Get-MemLabsOsdSourceImportSnapshot -Failure $failure -Namespace $ns
+                            $results.OsdSourceImportDiagnostics.Add($capture)
+                            $results.Details.Add("DIAG: Captured source-import failure metadata for $key; errors=$($capture.Errors.Count). Possible file users are not proof of the blocking handle.")
+                            & $saveOsdSourceDiagnosticCache
+                        }
                         $transferStarts = @($transferEvidence.Starts)
                         $now = Get-Date
                         $elapsedSeconds = [int]($now - $pendingStart).TotalSeconds
                         $waitState = Get-MemLabsOsdContentWaitState -PendingTargets $pendingOsdContent `
                             -TransferStarts $transferStarts -ProgressEvents @($transferEvidence.Progress) `
+                            -SourceImportRetries @($transferEvidence.SourceRetries) `
                             -StartedAtUtc $pendingStart.ToUniversalTime() `
                             -NowUtc $now.ToUniversalTime() -TransferClocks $osdTransferClocks `
                             -ProgressClocks $osdProgressClocks -PreparationWaitSeconds $osdPreparationWaitSeconds `
@@ -18177,6 +18822,10 @@ SELECT CAST(dbo.fnIsPkgVersionAvailable(@pkg, @site, @version) AS INT) AS Availa
                 $results.Passed = $false
                 $results.Details.Add("FAIL: Required OSD content entered a problem state; not extending the wait for other targets: $($results.OsdContentWaitProblems -join '; ')")
             }
+            foreach ($failure in @($osdSourceDiagnosticKeys.Values)) {
+                $results.OsdSourceImportDiagnostics.Add((Get-MemLabsOsdSourceImportSnapshot -Failure $failure -Namespace $ns -Observation 'ConvergenceWaitExit'))
+            }
+            if ($osdSourceDiagnosticKeys.Count -gt 0) { & $saveOsdSourceDiagnosticCache }
 
             $getOsdContentFailureDiagnostic = {
                 param($Package, [string]$RequiredDp, [string]$StateDescription)
@@ -18995,14 +19644,15 @@ SELECT CAST(dbo.fnIsPkgVersionAvailable(@pkg, @site, @version) AS INT) AS Availa
                 if (-not $offlineSup) {
                     try {
                         $cmCategories = @(Invoke-CmWmiQueryWithRetry -Namespace $ns -Class 'SMS_UpdateCategoryInstance' `
-                            -Filter "IsSubscribed=TRUE AND (CategoryTypeName='Product' OR CategoryTypeName='UpdateClassification')" `
+                            -Filter "CategoryTypeName='Product' OR CategoryTypeName='UpdateClassification'" `
                             -Label 'CM SUP subscription' -Details $results.Details)
                         foreach ($category in $cmCategories) {
                             if ($category.CategoryTypeName -notin @('Product', 'UpdateClassification') -or
-                                $category.IsSubscribed -isnot [bool] -or -not $category.IsSubscribed) {
-                                throw 'The CM provider returned an invalid subscribed product/classification row.'
+                                $category.IsSubscribed -isnot [bool]) {
+                                throw 'The CM provider returned an invalid product/classification subscription row.'
                             }
                         }
+                        $cmCategories = @($cmCategories | Where-Object { $_.IsSubscribed })
                         $cmProdCount = @($cmCategories | Where-Object { $_.CategoryTypeName -eq 'Product' }).Count
                         $cmClassCount = @($cmCategories | Where-Object { $_.CategoryTypeName -eq 'UpdateClassification' }).Count
                     }
@@ -19276,6 +19926,20 @@ function Invoke-TftpReadProbeWithRetry { $(${function:Invoke-TftpReadProbeWithRe
                 $_ -match '^FAIL:.*(?:boot image|OS image|OS upgrade|OSD|TFTP|PXE)'
             })
         $osdSourceSiteCodes = @($result.ScriptBlockOutput.OsdContentSourceSiteCodes | Where-Object { $_ } | Select-Object -Unique)
+        if ($result.ScriptBlockOutput.ContainsKey('OsdSourceImportDiagnostics') -and
+            $result.ScriptBlockOutput.OsdSourceImportDiagnostics.Count -gt 0) {
+            try {
+                $content = @{
+                    RunId = $result.ScriptBlockOutput.OsdSourceImportDiagnosticRunId
+                    StartedAtUtc = $result.ScriptBlockOutput.OsdSourceImportDiagnosticStartedAtUtc
+                    Captures = @($result.ScriptBlockOutput.OsdSourceImportDiagnostics | ForEach-Object { $_ })
+                    Truncated = $result.ScriptBlockOutput.OsdSourceImportDiagnosticsTruncated
+                } | ConvertTo-Json -Depth 10 -ErrorAction Stop
+                $null = Save-Phase11GuestLogs -VMName $VMName -DomainName $domain -RoleLabel 'OSD-SourceImport' `
+                    -CollectedContent @{ 'OsdSourceImportDiagnostics.json' = $content }
+            }
+            catch { Write-Log "[Phase $Phase] $VMName [OSD-SourceImport]: saving captured source-import evidence failed: $($_.Exception.Message)" -Warning }
+        }
     }
     if ($prePopulate -and $hasOsdClient -and
         (-not $result -or $result.ScriptBlockFailed -or $osdFailureLines.Count -gt 0)) {
@@ -19725,11 +20389,12 @@ function Test-WindowsProxyConfig {
 
         # Parse the proxy server string out of a DefaultConnectionSettings blob.
         # Layout: [0..3] version 0x46, [4..7] counter, [8..11] flags,
-        # [12..15] proxy-len, then proxy bytes (ASCII).
+        # [12..15] proxy length, then ASCII proxy bytes.
         $proxyFromBlob = {
             param($blob)
-            if (-not $blob -or $blob.Length -lt 16 -or [BitConverter]::ToUInt32($blob, 0) -ne 0x46) { return '' }
+            if (-not $blob -or $blob.Length -lt 16) { return '' }
             try {
+                if ([BitConverter]::ToUInt32($blob, 0) -ne 0x46) { return '' }
                 $len = [BitConverter]::ToInt32($blob, 12)
                 if ($len -le 0 -or (16 + $len) -gt $blob.Length) { return '' }
                 return [Text.Encoding]::ASCII.GetString($blob, 16, $len)

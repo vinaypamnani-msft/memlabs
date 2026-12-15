@@ -253,6 +253,8 @@
             DependsOn  = $addUserDependency
             GetScript  = { @{ Result = "$([System.Net.WebRequest]::DefaultWebProxy)" } }
             TestScript = {
+                try { $null = TemplateHelpDSC\Save-DscProxyContext -Resource 'EnsureProcessProxy' -Stage Test }
+                catch { Write-Verbose 'EnsureProcessProxy: process proxy evidence could not be saved.' }
                 try {
                     $proxyMatches = {
                         param([Uri]$Actual, [Uri]$Expected)
@@ -270,23 +272,30 @@
                         if (& $proxyMatches $resolved $expected) { return $true }
                     }
                     return $false
-                } catch {}
+                }
+                catch { Write-Verbose 'EnsureProcessProxy: process proxy could not be verified.' }
                 return $false
             }
             SetScript  = {
-                $proxyUri = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
-                if ($proxyUri) {
-                    $bypass = [Environment]::GetEnvironmentVariable('NO_PROXY', 'Machine')
-                    $wp = New-Object System.Net.WebProxy($proxyUri, $true)
-                    if ($bypass -and $bypass -ne '(none)') {
-                        $wp.BypassList = @($bypass -split ';' | ForEach-Object {
-                            $e = $_.Trim()
-                            if ($e -and $e -ne '<local>') { '^' + ([Regex]::Escape($e) -replace '\\\*','.*') + '$' }
-                        } | Where-Object { $_ })
-                        $wp.BypassProxyOnLocal = $true
+                try {
+                    $proxyUri = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine')
+                    if ($proxyUri) {
+                        $bypass = [Environment]::GetEnvironmentVariable('NO_PROXY', 'Machine')
+                        $wp = New-Object System.Net.WebProxy($proxyUri, $true)
+                        if ($bypass -and $bypass -ne '(none)') {
+                            $wp.BypassList = @($bypass -split ';' | ForEach-Object {
+                                $e = $_.Trim()
+                                if ($e -and $e -ne '<local>') { '^' + ([Regex]::Escape($e) -replace '\\\*','.*') + '$' }
+                            } | Where-Object { $_ })
+                            $wp.BypassProxyOnLocal = $true
+                        }
+                        [System.Net.WebRequest]::DefaultWebProxy = $wp
+                        Write-Verbose 'EnsureProcessProxy: applied the configured machine proxy.'
                     }
-                    [System.Net.WebRequest]::DefaultWebProxy = $wp
-                    Write-Verbose "EnsureProcessProxy: set DefaultWebProxy to $proxyUri"
+                }
+                finally {
+                    try { $null = TemplateHelpDSC\Save-DscProxyContext -Resource 'EnsureProcessProxy' -Stage Set }
+                    catch { Write-Verbose 'EnsureProcessProxy: process proxy evidence could not be saved.' }
                 }
             }
         }

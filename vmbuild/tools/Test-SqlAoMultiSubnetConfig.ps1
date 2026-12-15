@@ -32,6 +32,7 @@ function Remove-VmNamePrefix { param($Name, $Prefix) return $Name }
 function Get-List { return @() }
 
 . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\common\Common.Config.ps1') -Name 'Get-SQLAOConfig')
+. (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\common\Common.Config.ps1') -Name 'Resolve-ConfigVmReference')
 . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\common\Common.Config.ps1') -Name 'Add-RemoteSQLVMToDeployConfig')
 . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\common\Common.Config.ps1') -Name 'Repair-SqlAoMissingPartners')
 . (Import-TestFunction -Path (Join-Path $RootPath 'vmbuild\DSC\phases\InstallAndUpdateSCCM.ps1') -Name 'Get-CmOdbcPreflightCandidates')
@@ -87,7 +88,7 @@ $degradedTarget = Get-VmSqlConnectionTarget -SiteVm ([pscustomobject]@{ vmName =
 Assert-Equal 'CM-LISTENER.sqlao.test,1500' $degradedTarget 'degraded site connection continues through the listener port'
 
 $survivingPartner = [pscustomobject]@{
-    vmName = 'SQL2'; role = 'SQLAO'; SQLAOOwnerVM = 'MISSING-SQL1'
+    vmName = 'SQL2'; role = 'SQLAO'; domain = 'sqlao.test'; SQLAOOwnerVM = 'MISSING-SQL1'
     AlwaysOnListenerName = 'CM-LISTENER'; ClusterName = 'SQLCLUSTER'
 }
 $replacementDeploy = [pscustomobject]@{
@@ -123,21 +124,28 @@ Assert-Equal 1 @($replacementDeploy.virtualMachines | Where-Object vmName -eq 'S
 $configSource = Get-Content (Join-Path $RootPath 'vmbuild\common\Common.Config.ps1') -Raw
 Assert-Equal $true ($configSource -match 'Add-Member -MemberType NoteProperty -Name OtherNode -Value \$null -Force') 'degraded healing durably tombstones the missing partner'
 $script:ExistingSqlInventory = @(
-    [pscustomobject]@{ vmName = 'SQL2A'; role = 'SQLAO'; SQLAOOwnerVM = 'MISSING-SQL1' },
-    [pscustomobject]@{ vmName = 'SQL2B'; role = 'SQLAO'; SQLAOOwnerVM = 'MISSING-SQL1' }
+    [pscustomobject]@{ vmName = 'SQL2A'; role = 'SQLAO'; domain = 'sqlao.test'; SQLAOOwnerVM = 'MISSING-SQL1' },
+    [pscustomobject]@{ vmName = 'SQL2B'; role = 'SQLAO'; domain = 'sqlao.test'; SQLAOOwnerVM = 'MISSING-SQL1' }
 )
 $ambiguousDeploy = [pscustomobject]@{
     vmOptions = [pscustomobject]@{ domainName = 'sqlao.test' }
     virtualMachines = @([pscustomobject]@{ vmName = 'SITE2'; role = 'Primary'; remoteSQLVM = 'MISSING-SQL1' })
 }
-Add-RemoteSQLVMToDeployConfig -vmName 'MISSING-SQL1' -configToModify $ambiguousDeploy
+$ambiguousRejected = $false
+try { Add-RemoteSQLVMToDeployConfig -vmName 'MISSING-SQL1' -configToModify $ambiguousDeploy }
+catch { $ambiguousRejected = $_.Exception.Message -like '*Required SQL dependency*MISSING-SQL1*' }
+Assert-Equal $true $ambiguousRejected 'ambiguous surviving partners fail required dependency hydration'
 Assert-Equal 'MISSING-SQL1' $ambiguousDeploy.virtualMachines[0].remoteSQLVM 'ambiguous surviving partners do not rewrite SQL references'
 function Get-List { return @() }
 
 $healingOwner = [pscustomobject]@{
-    vmName = 'SQL1'; role = 'SQLAO'; hidden = $true; OtherNode = 'SQL2'; AlwaysOnListenerName = 'CM-LISTENER'
+    vmName = 'SQL1'; role = 'SQLAO'; domain = 'sqlao.test'; hidden = $true; OtherNode = 'SQL2'; AlwaysOnListenerName = 'CM-LISTENER'
 }
-$healingConfig = [pscustomobject]@{ virtualMachines = @($healingOwner) }
+$healingConfig = [pscustomobject]@{
+    vmOptions = [pscustomobject]@{ domainName = 'sqlao.test' }
+    virtualMachines = @($healingOwner)
+}
+$verifiedInventory = @([pscustomobject]@{ vmName = 'SQL1'; role = 'SQLAO'; domain = 'sqlao.test' })
 $script:StoredSqlAoNote = [pscustomobject]@{ vmName = 'SQL1'; OtherNode = 'SQL2' }
 $script:FailSqlAoNoteWrite = $false
 function Get-VMNote {
@@ -149,18 +157,41 @@ function Set-VMNote {
         $script:StoredSqlAoNote = $vmNote | ConvertTo-Json -Depth 5 | ConvertFrom-Json
     }
 }
-Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory @() -InventoryRefreshVerified $false
+$unverifiedRejected = $false
+try { Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory @() -InventoryRefreshVerified $false }
+catch { $unverifiedRejected = $_.Exception.Message -like '*host inventory refresh was not verified*' }
+Assert-Equal $true $unverifiedRejected 'unverified inventory fails before SQLAO topology can be changed'
 Assert-Equal 'SQL2' $healingOwner.OtherNode 'unverified empty inventory does not degrade a healthy SQLAO pair'
 
+$declaredPeerConfig = [pscustomobject]@{
+    vmOptions = $healingConfig.vmOptions
+    virtualMachines = @($healingOwner, [pscustomobject]@{ vmName = 'SQL2'; role = 'SQLAO'; hidden = $false })
+}
+Repair-SqlAoMissingPartners -Config $declaredPeerConfig -RefreshedVmInventory @() -InventoryRefreshVerified $false
+Assert-Equal 'SQL2' $healingOwner.OtherNode 'a peer declared for deployment is preserved without an absence decision'
+
+foreach ($case in @(
+        @{ Name = 'missing owner'; Inventory = @() },
+        @{ Name = 'foreign owner'; Inventory = @([pscustomobject]@{ vmName = 'SQL1'; role = 'SQLAO'; domain = 'other.test' }) },
+        @{ Name = 'unhydrated peer'; Inventory = @($verifiedInventory[0], [pscustomobject]@{ vmName = 'SQL2'; role = 'SQLAO'; domain = 'sqlao.test' }) }
+    )) {
+    $rejected = $false
+    try { Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory $case.Inventory -InventoryRefreshVerified $true }
+    catch { $rejected = $_.Exception.Message -like '*SQLAO*' }
+    Assert-Equal $true $rejected "$($case.Name) cannot authorize SQLAO partner removal"
+    Assert-Equal 'SQL2' $healingOwner.OtherNode "$($case.Name) preserves the in-memory SQLAO pair"
+    Assert-Equal 'SQL2' $script:StoredSqlAoNote.OtherNode "$($case.Name) preserves the persisted SQLAO pair"
+}
+
 $script:FailSqlAoNoteWrite = $true
-Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory @() -InventoryRefreshVerified $true
+Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory $verifiedInventory -InventoryRefreshVerified $true
 Assert-Equal 'SQL2' $healingOwner.OtherNode 'failed note persistence preserves the in-memory SQLAO pair'
 
 $script:FailSqlAoNoteWrite = $false
-Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory @() -InventoryRefreshVerified $true
+Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory $verifiedInventory -InventoryRefreshVerified $true
 Assert-Equal $null $healingOwner.OtherNode 'verified missing partner degrades the in-memory SQLAO pair'
 Assert-Equal $null $script:StoredSqlAoNote.OtherNode 'verified missing partner persists a null tombstone'
-Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory @() -InventoryRefreshVerified $true
+Repair-SqlAoMissingPartners -Config $healingConfig -RefreshedVmInventory $verifiedInventory -InventoryRefreshVerified $true
 Assert-Equal $null $script:StoredSqlAoNote.OtherNode 'second healing pass does not restore the stale partner'
 
 foreach ($invalidTtl in 0, 29, 86401) {

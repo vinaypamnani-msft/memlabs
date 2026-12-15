@@ -13,6 +13,10 @@
     process tree, terminates every captured process, and returns ERROR_TIMEOUT (1460).
     A separate fast process proves ordinary exit codes still pass through unchanged.
 
+    Recovery checks verify that bootstrapper changes invalidate stale payloads,
+    same-bundle retries retain progress, and successful payload staging does not
+    exhaust the four-attempt no-progress budget.
+
     The host collector is checked for the markers that make ADKSetupLogs cross the VM
     boundary on failure. The test creates and deletes files under %TEMP% only.
 

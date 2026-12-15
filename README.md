@@ -44,6 +44,24 @@ and [`Test-LogSecretRedaction.ps1`](vmbuild/tools/Test-LogSecretRedaction.ps1).
 [`Test-MRemoteNGEncryption.ps1`](vmbuild/tools/Test-MRemoteNGEncryption.ps1)
 also verifies the primary path against an installed modern mRemoteNG package.
 
+## Phase 11 interrupted certificate validation
+
+If a PKI probe loses PowerShell Direct or times out, Phase 11 keeps the original
+validation failure and saves `<VM>-Phase11-<timestamp>-VmInterruption.json`
+beside the build log. It records fresh host VM state and target-scoped Hyper-V
+lifecycle events matched by its resolved VM ID, never by a reused friendly name.
+An unresolved/ambiguous VM produces explicit capture errors instead. A guest
+already observed as running also gets one bounded,
+non-rebooting evidence request for boot time, reboot flags, relevant services,
+process IDs/start times, and shutdown/application/PowerShell/WMI event metadata.
+Unavailable guests and partial or truncated captures remain explicit.
+
+The capture does not start/restart a VM, change certificates, or retry validation.
+It omits command lines, script-block text, full event messages/XML, and unrelated
+VM events; the saved document uses the shared diagnostic redactor. PowerShell
+events retain metadata only. A `Stopping` observation or broken socket does not
+by itself identify the shutdown initiator or prove a certificate defect.
+
 ## Reporting diagnostics
 
 For missing ConfigMgr reports or a blank report portal, run
@@ -94,6 +112,12 @@ overwriting earlier successful output. `-OutputPath` overrides this location.
 `CollectionErrors` distinguish measured zero reports from unreadable data and
 show which source supplied a recovered fact. Source SHA-256 fingerprints are
 retained for the entry point, host helpers, transport, and bounded-worker code.
+Guest attempts include the probe name, target, and successful fallback, not just
+errors. Failed web/catalog routes remain in `Attempts`, with `Recovered` and
+`RecoveryEvidence` identifying verified alternative measurements. Those recovered
+transport failures alone do not mark a complete capture as partial. Missing facts,
+incomplete file capture, and other unrecovered probe failures remain explicit;
+Phase 11 reports recovered transport failures separately from capture gaps.
 
 The collector does not install software, launch a browser, mount/modify a live
 VHDX, restart the VM/services, or change firewall, DNS, trust, credentials, or
@@ -299,6 +323,21 @@ pass validation or the existing warning/error override switches.
 
 Validate without deploying a lab:
 `.\vmbuild\tools\Test-GenConfigInvalidReferences.ps1`.
+
+### ConfigMgr 2609 media revisions (develop)
+
+The develop catalog offers **2609-SR2 (current, default)** and
+**2609-SR1 (withdrawn; fallback only)** in the ConfigMgr version menu.
+Existing configurations using `2609` select SR2. Set `cmOptions.version`
+to `2609-SR1` or `2609-SR2` to select a specific revision; `current-branch`
+defaults to SR2. Restart the launcher after updating so the revision-aware
+host and guest scripts are loaded.
+
+SR1 retains its original Azure blob and MD5. SR2 uses a separate ISO, so
+cached SR1 media is not overwritten or mistaken for SR2. Both are 2609
+baselines, including with Offline SCP; selecting a revision does not request
+an in-console update named `2609-SR1` or `2609-SR2`. Production's filelist
+is unchanged.
 
 ## GenConfig: network editing
 
@@ -947,6 +986,10 @@ qualifies maintenance as part of the pinned main-A / develop-B+ cycle:
   credential across polls, even if the deadline interrupts the final credential
   pass. The runner regression exercises this boundary with a controlled clock
   and executes the guest identity probe in Windows PowerShell 5.1.
+  General `Get-VmSession` connections do not guess an English built-in
+  administrator name. Callers must supply the intended account name, including
+  renamed or localized built-in accounts; configured bootstrap credentials and
+  domain-identity restrictions remain unchanged.
 - The host publishes and verifies the workflow RunId before launching DSC, not
   after a potentially long-running start call. Phase 8/9 cannot start without
   that verified identity. Workflow failures publish an atomic, RunId-bound
@@ -1766,6 +1809,26 @@ Stop and extraction errors still fail injection; file permissions are not
 weakened and failed replacements are not marked current. Validate with
 [`Test-ToolInjectionRecovery.ps1`](vmbuild/tools/Test-ToolInjectionRecovery.ps1).
 
+### Missing transient ISO recovery before VM startup
+
+The download cache is an optimization, not a prerequisite for powering on a
+retained VM. Phase 0 can start existing VMs before the current cache ISO is built.
+A restored checkpoint can still reference an older content-addressed ISO whose
+host file no longer exists; building a newer ISO does not repair that attachment.
+
+Before starting a stopped VM, MemLabs ejects only missing `cache-<hash>.iso`,
+`dsc-<hash>.iso`, and `tools-<hash>.iso` media from the configured cache-ISO
+directory. Existing media, OS/SQL/ConfigMgr installers, unrelated paths, hard
+disks, and already-running VMs are not changed. Inspection or ejection failures
+are reported without claiming recovery or changing unverified media; normal
+Hyper-V startup still determines whether the VM can run.
+Normal provisioning then resolves/builds the current media and verifies the
+path before mounting it; an unavailable download cache keeps the normal direct
+download fallback. Historical hashes are not recreated with different contents.
+
+Validate with `vmbuild\tools\Test-VmStartupMediaRecovery.ps1`. The regression uses
+mocked Hyper-V operations and does not change any live VMs.
+
 ### Phase 2 DSC staging recovery
 
 A healthy Hyper-V heartbeat does not guarantee that PowerShell Direct can open
@@ -1884,6 +1947,171 @@ coverage remains required.
 Validate with `vmbuild\tools\Test-Phase8RerunResilience.ps1` and
 `vmbuild\tools\Test-ClientPackageCoverageBounds.ps1`.
 
+### Phase 8 ConfigMgr prerequisite reboot
+
+New Windows VMs complete Windows' hardware-aware LA57 cleanup immediately after
+OOBE, before role installation and checkpoints. An already-running Windows
+instance is awaited; a merely queued maintenance task is not treated as active
+work or successful completion. When cleanup has not completed, MemLabs runs the
+validated Microsoft `la57setup.exe` action directly and observes its actual exit
+instead of depending on maintenance scheduling. Windows retains the
+hardware-support decision; MemLabs does not force-remove LA57 or change the task
+definition. A proven CBS
+servicing reboot is completed once and rechecked before preparation succeeds.
+Linux, PXE-only, migration, and AAD OOBE paths are not changed.
+
+CAS and Primary nodes check `PendingReboot` after their prerequisite installers
+and before launching `ScriptWorkflow`. SiteSystem and standalone WSUS producers
+use the same startup-cleanup/reboot ordering before background imports, parent
+workflow waits, or their `Complete!` status. This covers remote DP/MP/SUP/RP
+targets restored from older checkpoints, not only the site servers.
+For restored older checkpoints, Phase 8 first completes the same Windows startup
+cleanup so a delayed LA57 capability removal cannot introduce a new reboot
+request after the gate has passed.
+Absent/disabled tasks retain their existing policy. A current-boot completion
+receipt is bound to the utility's SHA256 and an observed successful process exit;
+old scheduler result `0` and stale receipts do not satisfy readiness. Native
+stdout/stderr logs and the receipt are kept under `%ProgramData%\MemLabs`.
+An invalid action, failed native process, unreadable state, or exhausted wait is
+reported with its actual cause in the host log and Phase 1 failure message.
+The six-minute overall execution window remains bounded, without killing
+Windows servicing. The existing DSC LCM owns the reboot and
+configuration resume; no reboot flags are deleted and a node without pending
+servicing work is not rebooted by this check. This prevents setup from spending
+both attempts on a `Pending system restart` prerequisite failure. The existing
+partial-install/database safeguards still apply when resuming an earlier failure.
+Consumer role checks remain fail-closed when a producer still reports CBS or
+another reboot requirement. Reboot-specific failures identify the required
+servicing restart; Phase 3 feature repair is still requested when features are
+missing. Adding role configuration or waiting repeatedly does not clear a CBS
+reboot requirement.
+
+Validate with `vmbuild\tools\Test-ConfigMgrPrerequisiteReboot.ps1` and
+`vmbuild\tools\Test-CmRolePhysicalReadiness.ps1`.
+
+### Phase 8 restored-domain trust preflight
+
+Before attempting SQL-host machine-account permissions, Phase 8 waits for the
+selected DC's AD DS, Netlogon, and applicable DNS services using bounded PowerShell Direct
+probes, then binds to that controller with the configured domain credential using
+signed/sealed LDAP. RootDSE must identify the expected domain and controller and
+report completed initial synchronization. Each directory bind/search has a
+10-second timeout. Wrong scope, invalid credentials, and denied directory access
+stop immediately; transient startup states retain the bounded wait.
+Hyper-V `Running` or service state alone does not satisfy this check. A DC that does not
+become ready stops the phase before trust repair, group changes, or setup jobs.
+
+Secure-channel repair targets that DC and explicitly supplies the configured
+domain credential rather than relying on a local/cached PSDirect logon token.
+Only a domain member in the expected domain is eligible, and a repair must pass
+a separate secure-channel test before Administrators membership is checked or
+changed. On Windows PowerShell, `-Repair -Server` resets the password against the
+selected DC but subsequently rediscovers the channel by domain alone. If that
+step returns Boolean `False`, Phase 8 rebuilds the Netlogon channel explicitly
+against the selected DC with `nltest /sc_reset:domain\controller` (15-second
+process timeout). It then allows up to six independent trust-test samples,
+five seconds apart. Native failures retain their exit code, stdout, and stderr;
+exhausted verification includes `nltest /sc_query` status with the same timeout.
+Failed/unknown trust cannot be hidden by an existing group membership or a
+successful native command alone.
+This path does not rejoin the domain, recreate accounts, or restart SQL.
+
+Validate with `vmbuild\tools\Test-DomainControllerReadinessContract.ps1`.
+
+### ConfigMgr AD schema completion
+
+Phase 8 selects schema media from same-domain top-level sites even when restore
+metadata marks them hidden. Tech-preview media retains priority when present.
+The DC cannot report `Complete!` before its schema resource succeeds.
+
+Schema readiness requires all 14 required ConfigMgr attributes and four classes
+with their correct schema object types. A count of SMS-prefixed objects or a
+success line in `ExtADSch.log` is not proof. Every extension attempt is followed
+by independent directory readback; missing objects after three attempts or a
+directory query failure stops DSC with the actual error. An already complete
+schema remains a read-only success without waiting for installation media.
+
+Validate with `vmbuild\tools\Test-ConfigMgrSchemaExtension.ps1`.
+
+### SQLAO canary failure evidence
+
+The canary preserves its first failure in `C:\staging\DSC\SqlAoCanaryFailure.json`
+before attempting recovery. The snapshot records the workflow RunId, UTC times,
+stage, target, nested exception types, ODBC SQLSTATE/native error numbers, and
+SQL-client severity/state where available. Recovery and both table-cleanup
+outcomes are recorded separately rather than replacing that original error.
+At most two attempts are allowed. A single whole-canary rerun, after a 30-second
+backoff, is permitted only for native SQL deadlock/lock-timeout errors 1205/1222,
+with complete provider evidence, verified original ownership and replica/database
+readiness, successful cleanup, and a durable failure snapshot. Unknown connection
+failures, other/fatal SQL errors, failed recovery/cleanup, and truncated diagnostic
+chains do not qualify. Both attempts remain in the snapshot even if the rerun
+passes; the first error remains authoritative at the top level. SQL, cluster
+services, and VMs are not automatically restarted.
+Known fatal, permission, authentication, and query-shape SQL errors also stop
+readiness polling immediately rather than being hidden by a later healthy probe.
+
+Immediately after the canary writes and before each failover/failback, both
+physical replicas must be healthy and in synchronous-commit mode, and every AG
+database must be joined, online, synchronized, and healthy. The target databases
+must also report failover readiness. Recovery uses the same pre-transition
+checks; it never forces a failover to an unready target. Physical canary
+connections inherit the listener's successfully tested ODBC driver and TLS
+settings while retaining each node's own target/port. No driver is installed or
+silently downgraded.
+
+The host includes the snapshot beside the setup logs, with an explicit 4 MiB
+capture limit. Error evidence retains up to eight exceptions and eight native
+records per exception, with explicit truncation flags and bounded text fields.
+The canary still fails closed; a generic disabled-connection
+message is not automatically accepted as a harmless disconnect.
+
+Phase 8 failures on SQLAO-backed CAS/Primary sites also collect evidence from
+only the configured SQL owner and its same-domain AG peer. The read-only
+collector discovers each instance's ERRORLOG from its registry startup
+parameters, so capture does not require the SQL engine to be running. It retains
+the current and previous logs' last 1000 lines (2048 characters per line), up to
+100 SQL application and cluster system events per channel, and metadata for at
+most 10 dump files. The event window normally starts 30 minutes before capture
+and extends back to five minutes before the captured failure if recovery or
+collection was delayed. Stale failure snapshots are rejected by workflow RunId.
+Dump bodies are not exported.
+Credential-bearing log entries/events are omitted, and the host applies its
+known-credential redactor. Missing or inaccessible evidence is reported as
+partial capture without suppressing available evidence from the other node.
+
+Validate with `vmbuild\tools\Test-SqlAoSetupCanaryRecovery.ps1`,
+`vmbuild\tools\Test-SqlServerFailureDiagnostics.ps1`, and
+`vmbuild\tools\Test-CmRoleFailureDiagnostics.ps1`.
+
+### Phase 8 deferred OSD content
+
+Prepopulation submits safe OSD content requests early, without blocking unrelated
+task-sequence, baseline, application, and collection work on a busy shared WIM.
+Deferred requests are retained and reconciled before prepopulation completes.
+Each shared-WIM prerequisite must have verified source/import state and
+current-version installation on every relevant target DP before its companion
+request is submitted. Imports remain serialized; no extra parallel imports,
+WIM rebuilds, SQL restarts, or VM restarts are introduced.
+
+The final deferred queue has one 90-minute polling budget for all pending
+packages. Content that recovers after the old 45-minute per-package wait is
+automatically targeted rather than forgotten. Query failures, unverified imports,
+and terminal content states fail explicitly instead of consuming that budget.
+Exhausted required targeting now fails Phase 8 rather than reporting completion
+and leaving an untargeted package for Phase 11 to discover.
+
+Distribution requests with native SQL deadlock/lock-timeout codes 1205/1222
+receive at most three attempts, with target readback before another request.
+Successful calls with delayed targeting and unknown/permission errors are not
+blindly replayed. Phase 11 still independently requires installed, current-version
+content. Retry does not change SQL isolation, locking, or parallelism settings;
+ConfigMgr-owned database options retain their
+[supported configuration](https://learn.microsoft.com/en-us/intune/configmgr/core/plan-design/configs/supported-configurations-for-sql-server).
+
+Validate with `vmbuild\tools\Test-PerfloadingOsdContentReconciliation.ps1` and
+`vmbuild\tools\Test-Phase11OsdContentState.ps1`.
+
 ### Phase 8 ConfigMgr proxy scope
 
 ConfigMgr proxy enable/disable runs against the connected site's systems only.
@@ -1938,7 +2166,9 @@ evidence capture, including the configured upstream SUP for downstream faults.
 
 CM-to-WSUS subscription parity reads `SMS_UpdateCategoryInstance` through the
 site's retrying provider-query helper, without requiring a CMSite PowerShell
-drive. An unreadable or malformed CM inventory warns, requests diagnostics, and
+drive. The provider query selects product/classification categories without a
+Boolean subscription predicate; subscription values are type-checked and filtered
+locally so unsubscribed categories are not counted. An unreadable or malformed CM inventory warns, requests diagnostics, and
 leaves parity explicitly unverified; WSUS-only subscription counts are not
 reported as a successful parity check. Offline SUPs retain their intentionally
 empty subscription. Validate with `vmbuild\tools\Test-SupSubscriptionParity.ps1`
@@ -1949,13 +2179,25 @@ and `vmbuild\tools\Test-WsusSyncConvergence.ps1`.
 Prepopulation reconciles the existing `MEMLABS-powershellbypass` setting and its
 All Systems deployment before deploying baselines, including on reruns. Both
 the Computer Agent policy and deployment are read back; an existing object alone
-does not prove that either is configured.
+does not prove that either is configured. Readback accepts the dictionary returned
+by `Get-CMClientSetting -Setting ComputerAgent`, and allows up to six reads, five
+seconds apart, for a policy write to become visible without repeating the write.
 
 Phase 11 checks running ConfigMgr clients on Windows VMs, including site servers.
+`CcmExec` alone does not establish a full client: a valid `SMS_Client` identity
+is required. When both that identity and Mobile Client registration are absent,
+framework-only components skip client policy/baseline checks. Existing registration
+with missing identity, denied reads, or malformed identity still warns.
 It reads effective client PowerShell policy, current baseline evaluation outcomes,
 and recent PowerShell events for rejected scripts in `CCM\SystemTemp`. When the
 lab Bypass policy is missing, one machine-policy retrieval/evaluation request and
 up to 60 seconds of polling are allowed. Group Policy is reported, never changed.
+Schedule responses accept a typed numeric success code or a `ReturnValue`
+property; absent or nonzero results remain explicit warnings, not assumed success.
+Missing policy classes/namespaces on a verified full client participate in the
+same bounded refresh/readback window instead of skipping recovery. They remain
+unverified warnings if the schema never becomes readable; permission failures
+are not treated as ordinary startup delay.
 Non-compliance alone is not treated as an execution exception.
 Cross-forest clients use their configured managing site's prepopulation policy,
 not an unrelated local site's options.
@@ -1979,6 +2221,86 @@ A `Canceled`/`UserCanceled` outcome is not proof of a service restart: SQL or
 transport failures can precede cancellation. Idle failures still fail validation;
 only a running replacement or a newer successful cycle supersedes the old failure.
 
+CA template selection includes both the deployment and existing same-domain VM
+inventory. Adding a CA after a ConfigMgr build therefore still publishes
+`ConfigMgrWebServerCertificate`, `ConfigMgrClientDistributionPointCertificate`,
+and `ConfigMgrClientCertificate`. Domains without ConfigMgr IIS servers need
+only the client template. Inventory discovery errors stop template provisioning
+rather than silently selecting client-only.
+
+Enabling ConfigMgr `UsePKI` on an existing hierarchy is a deployment operation,
+not just CA provisioning. The deployment includes the existing site servers,
+MP/DP/SUP/RP hosts, and identifiable domain-member clients in that hierarchy.
+Existing VMs remain hidden from rebuild phases, but participate in enrollment
+permissions, certificate readiness, IIS/WSUS/reporting TLS configuration, and
+Phase 11 validation. An operational existing issuing CA is reused without
+starting its offline root. Existing MP/DP/SUP roles are updated in place,
+including the DP identity certificate, and site-control readback must confirm
+HTTPS configuration before conversion succeeds. Discovery, enrollment, or
+configuration failures stop the conversion rather than reporting CA setup as
+ConfigMgr PKI completion.
+Hidden conversion VMs and later VM-note imports resolve SQL, SQLAO peer/witness,
+WSUS database, and other VM dependencies to known same-domain VM names, including
+the lab prefix. This does not rename VMs or remove rebuild protection. `WID`
+remains an internal-database marker; missing dependencies are not guessed.
+Site-owner and parent-server phase metadata is generated for hidden VMs too.
+Restoring the pre-Phase-8 checkpoint can leave these VMs without ConfigMgr even
+though they already exist in Hyper-V and are selected for PKI reconciliation.
+Hidden state is not installation evidence: hierarchy Primaries retain their
+idempotent setup path before console upgrade, and Secondaries retain their
+Primary workflow-receipt owner. Missing routing fails during generation or at
+the workflow boundary instead of silently skipping setup. `ConfigHierarchy` and
+the Primary setup-routing log record the selected parent and reconciliation flags.
+The saved user configuration is unchanged by snapshot restoration. Deployment
+configuration is generated before restore and includes inventory-derived runtime
+flags, so those flags must not stand in for the restored guest's installation
+state. Regression tests require identical site-owner/parent setup routes for the
+same topology on a fresh deployment, an installed rerun, and a pre-Phase-8 restore;
+existing/hidden phase protections intentionally remain different.
+`AUTO` domain/prefix selection precedes existing-hierarchy discovery. Declared
+conversion targets must match the deployed role/domain unless an explicit
+existing-VM role mutation was staged. Existing SQLAO cluster/listener names and
+virtual IPs come from deployed metadata, not stale template values.
+Hidden SQLAO owners hydrate their peer and witness dependencies too. A missing
+peer row does not prove a VM was deleted: single-node fallback requires a verified
+host inventory refresh, an existing same-domain SQLAO owner, and an absent peer.
+Hydration failures leave the topology unchanged. Incomplete SQLAO phase data
+fails explicitly, including a missing witness; blank optional lab prefixes remain
+supported.
+VM-note identity and inventory cardinality are checked during planning; importing
+dependency context never powers on its VM. Explicit PKI conversion is current-run
+intent in both host and guest workflows, without permitting rebuild or maintenance
+phases. Read-only hierarchy validation does not authorize VM startup or configuration.
+Modified existing VMs use the same reference normalization. Required
+SQL targets fail on missing/ambiguous results instead of silently choosing a row.
+The normal build log/JSONL includes bounded naming, domain/prefix, import-identity,
+and PKI-stage diagnostics (`ConfigRefs`, `ConfigSQL`, `ConfigHydration`, and
+`ConfigPKI`), including the original PKI-planning stack on failure. These contain
+selected metadata rather than complete configuration or credential dumps, and
+are retained by the existing build-log bundle.
+Existing MPs refresh their TLS state even when no new client push is required;
+conversion does not reuse an old build's TLS-refresh flag, and refresh failures
+are terminal rather than warning-only. The workflow reads the DNS domain directly
+from deployment settings, including on Primaries without passive site servers;
+missing domain metadata remains a terminal MP-discovery error.
+Pre-population reuses registered CMSite drives and creates missing drives in
+global scope, so a child script cannot dispose a shadow drive used by the
+workflow. Before implicit MP discovery, TLS refresh explicitly reconnects and
+re-enters the owning site's drive. Prior/current drive context, provider, and
+each queried host/site are logged. Secondary MPs are queried through their
+managing Primary; refresh and health targets stay in the owning domain.
+
+The legacy domain-wide CM toggle is accepted only when the domain has one
+existing hierarchy. With multiple hierarchies, explicitly include the selected
+top-level site and enable its `cmOptions.UsePKI`; unrelated hierarchies and
+forests are not converted. A child-site default cannot change its parent's
+communication mode. Run the normal deployment through Phase 11; publishing
+templates alone or skipping the conversion phases does not complete a retrofit.
+Validate the offline fixtures with
+`vmbuild\tools\Test-ConfigMgrPkiRetrofit.ps1` (PowerShell 7 host checks) and
+`powershell.exe -NoProfile -File vmbuild\tools\Test-ConfigMgrPkiRetrofit.ps1 -GuestOnly`
+(Windows PowerShell 5.1 guest checks).
+
 Certificate autoenrollment is domain-wide and independent of client push.
 Phase 2 creates the computer autoenrollment GPO (`AEPolicy=7`). Phase 3 applies
 computer policy before the CA templates are published. After CA/template
@@ -1986,8 +2308,10 @@ provisioning, `Install-PKI` verifies autoenrollment for every new Windows domain
 member, including clients with `pushClient=false`, using bounded computer-policy
 refresh and `certutil -pulse` retries. A current client-auth certificate with a
 private key and trusted chain is required before PKI setup reports success.
-Workgroup/offline-root machines, domain controllers, and hidden existing VMs are
-not part of this member-enrollment pass. Validate with
+Workgroup/offline-root machines, domain controllers, and unrelated hidden
+existing VMs are not part of this member-enrollment pass. Existing members
+selected for ConfigMgr PKI conversion are verified before the HTTPS flip.
+Validate with
 `vmbuild\tools\Test-PkiAutoEnrollment.ps1`.
 
 For HTTPS client push, the guest requests host certificate pre-staging and waits
@@ -2297,6 +2621,75 @@ Validate with
 and
 [`Test-WindowsFeatureUpdateAccess.ps1`](vmbuild/tools/Test-WindowsFeatureUpdateAccess.ps1).
 
+## Windows proxy discovery consistency
+
+Windows proxy connection blobs use version `0x46`, followed by the change
+counter, flags, and proxy-string length at offsets 4, 8, and 12; the proxy starts
+at offset 16. Setup, removal, interactive-logon and machine-logon writers use
+this same layout, and proxy validation rejects malformed older blobs.
+Machine-logon restamping preserves the configured proxy bypass list. A maximum
+DWORD change counter resets to 1 instead of blocking reapplication or removal.
+WinHTTP and .NET settings alone do not prove native proxy discovery is valid.
+
+Phase 3 establishes its process proxy from the machine environment and checks
+the expected scheme, host and port rather than parsing localized `netsh` output.
+Later `ModuleAdd` resources establish their process proxy and explicitly pass
+it to network-backed package commands. Required guest modules remain bundled
+offline in the matching DSC package.
+
+Updating source does not repair existing VM registry data or registered task
+actions. On retained VMs, refresh `Enable-LogMachine` through the updated
+`Fix-EnableLogMachine`, execute the refreshed logon helper to replace its proxy
+tasks, then reapply Phase 2 proxy configuration before retrying Phase 3. This does
+not require recreating the VMs. The restored code does not relax proxy-enforcement
+ACLs or prove that a particular guest download failure had this cause.
+
+Validate with
+[`Test-WindowsProxyRegression.ps1`](vmbuild/tools/Test-WindowsProxyRegression.ps1).
+
+## Interrupted ADK acquisition evidence
+
+When Phase 3 fails or is gracefully cancelled, the launcher collects ADK evidence
+from the selected CAS, Primary, passive site, and SMS Provider VMs. Failed or
+gracefully cancelled Phases 4, 5 and 7 also collect package/proxy evidence from
+their SQL/module targets, using the same node builders as deployment. Collection
+runs after stopping workers and before closing PowerShell Direct sessions. It saves current DSC
+and ADK setup log excerpts beside the host build log, plus an `AdkAcquisition.json`
+manifest with bootstrapper versions/SHA-256 hashes, WinHTTP output, and machine
+and SYSTEM-profile proxy settings. The snapshot decodes native connection blob
+version, counter, flags, proxy, bypass and PAC fields; malformed data is retained
+as an explicit decode failure, never replaced or repaired. It records helper
+SHA-256 identity, scheduled-task state/results, and exact action-argument matches
+against the current helper and machine settings, without saving task arguments
+or credential-bearing argument hashes. A mismatch is byte-identity evidence,
+not proof that an equivalent task definition is broken.
+
+The Phase 3 bridge, ADK resource and `ModuleAdd` also save bounded process-context
+records from inside DSC: SID/SYSTEM identity, PID/bitness, AppDomain, module hash,
+configured/actual safe proxy endpoints, and external/local routing decisions.
+Non-static proxy implementations are explicitly not probed, to avoid WPAD
+network discovery during diagnostics. These records are routing observations,
+not HTTP connectivity tests. Files predating the current phase are marked stale;
+missing current-phase context makes the capture partial. Later-phase bundles
+use a `PackageAcquisition.json` suffix and do not require ADK logs.
+Process records are replaced atomically; a failed write preserves the previous
+snapshot and emits a warning without changing the installation outcome.
+
+Proxy credentials and signed-URL secrets are
+redacted. Quoted sensitive values are withheld whole; ambiguous credential or
+signed-query records are withheld rather than risking secret fragments.
+The manifest marks redacted or withheld log content explicitly.
+Large logs and bootstrapper hashing are bounded; installer payloads
+are not copied. Missing or unreachable evidence is explicitly recorded.
+
+Each read uses a 15-second remote timeout and one session-acquisition attempt.
+New targets stop being scheduled after 60 seconds; session acquisition retains
+its existing connection budget. Diagnostics never start/reboot VMs or change the
+deployment result. Force-closing the launcher cannot guarantee collection.
+
+Validate with
+[`Test-AdkAcquisitionDiagnostics.ps1`](vmbuild/tools/Test-AdkAcquisitionDiagnostics.ps1).
+
 ## Automatic MP/RP failure evidence
 
 Phase 7/8 failures automatically collect configured reporting targets and, during
@@ -2327,6 +2720,9 @@ timeouts; large log bodies do not cross the PSDirect return stream. A failed
 target cannot suppress other targets, baseline setup logs, or the original
 validation failure. Only diagnostic staging files are created/removed in guests;
 no services, configuration, or replication state are changed by collection.
+Inline RP collection receives its bounded-process helper source explicitly.
+It does not depend on `PSScriptRoot`, which is empty for the remotely compiled
+collector, to locate sibling files.
 
 Validate with
 [`Test-CmRoleFailureDiagnostics.ps1`](vmbuild/tools/Test-CmRoleFailureDiagnostics.ps1).
@@ -2432,6 +2828,29 @@ unhandled exceptions. A CAS update that exhausts its bounded retries persists
 `dmpdownloader.log` retry evidence, and stops before any primary or dependent
 role can enter an impossible wait. The hierarchy readers treat `Error` as
 terminal and bound dependency waits to four hours.
+The CAS registration wait also checks the Primary's exact-current-RunId failure
+receipt before sleeping; its registration window is capped at four hours.
+The host recognizes the actual VM in `Waiting for Primary site ... (<VM>)`,
+registers terminal output while the source worker is still collecting evidence,
+and propagates cancellation through dependent receipt waits. Cancellation is
+requested asynchronously so remoting close cannot hold the phase monitor.
+The shared requester dispatches the public `Job.StopJob()` method through a CLR
+delegate on the thread pool: `PSRemotingJob` does not expose `StopJobAsync`.
+Pending requests retain their job objects until the stop call finishes, even if
+the job state becomes terminal first. Cancellation errors are reported by the
+cleanup pass, and active cancellation is never force-disposed. Real remoting-job
+and blocked-stop fixtures are covered by `vmbuild\tools\Test-JobCancellation.ps1`.
+Unrelated workers and the original failing worker's diagnostic capture are not
+cancelled by this dependency-only path. End-of-run worker cleanup includes jobs
+already in `Stopping` state.
+
+Failure logs are copied beside the host build log as individual VM captures
+finish; those files can be collected before the overall phase exits. A missing
+or unreadable local `SMS\Identification` key is not proof of an installed site
+even when the saved configuration contains a SiteCode. Console preflight stops
+without launching setup and logs the configured code, process/OS bitness, and
+selected `SMS\Setup` metadata while preserving the original exception. It does
+not synthesize registry keys or silently use configured identity as live proof.
 
 Guest script failures automatically record `Exception.ToString()` (including
 inner exceptions and .NET stacks), error ID, source position, and the complete
@@ -2450,7 +2869,9 @@ remain fatal.
 Validate these contracts with
 `vmbuild\tools\Test-GuestScriptMemoryBoundary.ps1`,
 `vmbuild\tools\Test-ScriptWorkflowStateIo.ps1`, and
-`vmbuild\tools\Test-CmHierarchyFailurePropagation.ps1`. Optional AD discovery is
+`vmbuild\tools\Test-CmHierarchyFailurePropagation.ps1`,
+`vmbuild\tools\Test-RemoteWorkflowDependency.ps1`, and
+`vmbuild\tools\Test-PhaseFailurePropagation.ps1`. Optional AD discovery is
 covered by
 [`Test-ScriptWorkflowAdReplication.ps1`](vmbuild/tools/Test-ScriptWorkflowAdReplication.ps1).
 
@@ -2523,6 +2944,12 @@ native DRS scheduling and the existing coverage gate authoritative, without
 reinitializing replication or restarting services. Validate with
 `vmbuild\tools\Test-DrsGroupSendRetry.ps1`.
 
+The DRS provider's `N/A` initialization percentage is recorded as not applicable,
+not as malformed data or numeric completion. The numeric 100-percent recovery
+gate remains disabled until a real percentage is measured; independent link/SQL
+health checks still decide readiness. Other malformed values retain their warning.
+Validate with `vmbuild\tools\Test-DrsScopedReinitialization.ps1`.
+
 Secondary-only expansions now run client-package validation through their owning
 Primary, even when that unchanged Primary is absent from the partial configuration.
 They also independently probe the Secondary's configured content-library PkgLib
@@ -2543,6 +2970,11 @@ probes. A timeout terminates only that diagnostic process, records
 the authoritative coverage checks and remediation running. Failed captures are
 disabled until a forced deadline capture. An unreadable provider query is
 classified as `ProviderStateUnreadable`, never as a missing targeting row.
+Replication snapshots query the selected provider's `SMS_ReplicationLinkSummary`
+directly with bounded CIM calls, rather than cold-loading the ConfigMgr module
+and creating a CMSite drive inside each diagnostic worker. Missing, malformed,
+or unreadable link data remains explicit partial capture; the 60-second cap is
+unchanged.
 Targeting records use the supported `SMS_DistributionPoint` properties; package
 versions remain on the package and summarizer records, not targeting records.
 The analyzer also accepts older targeting records that contain version fields.

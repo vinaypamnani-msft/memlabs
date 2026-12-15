@@ -453,6 +453,52 @@ $global:Initialize_Disk = {
 }
 
 # Create VM script block
+function Invoke-MemLabsWindowsStartupPreparation {
+    param(
+        [Parameter(Mandatory)][string]$VmName,
+        [Parameter(Mandatory)][string]$VmDomainName,
+        [Parameter(Mandatory)][string]$RootPath
+    )
+
+    $source = [IO.File]::ReadAllText((Join-Path $RootPath 'DSC\phases\Complete-WindowsLa57Cleanup.ps1'))
+    for ($pass = 1; $pass -le 2; $pass++) {
+        Write-Log "$VmName`: completing Windows startup cleanup (pass $pass/2)." -LogOnly
+        $result = Invoke-VmCommand -VmName $VmName -VmDomainName $VmDomainName -AsJob -TimeoutSeconds 420 `
+            -FailOnRemoteError -SuppressLog -DisplayName 'Complete Windows LA57 startup cleanup' `
+            -ScriptBlock ([scriptblock]::Create($source)) -ArgumentList 'Complete'
+        if (-not $result -or $result.ScriptBlockFailed -isnot [bool] -or $result.ScriptBlockFailed -or
+            $result.ScriptBlockOutput.Status -notin @('Completed', 'NotRegistered', 'Disabled') -or
+            $result.ScriptBlockOutput.RebootRequired -isnot [bool]) {
+            $detail = if ($result) {
+                (@($result.ErrorDetails) + @($result.ScriptBlockOutput)) -join '; '
+            } else { 'No result returned.' }
+            $message = "$VmName`: Windows startup cleanup failed; role preparation will not continue. $detail"
+            Write-Log $message -Failure
+            return [pscustomobject]@{ Success = $false; Error = $message }
+        }
+        Write-Log "$VmName`: Windows startup cleanup status=$($result.ScriptBlockOutput.Status); method=$($result.ScriptBlockOutput.CompletionMethod); processExit=$($result.ScriptBlockOutput.ProcessExitCode); taskResult=$($result.ScriptBlockOutput.LastTaskResult); rebootRequired=$($result.ScriptBlockOutput.RebootRequired)." -LogOnly
+        if (-not $result.ScriptBlockOutput.RebootRequired) {
+            return [pscustomobject]@{ Success = $true; Error = $null }
+        }
+        if ($pass -eq 2) {
+            $message = "$VmName`: Windows servicing still requires a reboot after its single startup-preparation restart; refusing to continue."
+            Write-Log $message -Failure
+            return [pscustomobject]@{ Success = $false; Error = $message }
+        }
+        if (-not (Restart-VM2Smart -Name $VmName -Reason 'Phase 1 Windows LA57 startup servicing requires reboot')) {
+            $message = "$VmName`: could not complete the required Windows startup-servicing reboot."
+            Write-Log $message -Failure
+            return [pscustomobject]@{ Success = $false; Error = $message }
+        }
+        if (-not (Wait-ForVM -VmName $VmName -VmDomainName $VmDomainName -PathToVerify 'C:\Users') -or
+            -not (Wait-MemLabsWindowsClientSetup -VmName $VmName -VmDomainName $VmDomainName)) {
+            $message = "$VmName`: Windows did not become ready after its startup-servicing reboot."
+            Write-Log $message -Failure
+            return [pscustomobject]@{ Success = $false; Error = $message }
+        }
+    }
+}
+
 $global:VM_Create = {
 
     # Suppress all progress in this child process. CIM cmdlets (Hyper-V,
@@ -1047,6 +1093,16 @@ $global:VM_Create = {
                 -not (Wait-MemLabsWindowsClientSetup -VmName $currentItem.vmName -VmDomainName $domainName)) {
                 Write-Log "[Phase $Phase]: $($currentItem.vmName): Windows client setup is not ready. Phase 1 will fail; use -KeepFailedVMs to prevent failed-build cleanup and preserve the VMs for diagnostics." -Failure -OutputStream
                 return
+            }
+            if (-not $Migrate -and $currentItem.role -ne 'AADClient') {
+                $startupPreparation = Invoke-MemLabsWindowsStartupPreparation -VmName $currentItem.vmName -VmDomainName $domainName -RootPath $rootPath
+                if (-not $startupPreparation -or $startupPreparation.Success -isnot [bool] -or -not $startupPreparation.Success) {
+                    $startupDetail = if ($startupPreparation -and $startupPreparation.Error) { "$($startupPreparation.Error)" }
+                        else { 'Startup preparation returned no valid result.' }
+                    if ($startupDetail.Length -gt 2048) { $startupDetail = $startupDetail.Substring(0, 2048) }
+                    Write-Log "[Phase $Phase]: $($currentItem.vmName): Windows startup servicing is not ready; refusing to finish new-VM preparation. $startupDetail" -Failure -OutputStream
+                    return
+                }
             }
         }
         else {
@@ -2826,7 +2882,8 @@ function Save-CMRoleFailureDiagnostics {
         [Parameter(Mandatory)][string]$DomainName,
         [Parameter(Mandatory)][ValidateSet(7, 8, 11)][int]$Phase,
         [object]$DeployConfig,
-        [ValidateSet('MP', 'RP')][string[]]$Roles = @('MP', 'RP')
+        [ValidateSet('MP', 'RP')][string[]]$Roles = @('MP', 'RP'),
+        [datetime]$SqlEvidenceSinceUtc = [datetime]::MinValue
     )
 
     $logDir = if ($Common -and $Common.LogPath) { Split-Path $Common.LogPath -Parent } else { $null }
@@ -2896,6 +2953,44 @@ function Save-CMRoleFailureDiagnostics {
             foreach ($site in $replicationSites) {
                 $targets.Add([pscustomobject]@{ VmName = $site.vmName; Role = 'SiteServer'; SiteCode = "$($site.siteCode)" })
             }
+            if ($trigger.remoteSQLVM) {
+                $sqlOwners = @($vms | Where-Object {
+                        $_.vmName -ieq $trigger.remoteSQLVM -and (-not $_.domain -or $_.domain -ieq $DomainName)
+                    })
+                if ($sqlOwners.Count -ne 1) {
+                    $message = "Could not resolve one same-domain SQL owner '$($trigger.remoteSQLVM)' for '$VmName'."
+                    $state.CollectionErrors += $message
+                    Write-Log "[Phase $Phase]: $VmName`: $message" -Warning
+                }
+                elseif ($sqlOwners[0].role -eq 'SQLAO') {
+                    $sqlNames = @($sqlOwners[0].vmName)
+                    if ($sqlOwners[0].role -eq 'SQLAO') {
+                        if ([string]::IsNullOrWhiteSpace("$($sqlOwners[0].OtherNode)") -or
+                            $sqlOwners[0].OtherNode -ieq $sqlOwners[0].vmName) {
+                            $message = "SQLAO peer metadata is missing or not distinct for '$($sqlOwners[0].vmName)'."
+                            $state.CollectionErrors += $message
+                            Write-Log "[Phase $Phase]: $VmName`: $message" -Warning
+                        }
+                        else { $sqlNames += "$($sqlOwners[0].OtherNode)" }
+                    }
+                    foreach ($sqlName in @($sqlNames | Select-Object -Unique)) {
+                        $sqlNodes = @($vms | Where-Object {
+                                $_.vmName -ieq $sqlName -and $_.role -eq 'SQLAO' -and
+                                (-not $_.domain -or $_.domain -ieq $DomainName)
+                            })
+                        if ($sqlNodes.Count -ne 1) {
+                            $message = "Could not resolve one same-domain SQLAO diagnostic target '$sqlName'."
+                            $state.CollectionErrors += $message
+                            Write-Log "[Phase $Phase]: $VmName`: $message" -Warning
+                            continue
+                        }
+                        $instanceName = if ($sqlNodes[0].sqlInstanceName) { "$($sqlNodes[0].sqlInstanceName)" } else { 'MSSQLSERVER' }
+                        $targets.Add([pscustomobject]@{
+                                VmName = $sqlNodes[0].vmName; Role = 'SqlServer'; SiteCode = ''; InstanceName = $instanceName
+                            })
+                    }
+                }
+            }
         }
         foreach ($candidate in @($candidates | Sort-Object vmName -Unique)) {
             $candidateRoles = @()
@@ -2936,6 +3031,7 @@ function Save-CMRoleFailureDiagnostics {
                 $safeName = "$($target.VmName)" -replace '[^A-Za-z0-9._-]', '_'
                 [pscustomobject]@{
                     VmName = $target.VmName; Role = $target.Role; SiteCode = $target.SiteCode
+                    InstanceName = if ($target.Role -eq 'SqlServer') { $target.InstanceName } else { $null }
                     CaptureStatus = 'NotStarted'; GuestPath = $null
                     HostPath = Join-Path $logDir "$base-$safeName-$($target.Role)Diagnostics.json"
                     CollectionErrors = @(); Error = $null; CleanupError = $null
@@ -2948,8 +3044,9 @@ function Save-CMRoleFailureDiagnostics {
         }
         $toolsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'tools'
         $collectGuest = {
-            param([string]$Source, [hashtable]$CollectorArguments, [string]$Destination)
+            param([string]$Source, [hashtable]$CollectorArguments, [string]$Destination, [string]$HelperSource)
             $ErrorActionPreference = 'Stop'
+            if ($HelperSource) { . ([scriptblock]::Create($HelperSource)) }
             $payload = @(& ([scriptblock]::Create($Source)) @CollectorArguments)
             if ($payload.Count -ne 1 -or $payload[0] -isnot [string] -or [string]::IsNullOrWhiteSpace($payload[0])) {
                 throw 'Role collector did not return one JSON document.'
@@ -2964,14 +3061,27 @@ function Save-CMRoleFailureDiagnostics {
             $target.GuestPath = "C:\Windows\Temp\MemLabs-RoleDiagnostics-$([guid]::NewGuid().ToString('N')).json"
             & $saveStatus
             try {
-                $toolName = if ($target.Role -eq 'RP') { 'Get-ReportingDiagnostics.ps1' } else { 'Get-ManagementPointDiagnostics.ps1' }
-                $timeout = if ($target.Role -eq 'RP') { 600 } else { 180 }
+                $toolName = if ($target.Role -eq 'RP') { 'Get-ReportingDiagnostics.ps1' }
+                    elseif ($target.Role -eq 'SqlServer') { 'Get-SqlServerFailureDiagnostics.ps1' }
+                    else { 'Get-ManagementPointDiagnostics.ps1' }
+                $timeout = if ($target.Role -eq 'RP') { 600 } elseif ($target.Role -eq 'SqlServer') { 90 } else { 180 }
                 $source = Get-Content -LiteralPath (Join-Path $toolsPath $toolName) -Raw -ErrorAction Stop
+                $helperSource = ''
+                if ($target.Role -eq 'RP') {
+                    # Inline collectors have no PSScriptRoot from which to load sibling helpers.
+                    $helperSource = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'DSC\phases\ProcessFunctions.ps1') -Raw -ErrorAction Stop
+                }
                 $arguments = @{ AsJson = $true }
+                if ($target.Role -eq 'SqlServer') {
+                    $arguments.InstanceName = $target.InstanceName
+                    if ($SqlEvidenceSinceUtc -gt [datetime]::MinValue) {
+                        $arguments.SinceUtc = $SqlEvidenceSinceUtc.ToUniversalTime()
+                    }
+                }
                 if ($target.SiteCode) { $arguments.SiteCode = $target.SiteCode }
                 if ($target.Role -eq 'SiteServer') { $arguments.SiteServerOnly = $true }
                 $result = Invoke-VmCommand -VmName $target.VmName -VmDomainName $DomainName `
-                    -ScriptBlock $collectGuest -ArgumentList @($source, $arguments, $target.GuestPath) `
+                    -ScriptBlock $collectGuest -ArgumentList @($source, $arguments, $target.GuestPath, $helperSource) `
                     -AsJob -TimeoutSeconds $timeout -SessionMaxRetries 1 -SuppressLog `
                     -RequireDomainIdentity -FailOnRemoteError -DisplayName "Capture $($target.Role) role diagnostics"
                 if (-not $result -or -not $result.CommandResult -or $result.ScriptBlockFailed) {
@@ -2988,7 +3098,12 @@ function Save-CMRoleFailureDiagnostics {
                 }
                 $file = Get-Item -LiteralPath $target.HostPath -ErrorAction Stop
                 if ($file.Length -ne [long]$manifest[0].Bytes) { throw "Diagnostic size mismatch: guest=$($manifest[0].Bytes), host=$($file.Length)." }
-                $document = Get-Content -LiteralPath $target.HostPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $documentText = Get-Content -LiteralPath $target.HostPath -Raw -ErrorAction Stop
+                if ($target.Role -eq 'SqlServer') {
+                    $documentText = Protect-MemLabsLogText -Text $documentText
+                    Set-Content -LiteralPath $target.HostPath -Value $documentText -Encoding UTF8 -ErrorAction Stop
+                }
+                $document = $documentText | ConvertFrom-Json -ErrorAction Stop
                 $required = @('ComputerName', 'CollectedAt', 'CollectionErrors', 'Logs')
                 if ($target.Role -eq 'RP') { $required += 'Endpoints' } else { $required += 'Probes' }
                 foreach ($property in $required) {
@@ -3087,9 +3202,11 @@ function Save-CMSetupLogsFromVm {
             <VmName>-Phase8-<timestamp>-SMSProv.log, dmpdownloader.log, etc. (failure only)
             <VmName>-Phase8-<timestamp>-ConfigMgrUpdateDiagnostics.json
             <VmName>-Phase8-<timestamp>-ConfigMgrProviderState.json
+            <VmName>-Phase8-<timestamp>-SqlAoCanaryFailure.json
         Phase 7/8 failures also collect configured MP/RP targets and owning-site
         logs independently when deployment metadata is supplied. Large role
         documents use a bounded staged-file transfer rather than PSDirect output.
+        Phase 8 SQLAO failures additionally collect the configured SQL owner and peer.
     #>
     [CmdletBinding()]
     param(
@@ -3466,26 +3583,37 @@ function Save-CMSetupLogsFromVm {
                 $productLogInventory.Add([pscustomobject]@{ SourcePath = '<ConfigMgr installation directory>'; Exists = $false; Collected = $false; Bytes = 0; Error = 'Installation Directory registry value was unavailable' })
             }
 
-            $drsSnapshotPath = 'C:\staging\DSC\DRSReadinessFailure.json'
-            try {
-                $drsSnapshot = Get-Item -LiteralPath $drsSnapshotPath -ErrorAction Stop
-                if ($drsSnapshot.Length -gt 1MB) { throw 'DRS readiness snapshot exceeds the 1 MiB capture bound.' }
-                $cmArtifacts.Add([pscustomobject]@{
-                        Name = $drsSnapshot.Name
-                        SourcePath = $drsSnapshot.FullName
-                        Bytes = $drsSnapshot.Length
-                        LastWriteTimeUtc = $drsSnapshot.LastWriteTimeUtc
-                        TailLines = 0
-                        Content = Get-Content -LiteralPath $drsSnapshot.FullName -Raw -ErrorAction Stop
-                    })
-                $productLogInventory.Add([pscustomobject]@{ SourcePath = $drsSnapshotPath; Exists = $true; Collected = $true; Bytes = $drsSnapshot.Length; Error = '' })
-            }
-            catch {
-                $productLogInventory.Add([pscustomobject]@{
-                        SourcePath = $drsSnapshotPath
-                        Exists = Test-Path -LiteralPath $drsSnapshotPath -PathType Leaf
-                        Collected = $false; Bytes = 0; Error = $_.Exception.Message
-                    })
+            foreach ($snapshotPath in @('C:\staging\DSC\DRSReadinessFailure.json', 'C:\staging\DSC\SqlAoCanaryFailure.json')) {
+                try {
+                    $snapshot = Get-Item -LiteralPath $snapshotPath -ErrorAction Stop
+                    $snapshotLimit = if ($snapshot.Name -eq 'SqlAoCanaryFailure.json') { 4MB } else { 1MB }
+                    if ($snapshot.Length -gt $snapshotLimit) { throw "Diagnostic snapshot exceeds its $snapshotLimit byte capture bound." }
+                    $snapshotContent = Get-Content -LiteralPath $snapshot.FullName -Raw -ErrorAction Stop
+                    if ($snapshot.Name -eq 'SqlAoCanaryFailure.json') {
+                        $snapshotDocument = $snapshotContent | ConvertFrom-Json -ErrorAction Stop
+                        $expectedRunId = (Get-Content -LiteralPath 'C:\staging\DSC\ScriptWorkflow.expected.runid' -Raw -ErrorAction Stop).Trim()
+                        if ([string]::IsNullOrWhiteSpace($expectedRunId) -or
+                            "$($snapshotDocument.RunId)" -ne $expectedRunId) {
+                            throw 'SQLAO failure snapshot does not match the current workflow RunId; stale evidence was not collected.'
+                        }
+                    }
+                    $cmArtifacts.Add([pscustomobject]@{
+                            Name = $snapshot.Name
+                            SourcePath = $snapshot.FullName
+                            Bytes = $snapshot.Length
+                            LastWriteTimeUtc = $snapshot.LastWriteTimeUtc
+                            TailLines = 0
+                            Content = $snapshotContent
+                        })
+                    $productLogInventory.Add([pscustomobject]@{ SourcePath = $snapshotPath; Exists = $true; Collected = $true; Bytes = $snapshot.Length; Error = '' })
+                }
+                catch {
+                    $productLogInventory.Add([pscustomobject]@{
+                            SourcePath = $snapshotPath
+                            Exists = Test-Path -LiteralPath $snapshotPath -PathType Leaf
+                            Collected = $false; Bytes = 0; Error = $_.Exception.Message
+                        })
+                }
             }
             foreach ($rootLogPath in @('C:\ConfigMgrPrereq.log')) {
                 try {
@@ -3974,6 +4102,7 @@ function Save-CMSetupLogsFromVm {
         }
     }
 
+    $sqlEvidenceSinceUtc = [datetime]::MinValue
     if ($cmEvidence -and $cmEvidence.PSObject.Properties.Name -contains 'CmArtifacts') {
         foreach ($artifact in @($cmEvidence.CmArtifacts | Where-Object { $null -ne $_ })) {
             $safeName = [System.IO.Path]::GetFileName("$($artifact.Name)")
@@ -3984,7 +4113,26 @@ function Save-CMSetupLogsFromVm {
             }
             $dest = Join-Path $logDir "$base-$safeName"
             try {
-                Set-Content -LiteralPath $dest -Value $artifact.Content -Encoding UTF8 -ErrorAction Stop
+                $artifactText = $artifact.Content
+                if ($safeName -eq 'SqlAoCanaryFailure.json') {
+                    $artifactText = Protect-MemLabsLogText -Text $artifactText
+                    try {
+                        $snapshotDocument = $artifactText | ConvertFrom-Json -ErrorAction Stop
+                        $failureUtc = if ($snapshotDocument.FailedAtUtc -is [datetime]) {
+                            $snapshotDocument.FailedAtUtc.ToUniversalTime()
+                        } else {
+                            [datetimeoffset]::Parse("$($snapshotDocument.FailedAtUtc)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                        }
+                        $sqlEvidenceSinceUtc = [datetime]::UtcNow.AddMinutes(-30)
+                        if ($failureUtc.AddMinutes(-5) -lt $sqlEvidenceSinceUtc) {
+                            $sqlEvidenceSinceUtc = $failureUtc.AddMinutes(-5)
+                        }
+                    }
+                    catch {
+                        Write-Log "[Phase $Phase]: $VmName`: could not anchor SQL events to the failure timestamp; the normal 30-minute window remains in use: $($_.Exception.Message)" -Warning
+                    }
+                }
+                Set-Content -LiteralPath $dest -Value $artifactText -Encoding UTF8 -ErrorAction Stop
                 $kb = [math]::Round($artifact.Bytes / 1KB, 1)
                 Write-Log "[Phase $Phase]: $VmName`: Pulled ConfigMgr diagnostic $safeName (last $($artifact.TailLines) lines of ${kb}KB) -> $dest" -OutputStream
             }
@@ -4006,7 +4154,8 @@ function Save-CMSetupLogsFromVm {
     }
 
     if ($Mode -eq 'Failure' -and $Phase -in @(7, 8) -and $DeployConfig) {
-        Save-CMRoleFailureDiagnostics -VmName $VmName -DomainName $DomainName -Phase $Phase -DeployConfig $DeployConfig
+        Save-CMRoleFailureDiagnostics -VmName $VmName -DomainName $DomainName -Phase $Phase `
+            -DeployConfig $DeployConfig -SqlEvidenceSinceUtc $sqlEvidenceSinceUtc
     }
 
     if ($Mode -eq 'Failure' -and $Phase -eq 8) {
@@ -6876,8 +7025,8 @@ $global:VM_Config = {
                 $result = Invoke-VmCommand -VmName $currentItem.vmName -VmDomainName $domainName -ScriptBlock {
                     try {
                         # Grant Users read access to DSC configuration folders
-                        $usersSid = [System.Security.Principal.SecurityIdentifier]'S-1-5-32-545'
-                        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                        $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+                        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
                             $usersSid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
                         foreach ($folder in @(
                             'C:\Windows\System32\Configuration',
@@ -8423,7 +8572,8 @@ $global:VM_Config = {
                             else {
                                 # Abandon, don't Remove: a worker still blocked inside PSDirect cannot be
                                 # stopped synchronously, and Remove-Job -Force would wait on it.
-                                try { $job.StopJobAsync() } catch { }
+                                try { Request-MemLabsJobStop -Job $job }
+                                catch { Write-Log "[Phase $Phase]: $node probe cancellation failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())" -Warning }
                             }
                             $nodeProbeSw.Stop()
                             if ($null -eq $jobResult) {

@@ -5,7 +5,8 @@ $global:StatusLog = "C:\staging\DSC\InstallCMLog.log"
 function Test-MemLabsWorkflowContextOnlyVM {
     param([Parameter(Mandatory)]$VM)
 
-    return $VM.hidden -eq $true -and $VM.ExistingVM -ne $true -and $VM.cmOptionsChanged -ne $true
+    return $VM.hidden -eq $true -and $VM.ExistingVM -ne $true -and
+        $VM.cmOptionsChanged -ne $true -and $VM.pkiReconfigure -ne $true
 }
 
 function Get-MemLabsWorkflowRequestedVMs {
@@ -485,10 +486,17 @@ function Invoke-MemLabsDrsGroupSend {
 }
 
 function New-SqlAoNodeConnectionString {
-    param([string]$Server, [string]$Port)
+    param([string]$Server, [string]$Port, [string]$TemplateConnectionString)
 
     $target = $Server
     if ($Port -and $Port -ne '1433') { $target = "$Server,$Port" }
+    if ($TemplateConnectionString) {
+        $builder = [Data.Odbc.OdbcConnectionStringBuilder]::new($TemplateConnectionString)
+        $builder['Server'] = $target
+        $builder['Database'] = 'master'
+        $builder['Connection Timeout'] = 10
+        return $builder.ConnectionString
+    }
     return "Driver={SQL Server};AutoTranslate=no;Server=$target;Database=master;Trusted_Connection=yes;Encrypt=no;TrustServerCertificate=yes;Connection Timeout=10"
 }
 
@@ -520,6 +528,82 @@ function Invoke-SqlAoCommand {
         $connection.Close()
         $connection.Dispose()
     }
+}
+
+function Get-SqlAoCanaryErrorEvidence {
+    param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+
+    $chain = [Collections.Generic.List[object]]::new()
+    $exception = $ErrorRecord.Exception
+    while ($exception -and $chain.Count -lt 8) {
+        $native = [Collections.Generic.List[object]]::new()
+        if ($exception -is [System.Data.Odbc.OdbcException]) {
+            foreach ($errorItem in @($exception.Errors | Select-Object -First 8)) {
+                $message = "$($errorItem.Message)"
+                $native.Add([pscustomobject]@{
+                        SQLState = $errorItem.SQLState
+                        NativeError = $errorItem.NativeError
+                        Message = $message.Substring(0, [Math]::Min(2048, $message.Length))
+                        MessageTruncated = $message.Length -gt 2048
+                    })
+            }
+        }
+        elseif ($exception -is [System.Data.SqlClient.SqlException]) {
+            foreach ($errorItem in @($exception.Errors | Select-Object -First 8)) {
+                $message = "$($errorItem.Message)"
+                $native.Add([pscustomobject]@{
+                        NativeError = $errorItem.Number; State = $errorItem.State; Class = $errorItem.Class
+                        Server = $errorItem.Server; Procedure = $errorItem.Procedure; LineNumber = $errorItem.LineNumber
+                        Message = $message.Substring(0, [Math]::Min(2048, $message.Length))
+                        MessageTruncated = $message.Length -gt 2048
+                    })
+            }
+        }
+        $message = "$($exception.Message)"
+        $chain.Add([pscustomobject]@{
+                Type = $exception.GetType().FullName
+                HResult = $exception.HResult
+                Message = $message.Substring(0, [Math]::Min(2048, $message.Length))
+                MessageTruncated = $message.Length -gt 2048
+                NativeErrors = $native.ToArray()
+                NativeErrorsTruncated = ($exception -is [System.Data.Odbc.OdbcException] -or
+                    $exception -is [System.Data.SqlClient.SqlException]) -and $exception.Errors.Count -gt 8
+            })
+        $exception = $exception.InnerException
+    }
+    $summary = Get-MemLabsExceptionSummary -Exception $ErrorRecord.Exception
+    $stack = "$($ErrorRecord.ScriptStackTrace)"
+    [pscustomobject]@{
+        Summary = $summary.Substring(0, [Math]::Min(8192, $summary.Length))
+        SummaryTruncated = $summary.Length -gt 8192
+        FullyQualifiedErrorId = $ErrorRecord.FullyQualifiedErrorId
+        ScriptStackTrace = $stack.Substring(0, [Math]::Min(8192, $stack.Length))
+        ScriptStackTraceTruncated = $stack.Length -gt 8192
+        Exceptions = $chain.ToArray()
+        ExceptionChainTruncated = $null -ne $exception
+    }
+}
+
+function Test-SqlAoCanaryTransientFailure {
+    param([Parameter(Mandatory)][psobject]$Evidence)
+
+    if ($Evidence.ExceptionChainTruncated) { return $false }
+    $hasTransientError = $false
+    foreach ($exception in $Evidence.Exceptions) {
+        if ($exception.NativeErrorsTruncated) { return $false }
+        foreach ($nativeError in $exception.NativeErrors) {
+            if ($nativeError.PSObject.Properties['Class'] -and $nativeError.Class -ge 20) { return $false }
+            if ($nativeError.NativeError -in @(1205, 1222)) {
+                $hasTransientError = $true
+            }
+            elseif ($nativeError.NativeError -eq 3621 -or
+                ($nativeError.NativeError -eq 0 -and $nativeError.SQLState -like '01*')) {
+                continue
+            }
+            else { return $false }
+        }
+    }
+    return $hasTransientError
 }
 
 function Set-SqlAoLabMaxDop {
@@ -1223,6 +1307,33 @@ function Write-ScriptWorkflowFailureReceipt {
         FailedAtUtc = [DateTime]::UtcNow.ToString('o')
     }
     Write-ScriptWorkflowJsonAtomic -Configuration $receipt -ConfigurationFile (Join-Path $Root 'ScriptWorkflow.failed.json')
+}
+
+function Assert-ScriptWorkflowDependencyCanContinue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$MachineName,
+        [Parameter(Mandatory)][string]$Root
+    )
+
+    $expectedPath = Join-Path $Root 'ScriptWorkflow.expected.runid'
+    $failedPath = Join-Path $Root 'ScriptWorkflow.failed.json'
+    if (-not (Test-Path -LiteralPath $expectedPath -PathType Leaf -ErrorAction Stop)) { return }
+    if (-not (Test-Path -LiteralPath $failedPath -PathType Leaf -ErrorAction Stop)) { return }
+    $expected = (Get-Content -LiteralPath $expectedPath -Raw -ErrorAction Stop).Trim()
+    if ([string]::IsNullOrWhiteSpace($expected)) {
+        throw "Cannot verify workflow dependency '$MachineName': '$expectedPath' is empty while a failure receipt exists."
+    }
+    $failure = Get-Content -LiteralPath $failedPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($failure.RunId -isnot [string] -or [string]::IsNullOrWhiteSpace($failure.RunId)) {
+        throw "Invalid ScriptWorkflow failure RunId for dependency '$MachineName' in '$failedPath'."
+    }
+    if (-not $expected.Equals($failure.RunId, [StringComparison]::OrdinalIgnoreCase)) { return }
+    if ($failure.SchemaVersion -ne 1 -or $failure.Status -cne 'Failed' -or
+        $failure.Message -isnot [string] -or [string]::IsNullOrWhiteSpace($failure.Message)) {
+        throw "Invalid ScriptWorkflow failure receipt for dependency '$MachineName' in '$failedPath'."
+    }
+    throw "Workflow dependency '$MachineName' failed for current RunId '$expected': $($failure.Message). Evidence: $failedPath"
 }
 
 function Read-ScriptWorkflowData {
@@ -3302,7 +3413,14 @@ function Confirm-CMRoleTargetPrerequisites {
     }
 
     Write-CMRoleProvisioningDiagnostics -RoleName "$RoleName prerequisite" -ServerFQDN $ServerFQDN
-    Write-DscStatus "$RoleName producer prerequisites failed on $ServerFQDN after 2 bounded attempts ($($state.Detail)). Role configuration was not requested; rerun from Phase 3 after correcting the target." -Failure
+    $nextAction = 'rerun from Phase 3 after correcting the target.'
+    if (@($state.PendingReboot | Where-Object { $_ }).Count -gt 0) {
+        $nextAction = 'complete producer preparation and the target''s required Windows servicing reboot, correct any other reported prerequisite failures, then retry Phase 8. Do not clear reboot flags.'
+        if (@($state.MissingFeatures | Where-Object { $_ }).Count -gt 0) {
+            $nextAction += ' Rerun Phase 3 to repair the missing prerequisite features.'
+        }
+    }
+    Write-DscStatus "$RoleName producer prerequisites failed on $ServerFQDN after 2 bounded attempts ($($state.Detail)). Role configuration was not requested; $nextAction" -Failure
     return $false
 }
 
@@ -4512,6 +4630,161 @@ function Write-CMRoleProvisioningDiagnostics {
     catch {
         Write-DscStatus "  [$RoleName target] diagnostic failed: $($_.Exception.Message)"
     }
+}
+
+function Get-MemLabsConfigMgrRoleHttpsState {
+    param(
+        [Parameter(Mandatory)] [string] $ServerFQDN,
+        [Parameter(Mandatory)] [string] $SiteCode,
+        [Parameter(Mandatory)] [ValidateSet('MP', 'DP', 'SUP')] [string] $Role,
+        [string] $ProviderSiteCode = $SiteCode
+    )
+
+    $roleNames = @{ MP = 'SMS Management Point'; DP = 'SMS Distribution Point'; SUP = 'SMS Software Update Point' }
+    $shortName = ($ServerFQDN -split '\.')[0]
+    $rows = @(Get-WmiObject -Namespace "root\SMS\site_$ProviderSiteCode" -Class SMS_SCI_SysResUse `
+            -Filter "SiteCode='$SiteCode' AND RoleName='$($roleNames[$Role])'" -ErrorAction Stop |
+            Where-Object {
+                "$($_.NALPath)".IndexOf("\\$ServerFQDN\", [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                "$($_.NALPath)".IndexOf("\\$shortName\", [StringComparison]::OrdinalIgnoreCase) -ge 0
+            })
+    if ($rows.Count -ne 1) {
+        return [pscustomobject]@{ Ready = $false; Detail = "$Role on $ServerFQDN/${SiteCode}: expected one site-control row, found $($rows.Count)." }
+    }
+    $rows[0].Get()
+    $propertyName = if ($Role -eq 'SUP') { 'SSLWSUS' } else { 'SslState' }
+    $properties = @($rows[0].Props | Where-Object { $_.PropertyName -eq $propertyName })
+    $value = 0
+    $measured = $properties.Count -eq 1 -and [int]::TryParse("$($properties[0].Value)", [ref]$value)
+    $ready = $measured -and (($Role -eq 'SUP' -and $value -eq 1) -or ($Role -ne 'SUP' -and ($value -band 1) -eq 1))
+    if ($Role -eq 'SUP') {
+        $ports = @($rows[0].Props | Where-Object { $_.PropertyName -eq 'WSUSIISSSLPort' })
+        $ready = $ready -and $ports.Count -eq 1 -and "$($ports[0].Value)" -eq '8531'
+    }
+    [pscustomobject]@{
+        Ready = [bool]$ready
+        Detail = "$Role on $ServerFQDN/${SiteCode}: $propertyName measured=$measured, value=$value, HTTPS ready=$ready."
+    }
+}
+
+function Invoke-MemLabsConfigMgrPkiConversion {
+    param(
+        [Parameter(Mandatory)] [object] $DeployConfig,
+        [Parameter(Mandatory)] [object] $CurrentVM,
+        [Parameter(Mandatory)] [string] $ConfigFilePath,
+        [Parameter(Mandatory)] [string] $LogPath
+    )
+
+    $options = if ($CurrentVM.cmOptions) { $CurrentVM.cmOptions } else { $DeployConfig.cmOptions }
+    if (-not $CurrentVM.pkiReconfigure -or -not $options.UsePKI -or
+        $CurrentVM.role -notin @('CAS', 'Primary') -or -not $CurrentVM.siteCode) {
+        throw 'ConfigMgr PKI conversion requires a selected existing CAS or Primary with UsePKI enabled.'
+    }
+    $siteCode = "$($CurrentVM.siteCode)"
+    $provider = Get-SMSProvider -SiteCode $siteCode
+    if (-not $provider.FQDN -or -not (Set-CMSiteProvider -SiteCode $siteCode -ProviderFQDN $provider.FQDN)) {
+        throw "Cannot connect to the ConfigMgr provider for PKI conversion of site '$siteCode'."
+    }
+    Set-Location "$siteCode`:\" -ErrorAction Stop
+    $domainName = "$($DeployConfig.vmOptions.domainName)"
+    $managedSites = @($siteCode)
+    if ($CurrentVM.role -eq 'Primary') {
+        $managedSites += @($DeployConfig.virtualMachines | Where-Object {
+                $_.role -eq 'Secondary' -and $_.parentSiteCode -eq $siteCode -and $_.pkiReconfigure
+            } | ForEach-Object { "$($_.siteCode)" })
+    }
+    $roleHosts = @($DeployConfig.virtualMachines | Where-Object {
+            $_.pkiReconfigure -and "$($_.siteCode)" -in $managedSites -and
+            (-not $_.domain -or "$($_.domain)" -ieq $domainName)
+        })
+    $roleTargets = @()
+    foreach ($hostVM in $roleHosts) {
+        $fqdn = "$($hostVM.vmName).$domainName"
+        foreach ($role in @('MP', 'DP', 'SUP')) {
+            $selected = switch ($role) {
+                'MP' { $hostVM.installMP }
+                'DP' { $hostVM.installDP -or $hostVM.enablePullDP }
+                'SUP' { $hostVM.installSUP }
+            }
+            # Default co-located MP/DP roles need not have explicit InstallMP/DP flags.
+            if ($hostVM.role -in @('Primary', 'Secondary') -and $role -in @('MP', 'DP')) {
+                $installed = @(
+                    if ($role -eq 'MP') {
+                        Get-CMManagementPoint -SiteSystemServerName $fqdn -SiteCode $hostVM.siteCode -ErrorAction Stop
+                    }
+                    else {
+                        Get-CMDistributionPoint -SiteSystemServerName $fqdn -SiteCode $hostVM.siteCode -ErrorAction Stop
+                    }
+                )
+                if ($installed.Count -gt 1) { throw "Ambiguous $role configuration on '$fqdn'." }
+                $selected = $selected -or $installed.Count -eq 1
+            }
+            if ($selected) {
+                $roleTargets += [pscustomobject]@{ HostVM = $hostVM; FQDN = $fqdn; Role = $role }
+            }
+        }
+    }
+    $dpHosts = @($roleTargets | Where-Object { $_.Role -eq 'DP' })
+    $certificatePath = 'C:\temp\ConfigMgrClientDistributionPointCertificate.pfx'
+    $certificatePassword = $null
+    if ($dpHosts.Count -gt 0) {
+        $credentialPath = Join-Path $env:windir 'temp\ProvisionScript\certauth.txt'
+        if (-not (Test-Path -LiteralPath $certificatePath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $credentialPath -PathType Leaf)) {
+            throw "Site '$siteCode' cannot convert existing DPs without its exported DP certificate and password file."
+        }
+        $certificatePassword = Get-Content -LiteralPath $credentialPath -ErrorAction Stop |
+            ConvertTo-SecureString -AsPlainText -Force
+    }
+    foreach ($fqdn in @($roleTargets | Where-Object { $_.Role -in @('MP', 'DP') } |
+            ForEach-Object { $_.FQDN } | Select-Object -Unique)) {
+        if (-not (Test-MPHttpsBinding -MPFQDN $fqdn)) {
+            throw "PKI conversion cannot proceed: '$fqdn' has no usable IIS HTTPS certificate binding."
+        }
+    }
+
+    Invoke-DotSource -Script "$PSScriptRoot\EnableHTTPS.ps1" -Arguments $ConfigFilePath, $LogPath, $true -Rethrow
+    Set-CMSite -SiteCode $siteCode -UsePkiClientCertificate $true -ClientComputerCommunicationType HttpsOnly -ErrorAction Stop
+    foreach ($target in $roleTargets) {
+        $hostVM = $target.HostVM
+        $fqdn = $target.FQDN
+        $role = $target.Role
+        switch ($role) {
+            'MP' {
+                Set-CMManagementPoint -SiteSystemServerName $fqdn -SiteCode $hostVM.siteCode -EnableSsl $true -ErrorAction Stop
+            }
+            'DP' {
+                Set-CMDistributionPoint -SiteSystemServerName $fqdn -SiteCode $hostVM.siteCode `
+                    -ClientCommunicationType Https -CertificatePath $certificatePath `
+                    -CertificatePassword $certificatePassword -Force -ErrorAction Stop
+            }
+            'SUP' {
+                Set-CMSoftwareUpdatePoint -SiteSystemServerName $fqdn -SiteCode $hostVM.siteCode `
+                    -EnableSsl $true -HttpPort 8530 -HttpsPort 8531 -ErrorAction Stop
+            }
+        }
+        $verified = Wait-CMRoleRegistered -RoleName "$role HTTPS configuration" -ServerFQDN $fqdn `
+            -TimeoutSeconds 180 -PollSeconds 5 -Probe {
+                $state = Get-MemLabsConfigMgrRoleHttpsState -ServerFQDN $fqdn -SiteCode $hostVM.siteCode -Role $role -ProviderSiteCode $siteCode
+                if ($state.Ready) { return $state }
+            }
+        if (-not $verified) {
+            $state = Get-MemLabsConfigMgrRoleHttpsState -ServerFQDN $fqdn -SiteCode $hostVM.siteCode -Role $role -ProviderSiteCode $siteCode
+            throw "ConfigMgr PKI conversion was not verified: $($state.Detail)"
+        }
+        Write-DscStatus "PKI conversion verified: $role on $fqdn/$($hostVM.siteCode)."
+    }
+    $siteVerified = Wait-CMRoleRegistered -RoleName 'Site HTTPS-only mode' -ServerFQDN $provider.FQDN `
+        -TimeoutSeconds 180 -PollSeconds 5 -Probe {
+            $sites = @(Get-CMSite -SiteCode $siteCode -ErrorAction Stop)
+            $components = @(Get-CMSiteComponent -SiteCode $siteCode -ComponentName SMS_SITE_COMPONENT_MANAGER -ErrorAction Stop)
+            $ssl = @($components.Props | Where-Object { $_.PropertyName -eq 'IISSSLState' })
+            if ($sites.Count -eq 1 -and $ssl.Count -eq 1 -and ([int]$ssl[0].Value -band 1) -eq 1 -and
+                ($CurrentVM.role -eq 'CAS' -or "$($sites[0].Mode)" -eq '1')) {
+                return $sites[0]
+            }
+        }
+    if (-not $siteVerified) { throw "ConfigMgr PKI conversion did not establish verified HTTPS-only mode for site '$siteCode'." }
 }
 
 function Install-DP {

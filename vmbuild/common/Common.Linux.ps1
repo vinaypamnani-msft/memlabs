@@ -4978,7 +4978,11 @@ function Set-WindowsClientProxy {
                 # 0x46, then a change counter, flags, and proxy length. Keep this
                 # exact layout: WinHttpGetIEProxyConfigForCurrentUser rejects the
                 # old MemLabs blob, which omitted version and shifted every field.
-                $ctr = $(if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old, 0) -eq 0x46) { [BitConverter]::ToUInt32($old, 4) + 1 } else { 1 })
+                $ctr = 1
+                if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old, 0) -eq 0x46) {
+                    $previous = [BitConverter]::ToUInt32($old, 4)
+                    if ($previous -lt [uint32]::MaxValue) { $ctr = $previous + 1 }
+                }
                 if ($enable) {
                     $pB = [Text.Encoding]::ASCII.GetBytes($proxy)
                     $bB = [Text.Encoding]::ASCII.GetBytes($bypass)
@@ -5262,7 +5266,11 @@ function Remove-WindowsClientProxy {
                 $connPath = Join-Path $ieRegPath 'Connections'
                 if (-not (Test-Path $connPath)) { return }
                 $old = (Get-ItemProperty -Path $connPath -Name 'DefaultConnectionSettings' -EA SilentlyContinue).DefaultConnectionSettings
-                $ctr = $(if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old, 0) -eq 0x46) { [BitConverter]::ToUInt32($old, 4) + 1 } else { 1 })
+                $ctr = 1
+                if ($old -and $old.Length -ge 8 -and [BitConverter]::ToUInt32($old, 0) -eq 0x46) {
+                    $previous = [BitConverter]::ToUInt32($old, 4)
+                    if ($previous -lt [uint32]::MaxValue) { $ctr = $previous + 1 }
+                }
                 if ($enable) {
                     $pB = [Text.Encoding]::ASCII.GetBytes($proxy)
                     $bB = [Text.Encoding]::ASCII.GetBytes($bypass)

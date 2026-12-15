@@ -37,7 +37,7 @@ function Get-WmiObject {
     [CmdletBinding()]
     param($Namespace, $Class, $Filter)
     Assert-True ($Namespace -eq 'root\SMS\site_PS1' -and $Class -eq 'SMS_UpdateCategoryInstance') 'Subscription read lost its provider scope.'
-    Assert-True ($Filter -eq "IsSubscribed=TRUE AND (CategoryTypeName='Product' OR CategoryTypeName='UpdateClassification')") 'Subscription read includes unrelated category types.'
+    Assert-True ($Filter -eq "CategoryTypeName='Product' OR CategoryTypeName='UpdateClassification'") 'Subscription read must scope category types without provider-side Boolean predicates.'
     $script:Fixture.Queries++
     if ($script:Fixture.Queries -le $script:Fixture.Failures) { throw 'fixture provider unavailable' }
     return $script:Fixture.Rows
@@ -77,6 +77,13 @@ $healthy = Invoke-ParityFixture -Rows $rows
 Assert-True ($healthy.Measured -and $healthy.Products -eq 2 -and $healthy.Classifications -eq 3) 'Subscribed counts were not measured independently.'
 Assert-True (($healthy.Result.Details -join ' ') -match '^OK: WSUS subscription matches CM SUP') 'Healthy parity did not pass.'
 Assert-True ($healthy.Fixture.CmdletCalls -eq 0 -and -not $healthy.Result.WsusDiagnosticsRequired) 'Healthy parity still requires a CMSite drive or requests failure diagnostics.'
+$mixed = Invoke-ParityFixture -Rows @($rows + @(
+    [pscustomobject]@{ CategoryTypeName = 'Product'; IsSubscribed = $false },
+    [pscustomobject]@{ CategoryTypeName = 'UpdateClassification'; IsSubscribed = $false }
+))
+Assert-True ($mixed.Measured -and $mixed.Products -eq 2 -and $mixed.Classifications -eq 3 -and
+    @($mixed.Result.Details | Where-Object { $_ -like 'WARN:*' }).Count -eq 0) `
+    'Unsubscribed categories were rejected or incorrectly included in SUP parity.'
 
 $recovered = Invoke-ParityFixture -Rows $rows -Failures 1
 Assert-True ($recovered.Measured -and $recovered.Fixture.Queries -eq 2 -and $recovered.Fixture.Sleeps.Count -eq 1) 'A transient provider failure did not use the existing bounded retry.'

@@ -320,6 +320,27 @@
             }
         }
 
+        Script CompleteWindowsStartupCleanup {
+            GetScript = { @{ Result = 'Existing Windows La57Cleanup task completion for the current boot' } }
+            TestScript = {
+                & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Test
+            }
+            SetScript = {
+                $result = & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Complete -Verbose
+                if ($result.Status -notin @('Completed', 'NotRegistered', 'Disabled')) {
+                    throw 'Windows startup cleanup did not return a verified result.'
+                }
+            }
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[Script]CompleteWindowsStartupCleanup"
+
+        PendingReboot ConfigMgrProducerPrerequisites {
+            Name      = 'ConfigMgrProducerPrerequisites'
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[PendingReboot]ConfigMgrProducerPrerequisites"
+
         # WSUS categories baseline cab import for a REMOTE SUP site system.
         # When the SUP/WSUS role lives on a dedicated site system (this box)
         # rather than co-located on the site server, nobody else imports the
@@ -602,6 +623,27 @@
             $nextDepend = "[AddCertificateToIIS]PkiAddCert"
         }
 
+        Script CompleteWindowsStartupCleanup {
+            GetScript = { @{ Result = 'Existing Windows La57Cleanup task completion for the current boot' } }
+            TestScript = {
+                & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Test
+            }
+            SetScript = {
+                $result = & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Complete -Verbose
+                if ($result.Status -notin @('Completed', 'NotRegistered', 'Disabled')) {
+                    throw 'Windows startup cleanup did not return a verified result.'
+                }
+            }
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[Script]CompleteWindowsStartupCleanup"
+
+        PendingReboot ConfigMgrProducerPrerequisites {
+            Name      = 'ConfigMgrProducerPrerequisites'
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[PendingReboot]ConfigMgrProducerPrerequisites"
+
         if ($ThisVM.PSObject.Properties['phase8ScopedHierarchyAction']) {
             WaitForWorkflowReceipt ScopedSiteRoles {
                 MachineName = "$($ThisVM.phase8ScopedHierarchyAction.OwnerVMName)"
@@ -616,6 +658,7 @@
             }
             $nextDepend = '[WaitForWorkflowReceipt]ScopedSiteRoles'
         }
+
         WriteStatus Complete {
             DependsOn = $nextDepend
             Status    = "Complete!"
@@ -791,17 +834,17 @@
 
         $nextDepend = $waitOnDependency
 
-        if ($CSName -or $PSName) {
+        $dcDomain = if ($ThisVM.Domain) { $ThisVM.Domain } else { $deployConfig.parameters.domainName }
+        $domainTops = @($deployConfig.virtualMachines | Where-Object {
+                $_.Role -in 'CAS', 'Primary' -and -not $_.parentSiteCode -and
+                (-not $_.Domain -or $_.Domain -eq $dcDomain)
+            })
+        if ($domainTops.Count -gt 0 -or $CSName -or $PSName) {
             # AD schema extensions are cumulative -- a single extension by the
             # highest-version top-level site server in this domain covers every
             # hierarchy. Prefer tech-preview (newer schema) over current-branch.
-            # Falls back to legacy $CSName/$PSName if no top-levels are visible
+            # Falls back to legacy $CSName/$PSName if no top-levels are present
             # in this deployConfig snapshot.
-            $dcDomain = if ($ThisVM.Domain) { $ThisVM.Domain } else { $deployConfig.parameters.domainName }
-            $domainTops = @($deployConfig.virtualMachines | Where-Object {
-                    $_.Role -in 'CAS', 'Primary' -and -not $_.parentSiteCode -and
-                    (-not $_.Domain -or $_.Domain -eq $dcDomain)
-                })
             $schemaServer = $domainTops | Where-Object {
                 $vmCmo = if ($_.cmOptions) { $_.cmOptions } else { $deployConfig.cmOptions }
                 $vmCmo.version -eq 'tech-preview'
@@ -831,6 +874,7 @@
                 DependsOn            = "[WriteStatus]WaitExtSchema"
                 PsDscRunAsCredential = $DomainCreds
             }
+            $nextDepend = "[WaitForExtendSchemaFile]WaitForExtendSchemaFile"
         }
 
         WriteStatus Complete {
@@ -1308,6 +1352,27 @@
                 $nextDepend = "[FileReadAccessShare]CMSourceSMBShare"
             }
         }
+
+        Script CompleteWindowsStartupCleanup {
+            GetScript = { @{ Result = 'Existing Windows La57Cleanup task completion for the current boot' } }
+            TestScript = {
+                & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Test
+            }
+            SetScript = {
+                $result = & 'C:\staging\DSC\phases\Complete-WindowsLa57Cleanup.ps1' -Mode Complete -Verbose
+                if ($result.Status -notin @('Completed', 'NotRegistered', 'Disabled')) {
+                    throw 'Windows startup cleanup did not return a verified result.'
+                }
+            }
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[Script]CompleteWindowsStartupCleanup"
+
+        PendingReboot ConfigMgrSetupPrerequisites {
+            Name      = 'ConfigMgrSetupPrerequisites'
+            DependsOn = $nextDepend
+        }
+        $nextDepend = "[PendingReboot]ConfigMgrSetupPrerequisites"
 
         WriteStatus RunScriptWorkflow {
             DependsOn = $nextDepend
