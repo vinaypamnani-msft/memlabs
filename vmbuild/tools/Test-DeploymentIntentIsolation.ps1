@@ -479,13 +479,16 @@ if ($GuestOnly) {
             vmOptions = [pscustomobject]@{ domainName = 'fixture.test'; network = '192.168.1.0' }
             cmOptions = [pscustomobject]@{ Install = $false; UsePKI = $false }
             virtualMachines = @($owner,
+                [pscustomobject]@{ vmName = 'CAS'; role = 'CAS'; siteCode = 'CAS' },
+                [pscustomobject]@{ vmName = 'OWNER2'; role = 'Primary'; siteCode = 'PR2'; parentSiteCode = 'CAS' },
                 [pscustomobject]@{ vmName = 'ROLE'; role = 'SiteSystem'; siteCode = 'PRI'; installDP = $true },
                 [pscustomobject]@{ vmName = 'DP'; role = 'SiteSystem'; siteCode = 'PRI'; installDP = $true; hidden = $true },
+                [pscustomobject]@{ vmName = 'BLM'; role = 'DomainMember'; BitLocker = $true; pushClient = $false },
                 [pscustomobject]@{ vmName = 'OSD'; role = 'OSDClient'; network = '192.168.1.0' })
             osdPxePaths = @([pscustomobject]@{ clientNetwork = '192.168.1.0'; mode = 'Direct'; distributionPointVM = 'DP'; distributionPointSiteCode = 'PRI' })
         }
         Assert-True (@(Get-MemLabsExistingHierarchyActions -DeployConfig $fixture).Count -eq 0) `
-            'The aggregate Role/OSD planner disagreed with requested-owner intent.'
+            'The aggregate Role/OSD/BitLocker planner disagreed with requested-owner intent in a multi-Primary hierarchy.'
     }
 }
 & {

@@ -225,6 +225,9 @@ requested clients into the existing policy; OSD uses private target-only objects
 instead of rewriting existing sequences/deployments; role actions configure
 only the requested role and its minimum new account bindings. Missing required
 existing infrastructure is a specific blocker, not permission to repair it.
+If no Primary is dependency-only context, BitLocker stays with the requested
+site's ordinary Phase 8 workflow. Fresh multi-Primary builds do not need an
+existing-site BitLocker owner.
 
 Requested role workers wait on a current-run receipt written to their own
 staging folder, not the existing Primary's old workflow receipt. Failed scoped

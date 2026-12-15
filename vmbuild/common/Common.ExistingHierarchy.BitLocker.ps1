@@ -1,6 +1,10 @@
 function Get-MemLabsExistingBitLockerActions {
     param([Parameter(Mandatory)]$DeployConfig)
 
+    if (@($DeployConfig.virtualMachines | Where-Object {
+                $_.role -eq 'Primary' -and (Test-MemLabsContextOnlyVM -VM $_)
+            }).Count -eq 0) { return }
+
     $byOwner = @{}
     foreach ($vm in @(Get-MemLabsRequestedDeploymentVMs -DeployConfig $DeployConfig | Where-Object { $_.BitLocker -eq $true })) {
         $siteCode = if ($vm.pushClient -is [string] -and $vm.pushClient -notin @('true', 'false')) { "$($vm.pushClient)" } else { "$($vm.siteCode)" }
