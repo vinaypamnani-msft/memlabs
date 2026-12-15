@@ -212,6 +212,49 @@ foreach ($validTtl in 30, 86400) {
 }
 
 $phase5 = Get-Content (Join-Path $RootPath 'vmbuild\DSC\phases\Phase5.ps1') -Raw
+$phase5Tokens = $null
+$phase5Errors = $null
+$phase5Ast = [Management.Automation.Language.Parser]::ParseInput($phase5, [ref]$phase5Tokens, [ref]$phase5Errors)
+$phase5ParseErrors = @($phase5Errors | Where-Object {
+        $_.ErrorId -notin 'ModuleNotFoundDuringParse', 'MultipleModuleEntriesFoundDuringParse'
+    })
+if ($phase5ParseErrors.Count -gt 0) { throw "Phase 5 has parse errors: $($phase5ParseErrors.Message -join '; ')" }
+$phase5NetworkResources = @($phase5Ast.FindAll({
+            param($node)
+            ($node -is [Management.Automation.Language.DynamicKeywordStatementAst] -or
+                $node -is [Management.Automation.Language.CommandAst]) -and
+            $node.Extent.Text -match '^\s*(SqlAoMultiSubnetNetworkName|ClusterRemoveUnwantedIPs)\s+'
+        }, $true))
+Assert-Equal 3 $phase5NetworkResources.Count 'Phase 5 declares core/listener Network Name convergence and single-subnet cleanup'
+foreach ($phase5NetworkResource in $phase5NetworkResources) {
+    $guards = [Collections.Generic.List[scriptblock]]::new()
+    for ($parent = $phase5NetworkResource.Parent; $parent; $parent = $parent.Parent) {
+        if ($parent -is [Management.Automation.Language.IfStatementAst]) {
+            $clause = @($parent.Clauses | Where-Object {
+                    $_.Item2.Extent.StartOffset -le $phase5NetworkResource.Extent.StartOffset -and
+                    $_.Item2.Extent.EndOffset -ge $phase5NetworkResource.Extent.EndOffset
+                })
+            if ($clause.Count -ne 1) { throw 'Network Name fixture must identify its enclosing conditional branch.' }
+            $guardText = 'param([bool]$multiSubnetSqlAo, [bool]$clusterIPOnHeartbeat) ' + $clause[0].Item1.Extent.Text
+            $guards.Add([scriptblock]::Create($guardText))
+        }
+    }
+    foreach ($scenario in @(
+            @{ Name = 'single-subnet'; MultiSubnet = $false; Heartbeat = $false; Expected = $true; CleanupExpected = $true },
+            @{ Name = 'multi-subnet'; MultiSubnet = $true; Heartbeat = $false; Expected = $true; CleanupExpected = $false },
+            @{ Name = 'legacy heartbeat'; MultiSubnet = $false; Heartbeat = $true; Expected = $false; CleanupExpected = $false }
+        )) {
+        $reachable = $true
+        foreach ($guard in $guards) {
+            if (-not (& $guard $scenario.MultiSubnet $scenario.Heartbeat)) { $reachable = $false; break }
+        }
+        $expected = $scenario.Expected
+        if ($phase5NetworkResource.CommandElements[0].Extent.Text -eq 'ClusterRemoveUnwantedIPs') {
+            $expected = $scenario.CleanupExpected
+        }
+        Assert-Equal $expected $reachable "$($scenario.Name) Phase 5 reaches $($phase5NetworkResource.CommandElements[1].Extent.Text) only when supported"
+    }
+}
 Assert-Equal $true ($phase5 -match 'SqlAoMultiSubnetNetworkName MultiSubnetClusterName') 'Phase 5 converges the core cluster Network Name'
 Assert-Equal $true ($phase5 -match 'SqlAoMultiSubnetNetworkName MultiSubnetListener') 'Phase 5 converges the listener Network Name'
 Assert-Equal $true ($phase5 -match 'IpAddress\s+=\s+\$thisVM\.thisParams\.SQLAO\.AGIPAddresses') 'SqlAGListener declares the complete multi-subnet listener IP set'
@@ -378,6 +421,7 @@ Assert-Equal $false $mockResults.DuplicateAddress 'Network Name Test rejects dup
 
 $setResults = & $templateModule {
     function Import-Module { param($Name) }
+    function Write-Status { param([string]$Message) }
     $group = [pscustomobject]@{ Name = 'AG' }
     $script:mockGroup = $group
     $script:networkName = [pscustomobject]@{
@@ -399,6 +443,9 @@ $setResults = & $templateModule {
     $script:dependencyExpression = '[IP1] or [LISTENER IP Address (10.1.2.202)]'
     $script:addCount = 0
     $script:removeCount = 0
+    $script:stopCount = 0
+    $script:startCount = 0
+    $script:updateCount = 0
     $script:failNewResourceSet = $false
     $script:failCleanup = $false
 
@@ -464,11 +511,12 @@ $setResults = & $templateModule {
     }
     function Stop-ClusterResource {
         param([Parameter(ValueFromPipeline)]$InputObject, $Wait)
-        process { $InputObject.State = 'Offline'; return $InputObject }
+        process { $script:stopCount++; $InputObject.State = 'Offline'; return $InputObject }
     }
     function Start-ClusterResource {
         param([Parameter(ValueFromPipeline)]$InputObject, $Wait)
         process {
+            $script:startCount++
             $InputObject.State = 'Online'
             $onlineIp = $script:resources | Where-Object { $_.ResourceType -eq 'IP Address' } | Select-Object -First 1
             if ($onlineIp) { $onlineIp.State = 'Online' }
@@ -477,7 +525,7 @@ $setResults = & $templateModule {
     }
     function Update-ClusterNetworkNameResource {
         param([Parameter(ValueFromPipeline)]$InputObject)
-        process { return $InputObject }
+        process { $script:updateCount++; return $InputObject }
     }
 
     $resource = [SqlAoMultiSubnetNetworkName]::new()
@@ -540,6 +588,55 @@ $setResults = & $templateModule {
         $cleanupFailureSurfaced = $_.Exception.Message -like "*Cleanup also failed*injected cleanup failure*"
     }
 
+    $singleSubnetResults = [Collections.Generic.List[object]]::new()
+    foreach ($kind in 'CoreCluster', 'Listener') {
+        $script:resources.Clear()
+        $script:resources.Add($script:networkName)
+        $script:resources.Add($script:ip1)
+        $script:networkName.Name = if ($kind -eq 'CoreCluster') { 'Cluster Name' } else { 'Listener' }
+        $script:networkName.Parameters.DnsName = if ($kind -eq 'CoreCluster') { 'CLUSTER' } else { 'LISTENER' }
+        $script:networkName.State = 'Online'
+        $script:ip1.State = 'Online'
+        $script:dependencyExpression = '[IP1]'
+        $script:failNewResourceSet = $false
+        $script:failCleanup = $false
+        $script:addCount = 0
+        $script:removeCount = 0
+        $script:stopCount = 0
+        $script:startCount = 0
+        $script:updateCount = 0
+        $resource.Name = $script:networkName.Parameters.DnsName
+        $resource.Kind = $kind
+        $resource.IPAddresses = @('10.1.1.202/24')
+        $resource.RegisterAllProvidersIP = 0
+        $resource.HostRecordTTL = 300
+        $script:networkName.Parameters.RegisterAllProvidersIP = 1
+        $script:networkName.Parameters.HostRecordTTL = 1200
+        $singleSubnetDriftDetected = -not $resource.Test()
+        $resource.Set()
+        $singleSubnetConverged = $resource.Test() -and
+            $script:networkName.Parameters.RegisterAllProvidersIP -eq 0 -and
+            $script:networkName.Parameters.HostRecordTTL -eq 300
+        $singleSubnetProviderPreserved = $script:addCount -eq 0 -and $script:removeCount -eq 0 -and
+            $script:dependencyExpression -eq '[IP1]'
+        $singleSubnetRefreshed = $script:stopCount -eq 1 -and $script:startCount -eq 1 -and $script:updateCount -eq 1
+        $customRegisterAll = if ($kind -eq 'Listener') { 1 } else { 0 }
+        $resource.RegisterAllProvidersIP = $customRegisterAll
+        $resource.HostRecordTTL = 600
+        $resource.Set()
+        $singleSubnetCustomPolicy = $resource.Test() -and
+            $script:networkName.Parameters.RegisterAllProvidersIP -eq $customRegisterAll -and
+            $script:networkName.Parameters.HostRecordTTL -eq 600
+        $singleSubnetResults.Add([pscustomobject]@{
+                Kind = $kind
+                DriftDetected = $singleSubnetDriftDetected
+                Converged = $singleSubnetConverged
+                ProviderPreserved = $singleSubnetProviderPreserved
+                Refreshed = $singleSubnetRefreshed
+                CustomPolicy = $singleSubnetCustomPolicy
+            })
+    }
+
     return [pscustomobject]@{
         OrphanReused = $orphanReused
         CrossNamedConverged = $crossNamedConverged
@@ -547,6 +644,7 @@ $setResults = & $templateModule {
         FailedSetThrew = $failedSetThrew
         FailedResourceRemoved = $failedResourceRemoved
         CleanupFailureSurfaced = $cleanupFailureSurfaced
+        SingleSubnetResults = @($singleSubnetResults)
     }
 }
 Assert-Equal $true $setResults.OrphanReused 'Network Name Set reuses and repairs a deterministic orphan resource'
@@ -555,5 +653,12 @@ Assert-Equal 1 $setResults.CrossNamedAddCount 'Network Name Set creates the seco
 Assert-Equal $true $setResults.FailedSetThrew 'Network Name Set surfaces initialization failure'
 Assert-Equal $true $setResults.FailedResourceRemoved 'Network Name Set removes a newly created resource after initialization failure'
 Assert-Equal $true $setResults.CleanupFailureSurfaced 'Network Name Set reports initialization and cleanup failures together'
+foreach ($singleSubnetResult in $setResults.SingleSubnetResults) {
+    Assert-Equal $true $singleSubnetResult.DriftDetected "single-subnet $($singleSubnetResult.Kind) Test detects default 1200-second TTL and registration-policy drift"
+    Assert-Equal $true $singleSubnetResult.Converged "single-subnet $($singleSubnetResult.Kind) Set applies and verifies the 300-second TTL and active-provider policy"
+    Assert-Equal $true $singleSubnetResult.ProviderPreserved "single-subnet $($singleSubnetResult.Kind) convergence preserves its existing IP provider"
+    Assert-Equal $true $singleSubnetResult.Refreshed "single-subnet $($singleSubnetResult.Kind) convergence restarts and refreshes DNS registration"
+    Assert-Equal $true $singleSubnetResult.CustomPolicy "single-subnet $($singleSubnetResult.Kind) convergence honors a custom TTL and registration policy"
+}
 
 Write-Host 'SQLAO multi-subnet configuration tests passed.' -ForegroundColor Green

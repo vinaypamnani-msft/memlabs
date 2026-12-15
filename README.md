@@ -3022,6 +3022,15 @@ so the same lab still covers both engine generations. Each SQLAO node receives
 12 GB, up from 7 GB. Updating this file alone does not upgrade SQL or resize
 existing deployed VMs; the SQLAO pair must be rebuilt for those changes.
 
+Phase 5 converges the SQLAO core cluster and listener Network Name resources in
+both single-subnet and multi-subnet labs. Both use `listenerHostRecordTTL`
+(default 300 seconds); the core registers only its active IP, and the listener
+honors `listenerRegisterAllProvidersIP` (false by default for single-subnet labs,
+true for multi-subnet labs). This updates the cluster parameters and refreshes DNS
+registration rather than only repairing the DNS records. Legacy heartbeat-subnet
+labs keep their existing setup path. Validate with
+`vmbuild\tools\Test-SqlAoMultiSubnetConfig.ps1`.
+
 All SQLAO instances use the lab policy `MAXDOP = 1`, on both the primary and
 secondary replica. Phases 4 and 8 configure this through `SqlMaxDop` without dynamic
 allocation or an active-node-only restriction. Site setup also reapplies and verifies

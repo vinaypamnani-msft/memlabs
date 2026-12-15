@@ -403,24 +403,22 @@
             $nextDepend = "[ClusterNetwork]ChangeDomainNetwork$domainNetworkIndex"
         }
 
-        if ($multiSubnetSqlAo) {
-            WriteStatus MultiSubnetClusterName {
-                DependsOn = $nextDepend
-                Status    = "Configuring multi-subnet IP resources for cluster '$($thisVM.ClusterName)'"
-            }
-
-            SqlAoMultiSubnetNetworkName MultiSubnetClusterName {
-                Name                   = $thisVM.ClusterName
-                ClusterName            = $thisVM.ClusterName
-                Kind                   = 'CoreCluster'
-                IPAddresses            = $thisVM.thisParams.SQLAO.ClusterIPAddresses
-                RegisterAllProvidersIP = 0
-                HostRecordTTL          = $thisVM.thisParams.SQLAO.ListenerHostRecordTTL
-                DependsOn              = '[WriteStatus]MultiSubnetClusterName'
-                PsDscRunAsCredential   = $Admincreds
-            }
-            $nextDepend = '[SqlAoMultiSubnetNetworkName]MultiSubnetClusterName'
+        WriteStatus MultiSubnetClusterName {
+            DependsOn = $nextDepend
+            Status    = "Configuring IP resources and DNS parameters for cluster '$($thisVM.ClusterName)'"
         }
+
+        SqlAoMultiSubnetNetworkName MultiSubnetClusterName {
+            Name                   = $thisVM.ClusterName
+            ClusterName            = $thisVM.ClusterName
+            Kind                   = 'CoreCluster'
+            IPAddresses            = $thisVM.thisParams.SQLAO.ClusterIPAddresses
+            RegisterAllProvidersIP = 0
+            HostRecordTTL          = $thisVM.thisParams.SQLAO.ListenerHostRecordTTL
+            DependsOn              = '[WriteStatus]MultiSubnetClusterName'
+            PsDscRunAsCredential   = $Admincreds
+        }
+        $nextDepend = '[SqlAoMultiSubnetNetworkName]MultiSubnetClusterName'
 
         WriteStatus PostClusterDnsConfig {
             DependsOn = $nextDepend
@@ -673,10 +671,9 @@ IF NOT EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'AlwaysOn_health')
         $nextDepend = '[SqlAGListener]AvailabilityGroupListener'
 
         if (-not $clusterIPOnHeartbeat) {
-        if ($multiSubnetSqlAo) {
         WriteStatus MultiSubnetListener {
             DependsOn = $nextDepend
-            Status    = "Configuring multi-subnet IP resources and DNS parameters for listener '$($thisVM.thisParams.SQLAO.AlwaysOnListenerName)'"
+            Status    = "Configuring IP resources and DNS parameters for listener '$($thisVM.thisParams.SQLAO.AlwaysOnListenerName)'"
         }
 
         SqlAoMultiSubnetNetworkName MultiSubnetListener {
@@ -690,8 +687,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'AlwaysOn_health')
             PsDscRunAsCredential   = $Admincreds
         }
         $nextDepend = '[SqlAoMultiSubnetNetworkName]MultiSubnetListener'
-        }
-        else {
+
+        if (-not $multiSubnetSqlAo) {
         WriteStatus ClusterRemoveUnwantedIPs {
             DependsOn = $nextDepend
             Status    = "Removing DHCP IPs from Cluster"
