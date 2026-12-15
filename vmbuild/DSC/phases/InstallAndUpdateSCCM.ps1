@@ -2298,7 +2298,9 @@ if (-not (Ensure-CmProviderLocalAdminMembership -AccountName $domainUserName)) {
 
 # Check if we should update
 $UpdateRequired = $false
-if ($cmo.version -notin "current-branch", "tech-preview" -and $cmo.version -ne $ThisVM.thisParams.cmDownloadVersion.baselineVersion) {
+# Servicing-revision selectors choose media, not an in-console update.
+if ($cmo.version -notin "current-branch", "tech-preview" -and
+    ($cmo.version -replace '^(\d{4})-SR[1-9]\d*$', '$1') -ne $ThisVM.thisParams.cmDownloadVersion.baselineVersion) {
     $UpdateRequired = $true
 
     if ($($cmo.InstallSCP) -eq $false) {

@@ -12949,7 +12949,7 @@ function Get-CMVersions {
         #If there is a downloadURL keep it in the list, since this means the file is available from the web.
         Foreach ($cmVersion in $cmVersions) {
                        
-            $filesForVersion = $Common.AzureFileList.CMVersions | Where-Object { $null -ne $_.filename } 
+            $filesForVersion = $Common.AzureFileList.CMVersions | Where-Object { $_.versions -contains $cmVersion -and $null -ne $_.filename }
             foreach ($file in $filesForVersion) {
                 if (-not (Test-Path (Join-Path $Common.AzureFilesPath $file.filename))) {
                     Write-Log "In Offline Mode, removing CM version $cmVersion from supported CM version list since file $file is not downloaded."
@@ -12982,7 +12982,11 @@ function Get-CMLatestBaselineVersion {
         $CMVersion
     )
 
-    return ($Common.AzureFileList.CMVersions.baselineVersion | Where-Object { $_ -notin "tech-preview", "current-branch" } | Sort-Object -Descending | Select-Object -First 1)
+    $latest = $Common.AzureFileList.CMVersions |
+        Where-Object { $_.baselineVersion -notin "tech-preview", "current-branch" -and -not $_.withdrawn } |
+        Sort-Object -Property baselineVersion -Descending | Select-Object -First 1
+    if ($latest.mediaVersion) { return $latest.mediaVersion }
+    return $latest.baselineVersion
 
 }
 
@@ -12994,7 +12998,9 @@ function Get-CMLatestVersion {
         $CMVersion
     )
 
-    return (Get-CMVersions | Where-Object { $_ -notin "tech-preview", "current-branch" } | Select-Object -First 1)
+    return (Get-CMVersions | Where-Object {
+            $_ -notin "tech-preview", "current-branch" -and -not (Get-CMBaselineVersion -CMVersion $_).withdrawn
+        } | Select-Object -First 1)
 
 }
 

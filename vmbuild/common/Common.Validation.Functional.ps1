@@ -14167,7 +14167,7 @@ function Resolve-EffectiveHierarchyCmRelease {
     }
 
     $configuredVersion = Resolve-CmVersionAlias -Version ([string]$releaseOptions.version)
-    $effectiveVersion = $configuredVersion
+    $effectiveVersion = $configuredVersion -replace '^(\d{4})-SR[1-9]\d*$', '$1'
     $baselineVersion = "$($releaseItem.thisParams.cmDownloadVersion.baselineVersion)".Trim()
     $baselineResolutionError = ''
     if ([bool]$releaseOptions.OfflineSCP) {

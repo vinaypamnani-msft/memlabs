@@ -5970,12 +5970,13 @@ Function Show-Summary {
 
             $hierarchyLabel = if ($top.Role -eq 'CAS') { "CAS hierarchy" } else { "Standalone Primary" }
             $baselineVersion = (Get-CMBaselineVersion -CMVersion $cmo.version).baselineVersion
+            $releaseVersion = $cmo.version -replace '^(\d{4})-SR[1-9]\d*$', '$1'
 
             # Version line per top-level site server.
-            if ($cmo.OfflineSCP -and $baselineVersion -ne $cmo.version) {
+            if ($cmo.OfflineSCP -and $baselineVersion -ne $releaseVersion) {
                 Write-RedX "$($top.VMName) [$($top.SiteCode)] ($hierarchyLabel): ConfigMgr $($cmo.version) selected, but Offline SCP forces baseline $baselineVersion"
             }
-            elseif ($baselineVersion -ne $cmo.version) {
+            elseif ($baselineVersion -ne $releaseVersion) {
                 Write-OrangePoint "$($top.VMName) [$($top.SiteCode)] ($hierarchyLabel): ConfigMgr $baselineVersion will be installed and upgraded to $($cmo.version)"
             }
             else {

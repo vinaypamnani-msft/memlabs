@@ -1623,15 +1623,21 @@ Function Get-CMVersionMenu {
             }
 
             default {
-                $baselineVersion = (Get-CMBaselineVersion -CMVersion $cmVersion).baselineVersion
+                $media = Get-CMBaselineVersion -CMVersion $cmVersion
+                if ($media.mediaVersion -and $cmVersion -ne $media.mediaVersion) { continue }
+                $baselineVersion = $media.baselineVersion
+                $releaseVersion = $cmVersion -replace '^(\d{4})-SR[1-9]\d*$', '$1'
+                $baselineLabel = if ($media.withdrawn) { 'baseline; withdrawn; fallback only' }
+                    elseif ($media.mediaVersion) { 'baseline; current, default' }
+                    else { 'baseline' }
                 if ($effectiveCmOptions.OfflineSCP) {                    
-                    if ($baselineVersion -eq $cmVersion) {
-                        $cmVersions += "$cmVersion (baseline)"
+                    if ($baselineVersion -eq $releaseVersion) {
+                        $cmVersions += "$cmVersion ($baselineLabel)"
                     }
                 }
                 else {
-                    if ($baselineVersion -eq $cmVersion) {
-                        $cmVersions += "$cmVersion (baseline)"
+                    if ($baselineVersion -eq $releaseVersion) {
+                        $cmVersions += "$cmVersion ($baselineLabel)"
                     }
                     else {
                         $cmVersions += "$cmVersion (Upgrade from $baselineVersion)"
@@ -1641,6 +1647,9 @@ Function Get-CMVersionMenu {
         }
 
     }
+
+    $currentMedia = Get-CMBaselineVersion -CMVersion $CurrentValue
+    if ($currentMedia.mediaVersion) { $CurrentValue = $currentMedia.mediaVersion }
 
     while ($valid -eq $false) {
         $CMVer = Get-Menu2 -MenuName "CM Version" -Prompt "Select ConfigMgr Version" -optionArray $($cmVersions) -CurrentValue $CurrentValue -Test:$false -split

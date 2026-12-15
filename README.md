@@ -209,6 +209,21 @@ pass validation or the existing warning/error override switches.
 Validate without deploying a lab:
 `.\vmbuild\tools\Test-GenConfigInvalidReferences.ps1`.
 
+### ConfigMgr 2609 media revisions (develop)
+
+The develop catalog offers **2609-SR2 (current, default)** and
+**2609-SR1 (withdrawn; fallback only)** in the ConfigMgr version menu.
+Existing configurations using `2609` select SR2. Set `cmOptions.version`
+to `2609-SR1` or `2609-SR2` to select a specific revision; `current-branch`
+defaults to SR2. Restart the launcher after updating so the revision-aware
+host and guest scripts are loaded.
+
+SR1 retains its original Azure blob and MD5. SR2 uses a separate ISO, so
+cached SR1 media is not overwritten or mistaken for SR2. Both are 2609
+baselines, including with Offline SCP; selecting a revision does not request
+an in-console update named `2609-SR1` or `2609-SR2`. Production's filelist
+is unchanged.
+
 ## GenConfig: network editing
 
 For an OSDClient on a custom subnet, add a SiteSystem with `installDP` enabled,

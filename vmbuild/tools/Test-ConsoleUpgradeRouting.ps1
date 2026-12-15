@@ -155,6 +155,18 @@ Assert-ConsoleUpgrade ((Resolve-ExpectedConsoleRelease -CmOptions $developChild.
     'child Primary console inherits the existing parent hierarchy release'
 function Resolve-CmVersionAlias { param([string]$Version) return $Version }
 function Get-CMBaselineVersion { param([string]$CMVersion) [pscustomobject]@{ baselineVersion = '2303' } }
+foreach ($revision in @('2609-SR1', '2609-SR2')) {
+    $revisionVm = [pscustomobject]@{
+        cmOptions = [pscustomobject]@{ Version = $revision; OfflineSCP = $false }
+        thisParams = [pscustomobject]@{ cmDownloadVersion = [pscustomobject]@{ baselineVersion = '2609' } }
+    }
+    Assert-ConsoleUpgrade ((Resolve-ExpectedConsoleRelease -CmOptions $revisionVm.cmOptions -VM $revisionVm) -eq '2609') `
+        "$revision console expectation uses the numeric product release"
+    $revisionRelease = Resolve-EffectiveHierarchyCmRelease -CurrentItem $revisionVm `
+        -DeployConfig ([pscustomobject]@{ cmOptions = $revisionVm.cmOptions; virtualMachines = @($revisionVm) })
+    Assert-ConsoleUpgrade ($revisionRelease.Version -eq '2609' -and $revisionRelease.ConfiguredVersion -eq $revision) `
+        "$revision Phase 11 checks the product release while retaining the selected media revision"
+}
 $validationRelease = Resolve-EffectiveHierarchyCmRelease -CurrentItem $developChild -DeployConfig $mixedHierarchy
 Assert-ConsoleUpgrade ($validationRelease.Version -eq '2309' -and $validationRelease.InheritedFromParent) `
     'Phase 11 uses the same parent hierarchy release as console maintenance'

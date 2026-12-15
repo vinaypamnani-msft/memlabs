@@ -331,6 +331,7 @@ function Resolve-ExpectedConsoleRelease {
 
     $configuredRelease = "$($releaseOptions.Version)".Trim()
     if (-not $configuredRelease) { $configuredRelease = "$($DeployConfig.cmOptions.Version)".Trim() }
+    $configuredRelease = $configuredRelease -replace '^(\d{4})-SR[1-9]\d*$', '$1'
 
     $deployedRelease = "$($releaseVm.thisParams.cmDownloadVersion.baselineVersion)".Trim()
     if ([bool]$releaseOptions.OfflineSCP -and $deployedRelease -and
@@ -341,7 +342,7 @@ function Resolve-ExpectedConsoleRelease {
     if ($configuredRelease -and $configuredRelease -notin @('current-branch', 'tech-preview')) { return $configuredRelease }
 
     $deployedVersions = @($releaseVm.thisParams.cmDownloadVersion.versions |
-            ForEach-Object { "$_".Trim() } |
+            ForEach-Object { "$_".Trim() -replace '^(\d{4})-SR[1-9]\d*$', '$1' } |
             Where-Object { $_ -and $_ -notin @('current-branch', 'tech-preview') })
     if ($deployedVersions.Count -gt 0) { return $deployedVersions[-1] }
 

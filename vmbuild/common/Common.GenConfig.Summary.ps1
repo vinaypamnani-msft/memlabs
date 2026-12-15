@@ -58,7 +58,8 @@ function get-CMOptionsSummary {
     $verText = $options.version
     if ($options.OfflineSCP) {
         $baseline = (Get-CMBaselineVersion -CMVersion $options.version).baselineVersion
-        if ($baseline) { $verText = $baseline }
+        $releaseVersion = $options.version -replace '^(\d{4})-SR[1-9]\d*$', '$1'
+        if ($baseline -and $baseline -ne $releaseVersion) { $verText = $baseline }
     }
     $verColor = if ($options.version -eq "tech-preview") { "Tomato" } else { "ForestGreen" }
 
@@ -387,7 +388,7 @@ function Get-AdditionalInformation {
         }
 
         "domainUser" {
-            $prefixLower = $global:config.vmOptions.Prefix.ToLower()
+            $prefixLower = $global:config.vmOptions.Prefix.ToLowerInvariant()
             if (-not $data.StartsWith($prefixLower)) {
                 $data = $data.PadRight(21) + "($($prefixLower+$data))"
             }
