@@ -201,6 +201,8 @@ Merge the new deployment with all existing owned scopes. Never render only the s
 
 Add new scope NICs to existing shards with capacity. Configure the guest interface by MAC, update desired state atomically, validate, then continue.
 
+Guest interface reconciliation waits up to 30 seconds for the expected IPv4 address after `netplan apply`, because networkd can finish configuring a hot-added NIC asynchronously. An unchanged profile is reapplied if its live address is missing; a healthy unchanged interface remains a no-op. A timeout fails startup with the interface's current addresses, routes, and networkd status rather than publishing DHCP readiness. The executable sandbox regression is `vmbuild/tools/Test-LinuxDhcpInterfaceConfiguration.sh`; it does not change host or VM networking.
+
 ## Reconciliation state machine
 
 | Observed state | Action |
