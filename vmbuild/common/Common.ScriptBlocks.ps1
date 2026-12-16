@@ -167,7 +167,10 @@ $global:Phase11Job = {
         # Healthy VMs pass the probe instantly; Linux / OSDClient / AADClient /
         # StandaloneRootCA are skipped inside the helper. If this reboots the VM,
         # Test-VmFunctionality's own uptime settle-gate then lets it converge.
-        $null = Repair-VmPSDirectChannel -VmName $currentItem.vmName -VmDomainName $domainNameForLogging -Phase "$Phase"
+        # SQLAO runs this preflight inside its cluster coordination barrier.
+        if ($currentItem.role -ne 'SQLAO') {
+            $null = Repair-VmPSDirectChannel -VmName $currentItem.vmName -VmDomainName $domainNameForLogging -Phase "$Phase"
+        }
 
         $testResult = @(Test-VmFunctionality -VMName $currentItem.vmName -CurrentItem $currentItem -DeployConfig $deployConfig)
         $passed = $testResult.Count -eq 1 -and $testResult[0] -is [bool] -and $testResult[0]

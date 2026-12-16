@@ -2565,6 +2565,30 @@ Serial execution is a lab policy, not a guaranteed fix for SQL engine error 5243
 Validate with `vmbuild\tools\Test-SqlAoMaxDop.ps1` and
 `vmbuild\tools\Test-SqlAoSetupCanaryRecovery.ps1`.
 
+For domain-subnet SQLAO labs, Phase 11 checks the core and listener Network Name
+policy on the configured owner (`RegisterAllProvidersIP=0`, `HostRecordTTL=300`).
+Measured drift invokes `vmbuild\tools\Repair-SqlAoDnsPolicy.ps1` once and retries
+the entire validation once. The existing per-replica health, guarded rejoin, and
+named-instance checks remain enabled on both nodes. Legacy heartbeat-subnet
+addresses are not migrated or automatically repaired by this path.
+SQLAO checks for the same cluster are serialized across Phase 11 jobs, including
+reboot-capable entry/liveness/CIM preflights, the owner's recovery and full retry,
+so the partner cannot probe or reboot a node during an intentional outage.
+Recovery preflights the exact configured IP providers, all authoritative RRsets,
+and DNS-node ACLs before writes; it restores previously-online resources with
+the Network Name before its dependent AG. Native name arguments are normalized
+to strings. Secure DNS grants are limited to the exact CNO/VCO DNS nodes, and
+registration plus authoritative A-record/TTL readback must pass. No database is
+rebuilt or reseeded, no standby IP is started, and zone permissions are unchanged.
+A timeout, interrupted validator, or failed recovery blocks further guest checks,
+automatic reboot/retry, and waiting SQLAO validators for that cluster. A durable
+`SqlAoValidation-<hash>.blocked` file in the initialized MemLabs temporary directory
+is reported in the failure output. Verify both replicas and cluster/listener/AG
+state before removing that exact file and retrying. Other recovery errors retain initial findings as explicitly
+pre-recovery evidence, not current state, and remain fatal.
+Validate with `vmbuild\tools\Test-SqlAoDnsPolicyRecovery.ps1` and
+`vmbuild\tools\Test-Phase11SqlAoRecovery.ps1`.
+
 Phase 11 can rejoin a SQLAO replica only when cluster metadata explicitly reports
 `NOT_JOINED` for the configured AG and physical instance, and a direct query to
 the configured partner independently confirms it is the primary with matching

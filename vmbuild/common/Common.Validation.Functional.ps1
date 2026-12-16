@@ -152,8 +152,16 @@ function Test-VmFunctionality {
         [Parameter(Mandatory)]
         [object]$DeployConfig,
 
-        [switch]$IsRetry
+        [switch]$IsRetry,
+
+        [Parameter(DontShow)]
+        [switch]$SqlAoCoordinated
     )
+
+    if ($CurrentItem.role -eq 'SQLAO' -and -not $SqlAoCoordinated) {
+        $script:Phase11OutputBuffer = [Collections.Generic.List[hashtable]]::new()
+        return Test-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -DispatchVm -IsRetry:$IsRetry
+    }
 
     $role = $CurrentItem.role
     $domain = $DeployConfig.vmOptions.domainName
@@ -321,7 +329,12 @@ function Test-VmFunctionality {
         }
         'SQLAO' {
             Write-ValidationStep -VMName $VMName -RoleLabel $role -Activity $validationActivity -Status "Verifying SQL Always On"
-            $testsPassed = Test-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig
+            $testsPassed = Invoke-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig
+            if ($script:SqlAoRecoveryCleanupUnconfirmed) {
+                Stop-ValidationStep -VMName $VMName -RoleLabel $role
+                Write-Progress2 -Activity $validationActivity -Completed
+                return $false
+            }
         }
         'WSUS' {
             Write-ValidationStep -VMName $VMName -RoleLabel $role -Activity $validationActivity -Status "Verifying WSUS"
@@ -511,7 +524,7 @@ function Test-VmFunctionality {
             # Flush first: the recursive call resets the step timer.
             Stop-ValidationStep -VMName $VMName -RoleLabel $role
             $script:Phase11OutputBuffer = [System.Collections.Generic.List[hashtable]]::new()
-            $testsPassed = Test-VmFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -IsRetry
+            $testsPassed = Test-VmFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -IsRetry -SqlAoCoordinated:$SqlAoCoordinated
             return $testsPassed
         }
         elseif ($healthResult -eq 'Failed') {
@@ -599,7 +612,7 @@ function Test-VmFunctionality {
                     Write-Log "[Phase $Phase] $VMName [$role]: PSDirect recovered after reboot — retrying all tests" -Warning
                     # Clear output buffer and re-run all tests
                     $script:Phase11OutputBuffer = [System.Collections.Generic.List[hashtable]]::new()
-                    $testsPassed = Test-VmFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -IsRetry
+                    $testsPassed = Test-VmFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -IsRetry -SqlAoCoordinated:$SqlAoCoordinated
                 } else {
                     Write-Log "[Phase $Phase] $VMName [$role]: PSDirect still broken after reboot" -Failure -LogOnly
                     $script:Phase11OutputBuffer.Add(@{ Text = "[Phase $Phase] $VMName [$role]: FAIL - PSDirect broken after reboot"; Level = 'Failure' })
@@ -1948,7 +1961,92 @@ function Test-SQLAOFunctionality {
     param(
         [Parameter(Mandatory)][string]$VMName,
         [Parameter(Mandatory)][object]$CurrentItem,
-        [Parameter(Mandatory)][object]$DeployConfig
+        [Parameter(Mandatory)][object]$DeployConfig,
+        [switch]$RecoveryRetry,
+        [switch]$DispatchVm,
+        [switch]$IsRetry
+    )
+
+    $script:SqlAoRecoveryCleanupUnconfirmed = $false
+    $mutex = $null
+    $lockTaken = $false
+    $markerPath = ''
+    try {
+        $primaryAO = $DeployConfig.virtualMachines | Where-Object {
+            $_.role -eq 'SQLAO' -and $_.OtherNode -and ($_.vmName -eq $VMName -or $_.OtherNode -eq $VMName)
+        } | Select-Object -First 1
+        if (-not $primaryAO) {
+            if ($DispatchVm) {
+                $null = Repair-VmPSDirectChannel -VmName $VMName -VmDomainName $DeployConfig.vmOptions.domainName -Phase '11'
+                return Test-VmFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -IsRetry:$IsRetry -SqlAoCoordinated
+            }
+            return Invoke-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -RecoveryRetry:$RecoveryRetry
+        }
+        if (-not $Common -or [string]::IsNullOrWhiteSpace($Common.TempPath)) {
+            throw 'SQLAO coordination requires the initialized MemLabs temporary directory.'
+        }
+        $identity = "$($DeployConfig.vmOptions.domainName)|$($primaryAO.ClusterName)".ToUpperInvariant()
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-', '') }
+        finally { $hash.Dispose() }
+        $markerPath = Join-Path $Common.TempPath "SqlAoValidation-$key.blocked"
+        $mutex = [Threading.Mutex]::new($false, "Global\MemLabs.SqlAoValidation.$key")
+        try {
+            $lockTaken = $mutex.WaitOne(0)
+            if (-not $lockTaken) {
+                Write-Log "[Phase 11] $VMName [SQLAO]: Waiting for this cluster's validation/recovery to finish (maximum 60 minutes)." -LogOnly
+                $lockTaken = $mutex.WaitOne([TimeSpan]::FromMinutes(60))
+            }
+        }
+        catch [Threading.AbandonedMutexException] {
+            $lockTaken = $true
+            Set-Content -LiteralPath $markerPath -Value "An earlier SQLAO validator ended unexpectedly; verify both replicas and cluster/listener/AG resources before removing this blocker." -Encoding UTF8 -ErrorAction Stop
+            throw 'An earlier SQLAO validator abandoned its coordination lock; cleanup is unconfirmed.'
+        }
+        if (-not $lockTaken) { throw 'Timed out waiting for SQLAO validation/recovery; no guest validation was started.' }
+        if (Test-Path -LiteralPath $markerPath -ErrorAction Stop) {
+            throw "SQLAO cleanup is unconfirmed. Verify both replicas and cluster/listener/AG resources, then remove '$markerPath' before retrying."
+        }
+        Set-Content -LiteralPath $markerPath -Value "SQLAO validation/recovery started at $([DateTime]::UtcNow.ToString('o')) on $VMName. If this file remains, verify both replicas and cluster/listener/AG resources before removing it." -Encoding UTF8 -ErrorAction Stop
+        $passed = if ($DispatchVm) {
+            $null = Repair-VmPSDirectChannel -VmName $VMName -VmDomainName $DeployConfig.vmOptions.domainName -Phase '11'
+            Test-VmFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -IsRetry:$IsRetry -SqlAoCoordinated
+        }
+        else {
+            Invoke-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -RecoveryRetry:$RecoveryRetry
+        }
+        if ($script:SqlAoRecoveryCleanupUnconfirmed) {
+            Add-Phase11Output -Text "[Phase 11] $VMName [SQLAO]: FAIL: SQLAO cleanup is unconfirmed; further guest validation is blocked. Verify both replicas and cluster/listener/AG resources, then remove '$markerPath' before retrying." -Level Failure
+        }
+        else {
+            Remove-Item -LiteralPath $markerPath -ErrorAction Stop
+        }
+        return $passed
+    }
+    catch {
+        $script:SqlAoRecoveryCleanupUnconfirmed = $true
+        $guidance = if ($markerPath) {
+            "Verify that no validator/recovery is still running and both replicas and cluster/listener/AG resources are healthy, then remove '$markerPath' if present before retrying."
+        }
+        else { 'Restore SQLAO coordination configuration before retrying; no guest SQLAO validation was started.' }
+        Add-Phase11Output -Text "[Phase 11] $VMName [SQLAO]: FAIL: SQLAO cleanup is unconfirmed; further guest validation is blocked. $($_.Exception.Message) $guidance" -Level Failure
+        return $false
+    }
+    finally {
+        if ($mutex) {
+            if ($lockTaken) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
+    }
+}
+
+function Invoke-SQLAOFunctionality {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$VMName,
+        [Parameter(Mandatory)][object]$CurrentItem,
+        [Parameter(Mandatory)][object]$DeployConfig,
+        [switch]$RecoveryRetry
     )
 
     $Phase = 11
@@ -2017,9 +2115,11 @@ function Test-SQLAOFunctionality {
     $sqlInstName = $CurrentItem.sqlInstanceName
     if (-not $sqlInstName) { $sqlInstName = 'MSSQLSERVER' }
     $otherSqlPort = ($DeployConfig.virtualMachines | Where-Object { $_.vmName -eq $otherNode } | Select-Object -First 1).sqlPort
+    $validateDnsPolicy = $VMName -ieq $primaryAO.vmName -and
+        $clusterIP -notlike '10.250.250.*' -and $agIP -notlike '10.250.250.*'
 
     $scriptBlock = {
-        param($listenerName, $listenerPort, $agName, $otherNode, $witnessShare, $backupShare, $agIP, $sqlInstName, $clusterName, $clusterIP, $otherSqlPort)
+        param($listenerName, $listenerPort, $agName, $otherNode, $witnessShare, $backupShare, $agIP, $sqlInstName, $clusterName, $clusterIP, $otherSqlPort, [bool]$validateDnsPolicy)
 
         $localSqlTarget = 'localhost'
         $localReplicaName = $env:COMPUTERNAME
@@ -3066,6 +3166,41 @@ END;
                 $results.Details.Add("WARN: Network config validation error: $($_.Exception.Message)")
             }
 
+            if ($validateDnsPolicy) {
+                try {
+                    $dnsResources = @(Get-ClusterResource -ErrorAction Stop)
+                    $dnsPolicyDrift = $false
+                    foreach ($dnsPolicyName in @($clusterName, $listenerName)) {
+                        $dnsNames = @($dnsResources | Where-Object {
+                            if ($_.ResourceType -ne 'Network Name') { return $false }
+                            $resourceDnsName = ($_ | Get-ClusterParameter -Name DnsName -ErrorAction Stop).Value
+                            $resourceDnsName -ieq $dnsPolicyName -or $resourceDnsName -ieq "$dnsPolicyName.$domain"
+                        })
+                        if ($dnsNames.Count -ne 1) { throw "Expected one Network Name for '$dnsPolicyName'; found $($dnsNames.Count)." }
+                        $dnsRegAll = ($dnsNames[0] | Get-ClusterParameter -Name RegisterAllProvidersIP -ErrorAction Stop).Value
+                        $dnsTtl = ($dnsNames[0] | Get-ClusterParameter -Name HostRecordTTL -ErrorAction Stop).Value
+                        [uint32]$dnsRegAllValue = 0
+                        [uint32]$dnsTtlValue = 0
+                        $dnsRegAllReadable = [uint32]::TryParse([string]$dnsRegAll, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$dnsRegAllValue)
+                        $dnsTtlReadable = [uint32]::TryParse([string]$dnsTtl, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$dnsTtlValue)
+                        if (-not $dnsRegAllReadable -or -not $dnsTtlReadable) { throw "DNS policy for '$dnsPolicyName' could not be read as unsigned integer parameters." }
+                        if ($dnsRegAllValue -ne 0 -or $dnsTtlValue -ne 300) {
+                            $results.Passed = $false
+                            $dnsPolicyDrift = $true
+                            $results.Details.Add("FAIL: '$dnsPolicyName' DNS parameters are RegisterAllProvidersIP='$dnsRegAll', HostRecordTTL='$dnsTtl' (expected 0/300)")
+                        }
+                        else {
+                            $results.Details.Add("OK: '$dnsPolicyName' DNS policy is 0/300")
+                        }
+                    }
+                    $results.DnsPolicyRecoveryRequired = $dnsPolicyDrift
+                }
+                catch {
+                    $results.Passed = $false
+                    $results.Details.Add("FAIL: Could not verify retained SQLAO DNS policy: $($_.Exception.Message)")
+                }
+            }
+
             # ==============================================================
             # 2. Remediation pass: fix common issues before testing AG health
             # ==============================================================
@@ -3843,8 +3978,14 @@ INSERT INTO dbo.MemLabsValidation (TestValue) VALUES ('$testId');
     # Format-TestResult records a FAIL for the VM and the phase completes.
     $result = Invoke-VmCommand -VmName $VMName -VmDomainName $domain `
         -ScriptBlock $scriptBlock `
-        -ArgumentList $listenerName, $listenerPort, $agName, $otherNode, $witnessShare, $backupShare, $agIP, $sqlInstName, $clusterName, $clusterIP, $otherSqlPort `
+        -ArgumentList $listenerName, $listenerPort, $agName, $otherNode, $witnessShare, $backupShare, $agIP, $sqlInstName, $clusterName, $clusterIP, $otherSqlPort, $validateDnsPolicy `
         -DisplayName "Phase11-SQLAO-Test" -SuppressLog -AsJob -TimeoutSeconds 600 -PollProgress
+
+    if (-not $result -or $result.TimedOut -or $result.ScriptBlockFailed) {
+        $script:SqlAoRecoveryCleanupUnconfirmed = $true
+        Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: Guest validation did not complete successfully; cleanup is unconfirmed. No further guest operations will be started for this node." -Level Failure
+        return $false
+    }
 
     try {
         $sqlAoOutput = $result.ScriptBlockOutput
@@ -3945,6 +4086,39 @@ INSERT INTO dbo.MemLabsValidation (TestValue) VALUES ('$testId');
         Write-Log "[Phase 11] $VMName [SQLAO]: Could not persist DNS transport diagnostics: $($_.Exception.Message)" -LogOnly
     }
 
+    if (-not $RecoveryRetry -and $validateDnsPolicy -and
+        $sqlAoOutput -is [Collections.IDictionary] -and $sqlAoOutput.Passed -eq $false -and
+        $sqlAoOutput.DnsPolicyRecoveryRequired -eq $true) {
+        try {
+            $repairPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'tools\Repair-SqlAoDnsPolicy.ps1'
+            $repairScript = [scriptblock]::Create([IO.File]::ReadAllText($repairPath))
+            $repairArgs = @($clusterName, $listenerName, $domain,
+                ($clusterIP -split '/')[0], ($agIP -split '/')[0], 'False', 300)
+            $script:SqlAoRecoveryCleanupUnconfirmed = $true
+            $repairResult = Invoke-VmCommand -VmName $VMName -VmDomainName $domain -AsJob -TimeoutSeconds 900 -SuppressLog -DisplayName 'Phase11-SQLAO-DnsPolicy-Recovery' -ScriptBlock $repairScript -ArgumentList $repairArgs
+            if ($repairResult -and $repairResult.TimedOut) {
+                Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: DNS recovery timed out; guest cleanup is unconfirmed. Verify cluster/listener/AG resources before retrying; the guest mutex excludes overlapping repair." -Level Failure
+                return $false
+            }
+            if (-not $repairResult -or $repairResult.ScriptBlockFailed -or $repairResult.ScriptBlockOutput.Success -ne $true) {
+                throw "DNS policy recovery failed: $(@($repairResult.ScriptBlockOutput.Errors) -join '; ') $(@($repairResult.ErrorDetails) -join '; ')"
+            }
+            $script:SqlAoRecoveryCleanupUnconfirmed = $false
+            foreach ($detail in @($repairResult.ScriptBlockOutput.Details)) {
+                Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: RECOVERED: $detail" -Level Success
+            }
+        }
+        catch {
+            Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: $($_.Exception.Message)" -Level Failure
+            foreach ($detail in @($sqlAoOutput.Details)) {
+                if ($detail -like 'FAIL:*') {
+                    Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: PRE-RECOVERY (not revalidated): $detail" -Level Info
+                }
+            }
+            return $false
+        }
+        return Invoke-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -RecoveryRetry
+    }
     return (Format-TestResult -VMName $VMName -RoleLabel 'SQLAO' -Result $result)
 }
 
