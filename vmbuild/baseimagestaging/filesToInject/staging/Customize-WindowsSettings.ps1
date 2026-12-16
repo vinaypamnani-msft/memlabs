@@ -268,8 +268,16 @@ if (-not $server) {
         if ($LASTEXITCODE -ne 0) { throw "Failed to enable the full Windows 11 context menu (reg.exe exit $LASTEXITCODE)." }
     }
     # Widgets
-    New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' -Force -ErrorAction SilentlyContinue | Out-Null
-    New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' -Name 'AllowNewsAndInterests' -PropertyType DWord -Value 0 -Force | Out-Null
+    try {
+        $widgetsPolicyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'
+        if (-not (Test-Path -LiteralPath $widgetsPolicyPath -ErrorAction Stop)) {
+            New-Item -Path $widgetsPolicyPath -Force -ErrorAction Stop | Out-Null
+        }
+        New-ItemProperty -Path $widgetsPolicyPath -Name 'AllowNewsAndInterests' -PropertyType DWord -Value 0 -Force -ErrorAction Stop | Out-Null
+    }
+    catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+        Update-Log "WARNING: Blocked by Windows: $widgetsPolicyPath\AllowNewsAndInterests: $($_.Exception.Message)"
+    }
     Set-ItemProperty -Path $vfxAdvPath -Name 'TaskbarDa' -Value 0 -Force -ErrorAction SilentlyContinue  # Hide Widgets button
     # Copilot
     New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Force -ErrorAction SilentlyContinue | Out-Null

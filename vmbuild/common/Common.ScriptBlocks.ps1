@@ -1783,8 +1783,16 @@ $global:VM_Create = {
                         $null = & reg.exe add 'HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32' /f /ve
                         if ($LASTEXITCODE -ne 0) { throw "Failed to enable the full Windows 11 context menu (reg.exe exit $LASTEXITCODE)." }
                     }
-                    New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' -Force -ErrorAction SilentlyContinue | Out-Null
-                    New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' -Name 'AllowNewsAndInterests' -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null
+                    try {
+                        $widgetsPolicyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'
+                        if (-not (Test-Path -LiteralPath $widgetsPolicyPath -ErrorAction Stop)) {
+                            New-Item -Path $widgetsPolicyPath -Force -ErrorAction Stop | Out-Null
+                        }
+                        New-ItemProperty -Path $widgetsPolicyPath -Name 'AllowNewsAndInterests' -PropertyType DWord -Value 0 -Force -ErrorAction Stop | Out-Null
+                    }
+                    catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+                        $warnings += "Blocked by Windows: $widgetsPolicyPath\AllowNewsAndInterests: $($_.Exception.Message)"
+                    }
                     Set-ItemProperty -Path $advPath -Name 'TaskbarDa' -Value 0 -Force -ErrorAction SilentlyContinue
                     New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Force -ErrorAction SilentlyContinue | Out-Null
                     New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -PropertyType DWord -Value 1 -Force -ErrorAction SilentlyContinue | Out-Null

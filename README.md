@@ -146,6 +146,16 @@ present, even if the portal and API return HTTP 200. An unavailable browser
 version is explicitly unverified, not assumed compatible. These checks do not
 claim to execute the browser UI or establish a universal supported-browser floor.
 
+### Protected Windows Widgets settings
+
+Windows can deny writes to the optional `AllowNewsAndInterests` Widgets policy.
+Guest provisioning and base-image customization report this as **Blocked by
+Windows** and continue without changing registry ownership or permissions.
+On branches with shared Phase 10 Windows customization, the result also retains
+the setting in `Blocked`; other machine-setting failures still fail maintenance.
+This does not claim that Widgets was disabled when Windows rejected the write.
+Run `vmbuild\tools\Test-WidgetsPolicy.ps1` for isolated regression checks.
+
 ### Browser maintenance and empty catalogs
 
 Early provisioning still suppresses Edge Update to avoid extra pending-file
