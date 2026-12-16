@@ -166,9 +166,9 @@ try {
                 $restoreOrder = @($plan.Resource.Name) + @($plan.OnlineResources | Where-Object { $_ -ne $plan.Resource.Name })
                 foreach ($resourceName in $restoreOrder) {
                     try {
-                        $restore = Get-ClusterResource -Name $resourceName -ErrorAction Stop
+                        $restore = Get-ClusterResource -Name ([string]$resourceName) -ErrorAction Stop
                         if ($restore.State -ne 'Online') { $restore | Start-ClusterResource -Wait 60 -ErrorAction Stop | Out-Null }
-                        if ((Get-ClusterResource -Name $resourceName -ErrorAction Stop).State -ne 'Online') { throw "'$resourceName' did not return online." }
+                        if ((Get-ClusterResource -Name ([string]$resourceName) -ErrorAction Stop).State -ne 'Online') { throw "'$resourceName' did not return online." }
                     }
                     catch { $cycleErrors.Add("Restore '$resourceName': $($_.Exception.Message)") }
                 }
@@ -179,7 +179,7 @@ try {
         $plan.Resource | Update-ClusterNetworkNameResource -ErrorAction Stop | Out-Null
         $registered = $false
         foreach ($attempt in 1..5) {
-            $applied = Get-ClusterResource -Name $plan.Resource.Name -ErrorAction Stop
+            $applied = Get-ClusterResource -Name ([string]$plan.Resource.Name) -ErrorAction Stop
             $regAll = ($applied | Get-ClusterParameter -Name RegisterAllProvidersIP -ErrorAction Stop).Value
             $ttl = ($applied | Get-ClusterParameter -Name HostRecordTTL -ErrorAction Stop).Value
             $dnsStatus = ($applied | Get-ClusterParameter -Name StatusDNS -ErrorAction Stop).Value

@@ -6,6 +6,22 @@ $ErrorActionPreference = 'Stop'
 if (-not $RootPath) { $RootPath = Split-Path -Parent $PSScriptRoot }
 $repair = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $RootPath 'tools\Repair-SqlAoDnsPolicy.ps1')))
 
+# Script-function binding unwraps PSObject strings differently from native cmdlets.
+Add-Type -TypeDefinition @'
+using System.Collections.Specialized;
+using System.Management.Automation;
+namespace MemLabs.SqlAoRecoveryTest {
+    [Cmdlet(VerbsDiagnostic.Test, "SqlAoClusterResourceName")]
+    public sealed class ResourceNameCommand : PSCmdlet {
+        [Parameter] public StringCollection Name { get; set; }
+        protected override void ProcessRecord() {
+            foreach (string name in Name) { WriteObject(name); }
+        }
+    }
+}
+'@
+Microsoft.PowerShell.Core\Import-Module -Assembly ([MemLabs.SqlAoRecoveryTest.ResourceNameCommand].Assembly)
+
 function Assert {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw "FAIL: $Message" }
@@ -21,7 +37,7 @@ function New-Record {
     $record
 }
 function Reset-Fixture {
-    param([switch]$MultiSubnet, [switch]$Converged)
+    param([switch]$MultiSubnet, [switch]$Converged, [switch]$WrappedNames)
     $script:Failure = ''
     $script:Mutations = [Collections.Generic.List[string]]::new()
     $script:Stops = 0
@@ -71,12 +87,19 @@ function Reset-Fixture {
             $resource.Parameters.StatusDNS = 0
         }
     }
+    if ($WrappedNames) {
+        foreach ($resource in $script:Resources) { $resource.Name = [psobject]::new([string]$resource.Name) }
+    }
 }
 function Import-Module { param($Name, $ErrorAction) }
 function Get-Cluster { param($ErrorAction) [pscustomobject]@{ Name = 'FAB-SQLCLUSTER' } }
 function Get-ClusterResource {
-    param([string]$Name, $ErrorAction)
-    if ($Name) { $script:Resources | Where-Object Name -eq $Name } else { $script:Resources }
+    param($Name, $ErrorAction)
+    if ($PSBoundParameters.ContainsKey('Name')) {
+        $nativeNames = @(Test-SqlAoClusterResourceName -Name $Name -ErrorAction Stop)
+        $script:Resources | Where-Object { [string]$_.Name -in $nativeNames }
+    }
+    else { $script:Resources }
 }
 function Get-ClusterParameter {
     [CmdletBinding()]
@@ -227,6 +250,21 @@ $argsForRepair = @{
     ClusterIpCsv = '192.168.4.201'; ListenerIpCsv = '192.168.4.202'
     RegisterAllProvidersIP = 'False'; HostRecordTTL = 300
 }
+$wrappedName = [psobject]::new('Cluster IP Address')
+$bindingRejected = $false
+try { $null = Test-SqlAoClusterResourceName -Name $wrappedName -ErrorAction Stop }
+catch [Management.Automation.ParameterBindingException] { $bindingRejected = $_.Exception.Message -like '*PSObject*' }
+Assert $bindingRejected 'compiled StringCollection contract reproduces the archived wrapped-name binding failure'
+
+Reset-Fixture -WrappedNames
+$result = & $repair @argsForRepair
+Assert $result.Success "wrapped native resource names recover: $($result.Errors -join '; ')"
+Assert ($script:Stops -eq 2 -and @($script:Resources | Where-Object { $_.Name -ne 'Previously offline' -and $_.State -ne 'Online' }).Count -eq 0) 'wrapped-name recovery completes both cycles and restores the dependent AG'
+Assert (($script:Resources | Where-Object Name -eq 'Previously offline').State -eq 'Offline') 'wrapped-name recovery leaves previously-offline resources unchanged'
+Reset-Fixture -WrappedNames -Converged
+$result = & $repair @argsForRepair
+Assert ($result.Success -and $script:Stops -eq 0) "wrapped-name policy readback also works without a restart: $($result.Errors -join '; ')"
+
 Reset-Fixture
 $result = & $repair @argsForRepair
 Assert $result.Success "archive-shaped single-subnet drift recovers: $($result.Errors -join '; ')"

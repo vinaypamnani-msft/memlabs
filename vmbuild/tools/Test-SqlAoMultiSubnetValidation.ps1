@@ -198,12 +198,19 @@ try {
     Assert-Validation ($basicSqlParameterNames -notcontains 'RecoveryRetry') 'basic SQL validation does not own the SQLAO recovery retry switch'
     function Write-Log {}
     $script:Phase11Messages = [Collections.Generic.List[string]]::new()
-    function Add-Phase11Output { param($Text, $Level) $script:Phase11Messages.Add([string]$Text) }
+    $script:RecoveryReportEvents = [Collections.Generic.List[string]]::new()
+    function Add-Phase11Output {
+        param($Text, $Level)
+        $script:Phase11Messages.Add([string]$Text)
+        if ($Text -like '*PRE-RECOVERY (not revalidated):*') { $script:RecoveryReportEvents.Add('PreRecovery') }
+    }
+    $script:FormattedSqlAoResults = [Collections.Generic.List[object]]::new()
     $script:FailureDiagnosticLabels = [Collections.Generic.List[string]]::new()
     $script:DiagnosticCaptureSucceeds = $true
     function Invoke-SqlAoFailureDiagnostics {
         param($DeployConfig, $PrimaryAO, $SnapshotLabel, $Phase)
         $script:FailureDiagnosticLabels.Add([string]$SnapshotLabel)
+        $script:RecoveryReportEvents.Add("Diagnostic/$SnapshotLabel")
         [pscustomobject]@{
             Captured = $script:DiagnosticCaptureSucceeds
             CollectionComplete = $script:DiagnosticCaptureSucceeds
@@ -214,6 +221,7 @@ try {
     function Test-SQLFunctionality { return $script:BasicSqlPass }
     function Format-TestResult {
         param($VMName, $RoleLabel, $Result)
+        if ($RoleLabel -eq 'SQLAO') { $script:FormattedSqlAoResults.Add($Result) }
         return [bool]$Result.ScriptBlockOutput.Passed
     }
     $script:Phase11SqlAoArguments = $null
@@ -233,7 +241,7 @@ try {
             $script:Phase11SqlAoArguments = $ArgumentList
             if ($script:RecoveryScenario -ne 'None') {
                 $script:RecoveryValidationCalls++
-                $requestRecovery = $script:RecoveryScenario -in @('AlwaysRequest','DnsAndServiceFailure','DnsAndServiceOnce') -or
+                $requestRecovery = $script:RecoveryScenario -in @('AlwaysRequest','DnsAndServiceFailure','DnsAndServiceOnce','DnsAndRestartFailure') -or
                     ($script:RecoveryScenario -in 'RecoverOnce', 'RestartFailure' -and $script:RecoveryValidationCalls -eq 1)
                 $dnsDrift = $script:RecoveryScenario -like 'Dns*' -and
                     ($script:RecoveryValidationCalls -eq 1 -or $script:RecoveryScenario -eq 'DnsPersistent')
@@ -242,7 +250,7 @@ try {
                     ScriptBlockFailed = $false
                     ScriptBlockOutput = @{
                         Passed = $passed
-                        Details = @()
+                        Details = if ($passed) { @() } else { @("FAIL: DNS policy drift (validation $script:RecoveryValidationCalls)") }
                         RecoveryTarget = if ($requestRecovery) { 'FAB-PS1SQLAO2' } else { '' }
                         RecoveryService = if ($requestRecovery) { 'MSSQLSERVER' } else { '' }
                         DnsPolicyRecoveryRequired = $dnsDrift
@@ -269,8 +277,8 @@ try {
         if ($DisplayName -eq 'Phase11-SQLAO-Recovery-Restart') {
             $script:RecoveryRestartCalls++
             return [pscustomobject]@{
-                ScriptBlockFailed = $script:RecoveryScenario -eq 'RestartFailure'
-                ScriptBlockOutput = if ($script:RecoveryScenario -eq 'RestartFailure') { 'injected restart failure' } else { [string]$ArgumentList[0] }
+                ScriptBlockFailed = $script:RecoveryScenario -in @('RestartFailure','DnsAndRestartFailure')
+                ScriptBlockOutput = if ($script:RecoveryScenario -in @('RestartFailure','DnsAndRestartFailure')) { 'injected restart failure' } else { [string]$ArgumentList[0] }
             }
         }
         if ($DisplayName -eq 'Phase5-SQLAO-Validate') {
@@ -482,13 +490,26 @@ try {
         $script:DnsPolicyRecoveryCalls = 0
         $script:FailureDiagnosticLabels.Clear()
         $script:Phase11Messages.Clear()
+        $script:FormattedSqlAoResults.Clear()
+        $script:RecoveryReportEvents.Clear()
         $dnsRecovered = Test-SQLAOFunctionality -VMName 'FAB-PS1SQLAO1' -CurrentItem $savedMetadataOwner -DeployConfig $savedMetadataDeploy
+        $script:RecoveryReportEvents.Add('Return')
         $expectedValidations = if ($dnsScenario -in @('DnsOnce','DnsPersistent')) { 2 } else { 1 }
         Assert-Validation ($dnsRecovered -eq ($dnsScenario -eq 'DnsOnce')) "$dnsScenario requires successful full validation rather than only a successful DNS repair"
         Assert-Validation ($script:DnsPolicyRecoveryCalls -eq 1 -and $script:RecoveryValidationCalls -eq $expectedValidations -and $script:RecoveryRestartCalls -eq 0) "$dnsScenario is bounded to one DNS repair with no SQL service restart (messages: $($script:Phase11Messages -join '; '))"
         if ($dnsScenario -eq 'DnsTimeout') {
             Assert-Validation (($script:FailureDiagnosticLabels -join ',') -eq 'phase11-before-recovery-FAB-PS1SQLAO1' -and
                 ($script:Phase11Messages -join '; ') -like '*cleanup is unconfirmed*') 'DNS timeout reports outstanding cleanup ownership without concurrent terminal diagnostics'
+        }
+        elseif ($dnsScenario -in @('DnsFailure','DnsMalformed','DnsTransportFailure')) {
+            Assert-Validation ($script:FormattedSqlAoResults.Count -eq 0 -and
+                ($script:Phase11Messages -join '; ') -like '*PRE-RECOVERY (not revalidated): FAIL: DNS policy drift (validation 1)*') "$dnsScenario labels initial findings instead of formatting them as current after partial recovery"
+            Assert-Validation (($script:RecoveryReportEvents -join ',') -eq
+                'Diagnostic/phase11-before-recovery-FAB-PS1SQLAO1,Diagnostic/phase11-terminal-failure-FAB-PS1SQLAO1,PreRecovery,Return') "$dnsScenario captures terminal diagnostics before labelling initial evidence and returning failure"
+        }
+        elseif ($dnsScenario -eq 'DnsPersistent') {
+            Assert-Validation ($script:FormattedSqlAoResults.Count -eq 1 -and
+                ($script:FormattedSqlAoResults[0].ScriptBlockOutput.Details -join '; ') -eq 'FAIL: DNS policy drift (validation 2)') 'completed DNS recovery reports the fresh validation failure, not the initial snapshot'
         }
     }
     foreach ($dnsScenario in @('DnsAndServiceFailure','DnsAndServiceOnce')) {
@@ -501,6 +522,20 @@ try {
         Assert-Validation (-not $mixedResult -and $script:DnsPolicyRecoveryCalls -eq 1 -and $script:RecoveryRestartCalls -eq $expectedRestarts) "$dnsScenario suppresses SQL restart after DNS failure and preserves it after successful DNS repair"
         Assert-Validation ($script:RecoveryValidationCalls -eq (1 + $expectedRestarts)) "$dnsScenario shares the single complete validation retry without clearing persistent service failure"
     }
+    $script:RecoveryScenario = 'DnsAndRestartFailure'
+    $script:RecoveryValidationCalls = 0
+    $script:RecoveryRestartCalls = 0
+    $script:DnsPolicyRecoveryCalls = 0
+    $script:Phase11Messages.Clear()
+    $script:FormattedSqlAoResults.Clear()
+    $script:RecoveryReportEvents.Clear()
+    $mixedRestartFailure = Test-SQLAOFunctionality -VMName 'FAB-PS1SQLAO1' -CurrentItem $savedMetadataOwner -DeployConfig $savedMetadataDeploy
+    $script:RecoveryReportEvents.Add('Return')
+    Assert-Validation (-not $mixedRestartFailure -and $script:DnsPolicyRecoveryCalls -eq 1 -and $script:RecoveryRestartCalls -eq 1 -and
+        $script:RecoveryValidationCalls -eq 1 -and $script:FormattedSqlAoResults.Count -eq 0) 'SQL restart failure after successful DNS repair stays fatal without formatting the old validation or retrying'
+    Assert-Validation (($script:RecoveryReportEvents -join ',') -eq
+        'Diagnostic/phase11-before-recovery-FAB-PS1SQLAO1,Diagnostic/phase11-terminal-failure-FAB-PS1SQLAO1,PreRecovery,Return' -and
+        ($script:Phase11Messages -join '; ') -like '*could not restart*injected restart failure*') 'mixed DNS success and SQL restart failure preserves terminal-diagnostic ordering, historical evidence and explicit restart error'
     $script:RecoveryScenario = 'None'
 
     . (Import-TestFunction -Path $functionalPath -Name 'Test-DCFunctionality')

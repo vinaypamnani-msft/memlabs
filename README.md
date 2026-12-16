@@ -3062,6 +3062,9 @@ All DNS/ACL reads are preflighted before mutation. A guest mutex excludes
 overlapping repairs, and resource cycles require remaining work and restoration
 budget. A host timeout reports unconfirmed guest cleanup and stops further
 recovery/terminal diagnostics; verify cluster/listener/AG state before retrying.
+Native cluster-resource lookups normalize wrapped names to strings. If recovery
+fails after partial changes, initial failures are labeled pre-recovery evidence,
+not replayed as current state; the recovery error remains fatal.
 Run `vmbuild\tools\Test-SqlAoDnsPolicyRecovery.ps1` and
 `vmbuild\tools\Test-SqlAoMultiSubnetValidation.ps1` for isolated regression checks.
 

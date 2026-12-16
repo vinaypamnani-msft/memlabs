@@ -5043,6 +5043,14 @@ ORDER BY ar.replica_server_name
         $null = Invoke-SqlAoFailureDiagnostics -DeployConfig $DeployConfig -PrimaryAO $primaryAO `
             -SnapshotLabel "phase11-terminal-failure-$VMName" -Phase $Phase
     }
+    if ($recoveryFailed) {
+        foreach ($detail in @($sqlAoOutput.Details)) {
+            if ($detail -like 'FAIL:*') {
+                Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: PRE-RECOVERY (not revalidated): $detail" -Level Info
+            }
+        }
+        return $false
+    }
     return (Format-TestResult -VMName $VMName -RoleLabel 'SQLAO' -Result $result)
 }
 
