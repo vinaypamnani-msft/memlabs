@@ -3493,6 +3493,7 @@ END;
                                 })
                             if ($wrongClusterTtls.Count -gt 0) {
                                 $results.Passed = $false
+                                $results.DnsPolicyRecoveryRequired = $true
                                 $results.Details.Add("FAIL: Cluster DNS TTL differs from expected $listenerHostRecordTTL second(s): $($wrongClusterTtls -join ', ')")
                             }
                         }
@@ -3812,6 +3813,7 @@ END;
                     $coreTtl = ($clusNameRes | Get-ClusterParameter -Name HostRecordTTL -ErrorAction Stop).Value
                     if ($null -eq $regAll -or [uint32]$regAll -ne 0 -or [uint32]$coreTtl -ne [uint32]$listenerHostRecordTTL) {
                         $results.Passed = $false
+                        $results.DnsPolicyRecoveryRequired = $true
                         $results.Details.Add("FAIL: Cluster Name DNS parameters are RegisterAllProvidersIP='$regAll', HostRecordTTL='$coreTtl' (expected 0/$listenerHostRecordTTL)")
                     }
                     else {
@@ -3834,6 +3836,7 @@ END;
                     $expectedRegAll = [uint32][bool]$listenerRegisterAllProvidersIP
                     if ([uint32]$listenerRegAll -ne $expectedRegAll -or [uint32]$listenerTtl -ne [uint32]$listenerHostRecordTTL) {
                         $results.Passed = $false
+                        $results.DnsPolicyRecoveryRequired = $true
                         $results.Details.Add("FAIL: Listener DNS parameters are RegisterAllProvidersIP='$listenerRegAll', HostRecordTTL='$listenerTtl' (expected $expectedRegAll/$listenerHostRecordTTL)")
                     }
                     else {
@@ -4360,6 +4363,7 @@ WHERE ag.name = N'$escapedAgName';
                                 })
                             if ($wrongListenerTtls.Count -gt 0) {
                                 $results.Passed = $false
+                                $results.DnsPolicyRecoveryRequired = $true
                                 $results.Details.Add("FAIL: Listener DNS TTL differs from expected $listenerHostRecordTTL second(s): $($wrongListenerTtls -join ', ')")
                             }
                         }
@@ -4978,7 +4982,34 @@ ORDER BY ar.replica_server_name
         $null = Invoke-SqlAoFailureDiagnostics -DeployConfig $DeployConfig -PrimaryAO $primaryAO `
             -SnapshotLabel "phase11-before-recovery-$VMName" -Phase $Phase
     }
-    if (-not $RecoveryRetry -and $recoveryTarget -and $recoveryService) {
+    $recoveryApplied = $false
+    $recoveryFailed = $false
+    if ($validationFailed -and -not $RecoveryRetry -and $sqlAoOutput.DnsPolicyRecoveryRequired -eq $true) {
+        Write-Log "[Phase $Phase] $VMName [SQLAO]: Reconciling retained cluster/listener DNS policy, then retrying all validation once." -Warning -LogOnly
+        try {
+            $repairPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'tools\Repair-SqlAoDnsPolicy.ps1'
+            $repairScript = [scriptblock]::Create([IO.File]::ReadAllText($repairPath))
+            $repairResult = Invoke-VmCommand -VmName $VMName -VmDomainName $domain -AsJob -TimeoutSeconds 900 -SuppressLog `
+                -DisplayName 'Phase11-SQLAO-DnsPolicy-Recovery' -ScriptBlock $repairScript `
+                -ArgumentList $clusterName, $listenerName, $domain, ($clusterIPs -join ','), ($agIPs -join ','), ([string]$listenerRegisterAllProvidersIP), $listenerHostRecordTTL
+            if ($repairResult -and $repairResult.TimedOut) {
+                Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: DNS recovery timed out; guest cleanup is unconfirmed. No further recovery or terminal diagnostics will run concurrently. Verify cluster/listener/AG resources before retrying; the guest recovery mutex excludes overlapping repair." -Level Failure
+                return $false
+            }
+            if (-not $repairResult -or $repairResult.ScriptBlockFailed -or $repairResult.ScriptBlockOutput.Success -ne $true) {
+                throw "DNS policy recovery failed: $(@($repairResult.ScriptBlockOutput.Errors) -join '; ') $(@($repairResult.ErrorDetails) -join '; ')"
+            }
+            foreach ($detail in @($repairResult.ScriptBlockOutput.Details)) {
+                Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: RECOVERED: $detail" -Level Success
+            }
+            $recoveryApplied = $true
+        }
+        catch {
+            $recoveryFailed = $true
+            Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: $($_.Exception.Message)" -Level Failure
+        }
+    }
+    if (-not $RecoveryRetry -and -not $recoveryFailed -and $recoveryTarget -and $recoveryService) {
         Write-Log "[Phase $Phase] $VMName [SQLAO]: Restarting '$recoveryService' on '$recoveryTarget' through host PowerShell Direct, then retrying validation once." -Warning -LogOnly
         $restartResult = Invoke-VmCommand -VmName $recoveryTarget -VmDomainName $domain `
             -ArgumentList $recoveryService -AsJob -TimeoutSeconds 120 -SuppressLog `
@@ -4996,10 +5027,16 @@ ORDER BY ar.replica_server_name
         if ($restartResult -and -not $restartResult.ScriptBlockFailed -and
             [string]$restartResult.ScriptBlockOutput -eq $recoveryService) {
             Start-Sleep -Seconds 30
-            return Test-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -RecoveryRetry
+            $recoveryApplied = $true
         }
-        $detail = if ($restartResult) { $restartResult.ScriptBlockOutput } else { 'no PowerShell Direct result' }
-        Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: Host PowerShell Direct could not restart '$recoveryService' on '$recoveryTarget': $detail" -Level Failure
+        else {
+            $recoveryFailed = $true
+            $detail = if ($restartResult) { $restartResult.ScriptBlockOutput } else { 'no PowerShell Direct result' }
+            Add-Phase11Output -Text "[Phase $Phase] $VMName [SQLAO]: FAIL: Host PowerShell Direct could not restart '$recoveryService' on '$recoveryTarget': $detail" -Level Failure
+        }
+    }
+    if ($recoveryApplied -and -not $recoveryFailed) {
+        return Test-SQLAOFunctionality -VMName $VMName -CurrentItem $CurrentItem -DeployConfig $DeployConfig -RecoveryRetry
     }
 
     if ($validationFailed) {

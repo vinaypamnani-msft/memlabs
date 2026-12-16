@@ -3048,6 +3048,23 @@ registration rather than only repairing the DNS records. Legacy heartbeat-subnet
 labs keep their existing setup path. Validate with
 `vmbuild\tools\Test-SqlAoMultiSubnetConfig.ps1`.
 
+Resuming at Phase 10 or 11 does not rerun Phase 5. When Phase 11 measures stale
+cluster/listener DNS policy, the configured SQLAO owner now runs
+`vmbuild\tools\Repair-SqlAoDnsPolicy.ps1` once, then repeats the complete SQLAO
+validation once. Recovery verifies the configured IP topology before mutation,
+restores previously-online resources (including an AG dependent on the listener),
+reconciles A records and TTLs on every domain controller, and grants the CNO/VCO
+write access only to their exact AD-integrated DNS nodes for secure registration.
+It never changes zone permissions, removes deny ACEs, rebuilds the AG, changes
+IP dependencies, or force-fails over. Registration or authoritative readback
+failure remains fatal; a successful parameter write alone cannot pass validation.
+All DNS/ACL reads are preflighted before mutation. A guest mutex excludes
+overlapping repairs, and resource cycles require remaining work and restoration
+budget. A host timeout reports unconfirmed guest cleanup and stops further
+recovery/terminal diagnostics; verify cluster/listener/AG state before retrying.
+Run `vmbuild\tools\Test-SqlAoDnsPolicyRecovery.ps1` and
+`vmbuild\tools\Test-SqlAoMultiSubnetValidation.ps1` for isolated regression checks.
+
 All SQLAO instances use the lab policy `MAXDOP = 1`, on both the primary and
 secondary replica. Phases 4 and 8 configure this through `SqlMaxDop` without dynamic
 allocation or an active-node-only restriction. Site setup also reapplies and verifies
