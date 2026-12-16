@@ -13,7 +13,7 @@ $Fix_WindowsCustomization = {
 
 $fixesToPerform += [PSCustomObject]@{
     FixName             = 'Fix-WindowsCustomization'
-    FixVersion          = '260907.3'
+    FixVersion          = '261216.1'
     NeededOnFreshDeploy = $true
     AppliesToExisting   = $true
     AppliesToRoles      = @()
