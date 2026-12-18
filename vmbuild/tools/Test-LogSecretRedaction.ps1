@@ -96,6 +96,38 @@ $configAst = Read-TestAst (Join-Path $root 'common\Common.Config.ps1')
 $maintenanceAst = Read-TestAst (Join-Path $root 'common\Common.Maintenance.ps1')
 . (Import-TestFunction $maintenanceAst 'Protect-VMFixDiagnosticText')
 
+& {
+    . (Import-TestFunction $commonAst 'Start-CurlTransfer')
+    $fixture = [pscustomobject]@{
+        Codes = @(33, 56, 7, 0); Calls = 0; Removed = @()
+        Messages = [Collections.Generic.List[string]]::new()
+    }
+    $source = 'https://fixture-user:fixture-pass@example.invalid/file.vhdx?sv=1&sig=fixture-signature#fixture-fragment'
+    function Get-CurlExecutablePaths { 'C:\fixture\curl.exe' }
+    function Invoke-CurlWithFallback {
+        param($CurlArguments)
+        Assert-True ($CurlArguments[-1] -eq $source) 'download receives the original signed URL unchanged'
+        $index = [Math]::Min($fixture.Calls, $fixture.Codes.Count - 1)
+        $fixture.Calls++
+        [pscustomobject]@{ ExitCode = $fixture.Codes[$index] }
+    }
+    function Write-Log {
+        param($Text, [switch]$Warning, [switch]$Failure)
+        $fixture.Messages.Add($Text)
+    }
+    function Start-Sleep { param($Seconds) }
+    function Remove-Item { param($Path, [switch]$Force, $ErrorAction) $fixture.Removed += $Path }
+    $destination = 'C:\fixture\download.vhdx'
+    $success = Start-CurlTransfer -Source $source -Destination $destination
+    Assert-True ($success -and $fixture.Calls -eq 4 -and $fixture.Removed -eq $destination) 'resume and transient failures preserve download recovery'
+    $fixture.Codes = @(7); $fixture.Calls = 0
+    $success = Start-CurlTransfer -Source $source -Destination $destination -Silent
+    Assert-True (-not $success -and $fixture.Calls -eq 11) 'silent final download failure preserves the existing retry count'
+    $messages = $fixture.Messages -join "`n"
+    Assert-True ($messages -notmatch 'fixture-user|fixture-pass|fixture-signature|fixture-fragment|[?&]sig=') 'download resume, retry and give-up logs exclude URL credentials, queries and fragments'
+    Assert-True ($messages -match 'example.invalid/file.vhdx' -and $messages -match 'exit code 56' -and $messages -match 'failed after 11') 'safe download diagnostics retain resource identity and failure details'
+}
+
 $workDir = Join-Path ([IO.Path]::GetTempPath()) ('memlabs-log-secret-' + [guid]::NewGuid().ToString('N'))
 $cache = Join-Path $workDir 'cache'
 $crash = Join-Path $workDir 'crash'

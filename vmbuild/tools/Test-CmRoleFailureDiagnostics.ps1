@@ -246,6 +246,7 @@ try {
         $transportFixture = [pscustomobject]@{
             Mode = 'Success'; Calls = [Collections.Generic.List[object]]::new()
             Payloads = @{}; Messages = [Collections.Generic.List[string]]::new()
+            RawPaths = [Collections.Generic.List[string]]::new()
         }
         $primary = [pscustomobject]@{ vmName = 'PRI'; role = 'Primary'; siteCode = 'NOM'; remoteSQLVM = 'SQL'; installRP = $false }
         $mp = [pscustomobject]@{ vmName = 'MP'; role = 'SiteSystem'; siteCode = 'NOM'; installMP = $true }
@@ -259,6 +260,14 @@ try {
             if ($OutputStream) { [pscustomobject]@{ Text = "$Text"; LogLevel = 2 } }
         }
         function Protect-MemLabsLogText { param($Text) $Text.Replace('fixture-known-secret', '[REDACTED]') }
+        . (Get-TestFunction (Get-TestAst (Join-Path $RootPath 'common\Common.Config.ps1')) 'ConvertTo-ConfigDiagnosticJson')
+        . (Get-TestFunction (Get-TestAst (Join-Path $RootPath 'common\Common.Maintenance.ps1')) 'Protect-VMFixDiagnosticText')
+        $safeConvert = ${function:ConvertTo-ConfigDiagnosticJson}
+        function ConvertTo-ConfigDiagnosticJson {
+            param($Config, $Depth)
+            if ($transportFixture.Mode -eq 'RedactionFailure') { throw 'synthetic redaction failure' }
+            & $safeConvert -Config $Config -Depth $Depth
+        }
         function Invoke-VmCommand {
             param($VmName, $VmDomainName, $ScriptBlock, $ArgumentList, [switch]$AsJob, $TimeoutSeconds,
                 $SessionMaxRetries, [switch]$SuppressLog, [switch]$RequireDomainIdentity, [switch]$FailOnRemoteError, $DisplayName)
@@ -285,6 +294,18 @@ try {
             if ($role -eq 'SqlServer') {
                 $document.Logs = @([pscustomobject]@{ Content = 'captured SQL failure fixture-known-secret' })
             }
+            if ($role -in @('DP', 'SiteServer')) {
+                $queryLines = @(foreach ($key in @('sig', 'signature', 'token', 'password', 'passwd', 'secret', 'access_token', 'client_secret')) {
+                    foreach ($query in @("${key}=fixture-sas", "${key}=fixture-sas&sp=r", "sp=r&${key}=fixture-sas")) {
+                        "2026-12-18 03:08:00 /content $query 200"
+                    }
+                })
+                $document.Logs = @([pscustomobject]@{ Content = $queryLines -join "`r`n" })
+            }
+            if ($role -eq 'DP') {
+                Assert-True (-not $ArgumentList[1].ContainsKey('SiteCode') -and
+                    $ArgumentList[0] -match 'Read-DpDiagnosticLog') 'DP capture shipped the wrong collector or unsupported arguments.'
+            }
             if ($transportFixture.Mode -eq 'ProbeFailure' -and $VmName -eq 'MP') { $document.CollectionErrors = @('synthetic probe failure') }
             if ($transportFixture.Mode -eq 'IdentityMismatch' -and $VmName -eq 'MP') { $document.ComputerName = 'WRONG' }
             $json = $document | ConvertTo-Json -Depth 5
@@ -300,6 +321,7 @@ try {
             param($Path, $Destination, $VMName, $VMDomainName, $TimeoutSeconds)
             Assert-True ($TimeoutSeconds -eq 180 -and $VMDomainName -eq 'example.test') 'Role file transfer lost its bound or domain.'
             if ($transportFixture.Mode -eq 'CopyFailure' -and $VMName -eq 'MP') { return $false }
+            if ([IO.Path]::GetFileName($Destination) -like 'MemLabs-DpRaw-*') { $transportFixture.RawPaths.Add($Destination) }
             [IO.File]::WriteAllText($Destination, $transportFixture.Payloads[$Path], [Text.UTF8Encoding]::new($false))
             return $true
         }
@@ -358,6 +380,45 @@ if (-not (Get-Command Test-RoleBootstrapMarker -ErrorAction Ignore) -or
         $captureOutput = @(Save-CMRoleFailureDiagnostics -VmName SQL -DomainName example.test -Phase 7 -DeployConfig $config)
         Assert-True ($captureOutput.Count -eq 0) 'Phase 7 role capture leaked logging objects into the caller return stream.'
         Assert-True (@($transportFixture.Calls | Where-Object DisplayName -eq 'Capture RP role diagnostics').Count -eq 1 -and @($transportFixture.Calls | Where-Object DisplayName -eq 'Capture MP role diagnostics').Count -eq 0) 'Phase 7 capture requests MP checks before role provisioning.'
+
+        $pull = [pscustomobject]@{ vmName = 'PULL'; role = 'SiteSystem'; siteCode = 'NOM'; installDP = $true; enablePullDP = $true; pullDPSourceDP = 'SOURCE' }
+        $sourceDp = [pscustomobject]@{ vmName = 'SOURCE'; role = 'SiteSystem'; siteCode = 'ALT'; installDP = $true }
+        $dpConfig = [pscustomobject]@{ virtualMachines = @($primary, $other, $sql, $pull, $sourceDp) }
+        $transportFixture.Calls.Clear()
+        $manifestPaths = @(Save-CMRoleFailureDiagnostics -VmName PRI -DomainName example.test -Phase 8 -DeployConfig $dpConfig -Roles DP -OutputDirectory $workDir -PassThru)
+        Assert-True ($manifestPaths.Count -eq 1) 'Standalone capture did not return one manifest.'
+        $dpStatus = Get-Content -LiteralPath $manifestPaths[0] -Raw | ConvertFrom-Json
+        $dpCalls = @($transportFixture.Calls | Where-Object DisplayName -eq 'Capture DP role diagnostics')
+        Assert-True (($dpCalls.VmName -join ',') -eq 'PULL,SOURCE' -and $dpStatus.CaptureStatus -eq 'Completed') 'Phase 8 missed the Pull DP or its explicitly configured cross-site source.'
+        Assert-True ($dpCalls[0].Arguments[1].ExpectPullDp -and -not $dpCalls[1].Arguments[1].ExpectPullDp) 'A push source DP was required to have Pull DP transfer logs.'
+        foreach ($target in $dpStatus.Targets) {
+            $saved = Get-Content -LiteralPath $target.HostPath -Raw
+            Assert-True ($saved -notmatch 'fixture-sas' -and $saved -match 'REDACTED') 'Saved DP diagnostics leaked a SAS signature.'
+        }
+        function Get-List {
+            param($Type, $DomainName)
+            Assert-True ($DomainName -eq 'example.test') 'Pull source fallback was not domain scoped.'
+            $sourceDp
+        }
+        $fallbackConfig = [pscustomobject]@{ virtualMachines = @($primary, $other, $sql, $pull) }
+        $transportFixture.Calls.Clear()
+        $null = Save-CMRoleFailureDiagnostics -VmName PRI -DomainName example.test -Phase 8 -DeployConfig $fallbackConfig -Roles DP
+        Assert-True (@($transportFixture.Calls | Where-Object { $_.VmName -eq 'SOURCE' -and $_.DisplayName -eq 'Capture DP role diagnostics' }).Count -eq 1) 'Partial configuration lost inventory-discovered Pull source evidence.'
+        $transportFixture.Mode = 'RedactionFailure'
+        $failureDirectory = Join-Path $workDir 'redaction-failure'
+        $null = New-Item -ItemType Directory -Path $failureDirectory
+        $manifestPaths = @(Save-CMRoleFailureDiagnostics -VmName PRI -DomainName example.test -Phase 8 -DeployConfig $dpConfig -Roles DP -OutputDirectory $failureDirectory -PassThru)
+        $failedStatus = Get-Content -LiteralPath $manifestPaths[0] -Raw | ConvertFrom-Json
+        Assert-True ($failedStatus.CaptureStatus -eq 'Partial') 'Redaction failure did not produce explicit partial status.'
+        foreach ($target in $failedStatus.Targets) {
+            Assert-True ($target.CaptureStatus -eq 'Failed' -and -not (Test-Path -LiteralPath $target.HostPath)) 'Redaction failure published raw DP evidence.'
+        }
+        Assert-True (@($transportFixture.RawPaths | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'Raw DP staging files survived failed redaction.'
+        $transportFixture.Mode = 'Success'
+        $sourceDp | Add-Member NoteProperty domain 'other.test'
+        $transportFixture.Calls.Clear()
+        $null = Save-CMRoleFailureDiagnostics -VmName PRI -DomainName example.test -Phase 8 -DeployConfig $dpConfig -Roles DP
+        Assert-True (@($transportFixture.Calls | Where-Object VmName -eq SOURCE).Count -eq 0) 'Pull DP source collection crossed a domain boundary.'
 
         $cas = [pscustomobject]@{ vmName = 'CAS'; role = 'CAS'; siteCode = 'HUB' }
         $child = [pscustomobject]@{ vmName = 'PRI'; role = 'Primary'; siteCode = 'NOM'; parentSiteCode = 'HUB' }

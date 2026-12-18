@@ -2890,11 +2890,14 @@ function Save-CMRoleFailureDiagnostics {
         [Parameter(Mandatory)][string]$DomainName,
         [Parameter(Mandatory)][ValidateSet(7, 8, 11)][int]$Phase,
         [object]$DeployConfig,
-        [ValidateSet('MP', 'RP')][string[]]$Roles = @('MP', 'RP'),
-        [datetime]$SqlEvidenceSinceUtc = [datetime]::MinValue
+        [ValidateSet('MP', 'RP', 'DP')][string[]]$Roles = @('MP', 'RP', 'DP'),
+        [datetime]$SqlEvidenceSinceUtc = [datetime]::MinValue,
+        [string]$OutputDirectory,
+        [switch]$PassThru
     )
 
-    $logDir = if ($Common -and $Common.LogPath) { Split-Path $Common.LogPath -Parent } else { $null }
+    $logDir = if ($OutputDirectory) { $OutputDirectory }
+        elseif ($Common -and $Common.LogPath) { Split-Path $Common.LogPath -Parent } else { $null }
     if (-not $logDir -or -not (Test-Path -LiteralPath $logDir -PathType Container)) {
         Write-Log "[Phase $Phase]: $VmName`: role diagnostics: host log directory is unavailable ($logDir)." -Warning
         return
@@ -2915,7 +2918,7 @@ function Save-CMRoleFailureDiagnostics {
     }
     try {
         & $saveStatus
-        $vms = @($DeployConfig.virtualMachines | Where-Object { $null -ne $_ })
+        $vms = @($DeployConfig.virtualMachines | Where-Object { $null -ne $_ -and (-not $_.domain -or $_.domain -ieq $DomainName) })
         $trigger = @($vms | Where-Object { $_.vmName -ieq $VmName })
         if ($trigger.Count -ne 1) {
             if ($Roles.Count -ne 1) { throw "Cannot identify one deployment VM for '$VmName'; role targets cannot be inferred." }
@@ -2924,7 +2927,7 @@ function Save-CMRoleFailureDiagnostics {
             Write-Log "[Phase $Phase]: $VmName`: role diagnostics: $message" -Warning
             $trigger = @([pscustomobject]@{
                     vmName = $VmName; role = 'SiteSystem'; siteCode = ''
-                    installMP = $Roles -contains 'MP'; installRP = $Roles -contains 'RP'
+                    installMP = $Roles -contains 'MP'; installRP = $Roles -contains 'RP'; installDP = $Roles -contains 'DP'
                 })
         }
         $trigger = $trigger[0]
@@ -3000,12 +3003,32 @@ function Save-CMRoleFailureDiagnostics {
                 }
             }
         }
+        if ($Phase -ne 7 -and 'DP' -in $Roles) {
+            foreach ($pullDp in @($candidates | Where-Object { $_.enablePullDP -and $_.pullDPSourceDP })) {
+                $sources = @($vms | Where-Object { $_.vmName -ieq $pullDp.pullDPSourceDP })
+                if (-not $sources.Count) {
+                    try {
+                        $sources = @(Get-List -Type VM -DomainName $DomainName | Where-Object {
+                            $_.vmName -ieq $pullDp.pullDPSourceDP -and (-not $_.domain -or $_.domain -ieq $DomainName)
+                        })
+                    }
+                    catch {
+                        $state.CollectionErrors += "Pull DP source discovery for '$($pullDp.vmName)' failed: $($_.Exception.Message)"
+                    }
+                }
+                if ($sources.Count -ne 1) {
+                    $state.CollectionErrors += "Could not resolve one same-domain source DP '$($pullDp.pullDPSourceDP)' for '$($pullDp.vmName)'."
+                }
+                else { $candidates += $sources }
+            }
+        }
         foreach ($candidate in @($candidates | Sort-Object vmName -Unique)) {
             $candidateRoles = @()
             if ($Phase -ne 7 -and 'MP' -in $Roles -and ($candidate.installMP -eq $true -or $candidate.role -eq 'Secondary')) {
                 $candidateRoles += 'MP'
             }
             if ('RP' -in $Roles -and $candidate.installRP -eq $true) { $candidateRoles += 'RP' }
+            if ($Phase -ne 7 -and 'DP' -in $Roles -and $candidate.installDP -eq $true) { $candidateRoles += 'DP' }
             if (-not $candidateRoles.Count) { continue }
 
             $siteCode = "$($candidate.siteCode)".Trim()
@@ -3024,7 +3047,7 @@ function Save-CMRoleFailureDiagnostics {
                 Write-Log "[Phase $Phase]: $VmName`: role diagnostics: $message" -Warning
             }
             foreach ($role in $candidateRoles) {
-                $targets.Add([pscustomobject]@{ VmName = $candidate.vmName; Role = $role; SiteCode = $siteCode })
+                $targets.Add([pscustomobject]@{ VmName = $candidate.vmName; Role = $role; SiteCode = $siteCode; ExpectPullDp = [bool]$candidate.enablePullDP })
             }
             if ($candidate.role -eq 'Secondary' -and $candidate.parentSiteCode) {
                 $owners += @($vms | Where-Object {
@@ -3040,6 +3063,7 @@ function Save-CMRoleFailureDiagnostics {
                 [pscustomobject]@{
                     VmName = $target.VmName; Role = $target.Role; SiteCode = $target.SiteCode
                     InstanceName = if ($target.Role -eq 'SqlServer') { $target.InstanceName } else { $null }
+                    ExpectPullDp = if ($target.Role -eq 'DP') { [bool]$target.ExpectPullDp } else { $false }
                     CaptureStatus = 'NotStarted'; GuestPath = $null
                     HostPath = Join-Path $logDir "$base-$safeName-$($target.Role)Diagnostics.json"
                     CollectionErrors = @(); Error = $null; CleanupError = $null
@@ -3068,9 +3092,11 @@ function Save-CMRoleFailureDiagnostics {
             $target.CaptureStatus = 'Collecting'
             $target.GuestPath = "C:\Windows\Temp\MemLabs-RoleDiagnostics-$([guid]::NewGuid().ToString('N')).json"
             & $saveStatus
+            $rawHostPath = $null
             try {
                 $toolName = if ($target.Role -eq 'RP') { 'Get-ReportingDiagnostics.ps1' }
                     elseif ($target.Role -eq 'SqlServer') { 'Get-SqlServerFailureDiagnostics.ps1' }
+                    elseif ($target.Role -eq 'DP') { 'Get-DistributionPointDiagnostics.ps1' }
                     else { 'Get-ManagementPointDiagnostics.ps1' }
                 $timeout = if ($target.Role -eq 'RP') { 600 } elseif ($target.Role -eq 'SqlServer') { 90 } else { 180 }
                 $source = Get-Content -LiteralPath (Join-Path $toolsPath $toolName) -Raw -ErrorAction Stop
@@ -3080,13 +3106,14 @@ function Save-CMRoleFailureDiagnostics {
                     $helperSource = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'DSC\phases\ProcessFunctions.ps1') -Raw -ErrorAction Stop
                 }
                 $arguments = @{ AsJson = $true }
+                if ($target.Role -eq 'DP') { $arguments.ExpectPullDp = $target.ExpectPullDp }
                 if ($target.Role -eq 'SqlServer') {
                     $arguments.InstanceName = $target.InstanceName
                     if ($SqlEvidenceSinceUtc -gt [datetime]::MinValue) {
                         $arguments.SinceUtc = $SqlEvidenceSinceUtc.ToUniversalTime()
                     }
                 }
-                if ($target.SiteCode) { $arguments.SiteCode = $target.SiteCode }
+                if ($target.SiteCode -and $target.Role -ne 'DP') { $arguments.SiteCode = $target.SiteCode }
                 if ($target.Role -eq 'SiteServer') { $arguments.SiteServerOnly = $true }
                 $result = Invoke-VmCommand -VmName $target.VmName -VmDomainName $DomainName `
                     -ScriptBlock $collectGuest -ArgumentList @($source, $arguments, $target.GuestPath, $helperSource) `
@@ -3100,24 +3127,36 @@ function Save-CMRoleFailureDiagnostics {
                     throw 'Guest collection returned an invalid staging manifest.'
                 }
                 # Keep log bodies off the PSDirect return stream, as baseline capture does.
-                if (-not (Copy-ItemFromVmBounded -Path $target.GuestPath -Destination $target.HostPath `
+                $transferPath = $target.HostPath
+                if ($target.Role -in @('DP', 'SiteServer')) {
+                    $rawHostPath = Join-Path ([IO.Path]::GetTempPath()) "MemLabs-DpRaw-$([guid]::NewGuid().ToString('N')).json"
+                    $transferPath = $rawHostPath
+                }
+                if (-not (Copy-ItemFromVmBounded -Path $target.GuestPath -Destination $transferPath `
                             -VMName $target.VmName -VMDomainName $DomainName -TimeoutSeconds 180)) {
                     throw "Bounded diagnostic transfer failed; guest evidence remains at $($target.GuestPath)."
                 }
-                $file = Get-Item -LiteralPath $target.HostPath -ErrorAction Stop
+                $file = Get-Item -LiteralPath $transferPath -ErrorAction Stop
                 if ($file.Length -ne [long]$manifest[0].Bytes) { throw "Diagnostic size mismatch: guest=$($manifest[0].Bytes), host=$($file.Length)." }
-                $documentText = Get-Content -LiteralPath $target.HostPath -Raw -ErrorAction Stop
+                $documentText = Get-Content -LiteralPath $transferPath -Raw -ErrorAction Stop
                 if ($target.Role -eq 'SqlServer') {
                     $documentText = Protect-MemLabsLogText -Text $documentText
                     Set-Content -LiteralPath $target.HostPath -Value $documentText -Encoding UTF8 -ErrorAction Stop
                 }
                 $document = $documentText | ConvertFrom-Json -ErrorAction Stop
+                if ($target.Role -in @('DP', 'SiteServer')) {
+                    $documentText = ConvertTo-ConfigDiagnosticJson -Config $document -Depth 20
+                    $document = $documentText | ConvertFrom-Json -ErrorAction Stop
+                }
                 $required = @('ComputerName', 'CollectedAt', 'CollectionErrors', 'Logs')
                 if ($target.Role -eq 'RP') { $required += 'Endpoints' } else { $required += 'Probes' }
                 foreach ($property in $required) {
                     if ($property -notin $document.PSObject.Properties.Name) { throw "Diagnostic document has no '$property' field." }
                 }
                 if ($document.ComputerName -ine $target.VmName) { throw "Diagnostic identity mismatch: expected '$($target.VmName)', got '$($document.ComputerName)'." }
+                if ($target.Role -in @('DP', 'SiteServer')) {
+                    Set-Content -LiteralPath $target.HostPath -Value $documentText -Encoding UTF8 -ErrorAction Stop
+                }
                 $target.CollectionErrors = @($document.CollectionErrors | Where-Object { $_ })
                 $target.CaptureStatus = if ($target.CollectionErrors.Count) { 'CompletedWithErrors' } else { 'Completed' }
                 Write-Log "[Phase $Phase]: $VmName`: Captured $($target.Role) evidence from $($target.VmName) -> $($target.HostPath)"
@@ -3144,6 +3183,20 @@ function Save-CMRoleFailureDiagnostics {
                 $target.Error = $_.Exception.Message
                 Write-Log "[Phase $Phase]: $VmName`: $($target.Role) diagnostic capture on $($target.VmName) failed: $($target.Error)" -Warning
             }
+            finally {
+                if ($rawHostPath) {
+                    try {
+                        if (Test-Path -LiteralPath $rawHostPath -ErrorAction Stop) {
+                            Remove-Item -LiteralPath $rawHostPath -Force -ErrorAction Stop
+                        }
+                    }
+                    catch {
+                        $target.CleanupError = "Raw diagnostic staging cleanup failed at '$rawHostPath': $($_.Exception.Message)"
+                        if ($target.CaptureStatus -eq 'Completed') { $target.CaptureStatus = 'CompletedWithErrors' }
+                        Write-Log "[Phase $Phase]: $VmName`: $($target.CleanupError)" -Warning
+                    }
+                }
+            }
         }
         $state.CaptureStatus = if ($state.CollectionErrors.Count -or @($state.Targets | Where-Object { $_.CaptureStatus -ne 'Completed' }).Count) { 'Partial' } else { 'Completed' }
     }
@@ -3156,6 +3209,7 @@ function Save-CMRoleFailureDiagnostics {
         try {
             & $saveStatus
             Write-Log "[Phase $Phase]: $VmName`: Role diagnostic capture status -> $statusPath"
+            if ($PassThru) { $statusPath }
         }
         catch {
             Write-Log "[Phase $Phase]: $VmName`: could not persist role diagnostic capture status: $($_.Exception.Message)" -Warning

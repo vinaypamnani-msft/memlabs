@@ -2119,7 +2119,7 @@ function Protect-VMFixDiagnosticText {
     param([AllowNull()][string]$Text, [int]$MaximumLength = 2000)
 
     $safe = "$Text" -replace '(?i)(-Token\s+)(?:"[^"]*"|\S+)', '$1[REDACTED]'
-    $safe = $safe -replace '(?i)([?&](?:sig|token|password|secret|access_token)=)[^&\s"]+', '$1[REDACTED]'
+    $safe = $safe -replace '(?i)((?:[?&]|(?<!\S))(?:sig|signature|token|password|passwd|secret|access_token|client_secret)=)[^&\s"''<>]+', '$1[REDACTED]'
     $safe = $safe -replace '(?i)(\b(?:password|pwd|access_token|client_secret)\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^;\s,]+)', '$1[REDACTED]'
     # Bound scheme starts so long MSI lines do not cause quadratic scans on .NET Framework.
     $safe = $safe -replace '(?<![a-zA-Z0-9+.-])([0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1[REDACTED]@'

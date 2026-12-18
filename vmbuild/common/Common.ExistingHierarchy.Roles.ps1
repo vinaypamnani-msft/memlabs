@@ -596,6 +596,15 @@ END CATCH;
                 if (-not $readiness.Ready) {
                     throw "Requested existing $Role '$fqdn' in '$code' is not healthy ($($readiness.Detail)). No role recovery was attempted."
                 }
+                if ($usePKI -and $Role -eq 'DP' -and $Target.enablePullDP) {
+                    $sourceFqdn = Get-ScopedFqdn "$($Target.pullDPSourceDP)"
+                    if (-not (Confirm-CMDistributionPointHttps -ServerFQDN $sourceFqdn -SiteCode $code -ReadOnly)) {
+                        throw "Existing Pull DP '$fqdn' source '$sourceFqdn' does not advertise HTTPS; no source-DP repair was attempted."
+                    }
+                    if (-not (Confirm-MemLabsPullDpHttpsClient -ServerFQDN $fqdn -SiteCode $code -ReadOnly)) {
+                        throw "Existing Pull DP '$fqdn' lacks its full-client PKI prerequisite; no client recovery was attempted."
+                    }
+                }
                 return $false
             }
             Assert-ScopedTargetPrerequisites -Target $Target -Role $Role
@@ -619,6 +628,14 @@ END CATCH;
                     else {
                         $null = Wait-ScopedObservation -Description "new source DP '$sourceFqdn' for '$fqdn'" -Probe {
                             Get-CMDistributionPointReadiness -ServerFQDN $sourceFqdn -SiteCode $code
+                        }
+                    }
+                    if ($usePKI) {
+                        if (-not (Confirm-CMDistributionPointHttps -ServerFQDN $sourceFqdn -SiteCode $code -ReadOnly)) {
+                            throw "Source DP '$sourceFqdn' does not advertise HTTPS; no source-DP repair was attempted."
+                        }
+                        if (-not (Confirm-MemLabsPullDpHttpsClient -ServerFQDN $fqdn -SiteCode $code -ReadOnly:(-not $Target.IsNewTarget))) {
+                            throw "Pull DP '$fqdn' lacks its full-client PKI prerequisite."
                         }
                     }
                     $arguments.EnablePullDP = $true

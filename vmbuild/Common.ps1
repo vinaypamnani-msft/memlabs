@@ -2249,6 +2249,7 @@ function Start-CurlTransfer {
     $maxRetries = 10
     $retryCount = 0
     $success = $false
+    $logSource = Protect-VMFixDiagnosticText -Text (($Source -split '[?#]', 2)[0]) -MaximumLength ([int]::MaxValue)
 
     if (-not $Silent) { Write-Host }
 
@@ -2274,7 +2275,7 @@ function Start-CurlTransfer {
                 # Range request not satisfied — partial file is likely corrupt or already complete
                 # Delete and restart from scratch
                 if (-not $Silent) { Write-Host }
-                Write-Log "Start-CurlTransfer: Resume failed (exit 33) for '$Source'. Removing partial file and restarting." -Warning
+                Write-Log "Start-CurlTransfer: Resume failed (exit 33) for '$logSource'. Removing partial file and restarting." -Warning
                 Remove-Item -Path $Destination -Force -ErrorAction SilentlyContinue
                 Start-Sleep -Seconds 2
             }
@@ -2286,7 +2287,7 @@ function Start-CurlTransfer {
                 # on-console retry message and spacing.
                 if (-not $Silent) {
                     Write-Host
-                    Write-Log "Start-CurlTransfer: Download '$Source' failed with exit code $($result.ExitCode). Will retry $(($maxRetries - $retryCount)) more time(s)."
+                    Write-Log "Start-CurlTransfer: Download '$logSource' failed with exit code $($result.ExitCode). Will retry $(($maxRetries - $retryCount)) more time(s)."
                     Write-Host
                 }
                 Start-Sleep -Seconds 5
@@ -2296,7 +2297,7 @@ function Start-CurlTransfer {
     } while (-not $success -and $retryCount -le $maxRetries)
 
     if (-not $success) {
-        Write-Log "Start-CurlTransfer: Download '$Source' failed after $retryCount attempt(s)." -Failure
+        Write-Log "Start-CurlTransfer: Download '$logSource' failed after $retryCount attempt(s)." -Failure
     }
 
     return $success

@@ -240,6 +240,8 @@ if ($Mode -in @('All', 'Handler')) {
         $script:PassivePolls = 0
         $script:PassiveSubmitted = $false
         $script:SourceReadPaths = @()
+        $script:HttpsSourceChecks = 0
+        $script:ClientPkiChecks = @()
         $script:LibraryCalls = [Collections.Generic.List[object]]::new()
         $script:LibraryChanges = [Collections.Generic.List[object]]::new()
         $script:LibraryNeedsMove = $false
@@ -418,6 +420,18 @@ if ($Mode -in @('All', 'Handler')) {
         return @($script:NativeRoles[$Role].Values | Where-Object SiteCode -eq $Code)
     }
     function Get-CMDistributionPoint { [CmdletBinding()]param($SiteSystemServerName, $SiteCode) Get-TestNativeRole DP $SiteSystemServerName $SiteCode }
+    function Confirm-CMDistributionPointHttps {
+        param($ServerFQDN, $SiteCode, [switch]$ReadOnly)
+        Assert-RoleTest ([bool]$ReadOnly) 'Expansion attempted source-DP HTTPS repair.'
+        $script:HttpsSourceChecks++
+        if ($script:Faults.SourceHttpsRead) { throw 'synthetic source HTTPS read failure' }
+        return -not $script:Faults.SourceHttps
+    }
+    function Confirm-MemLabsPullDpHttpsClient {
+        param($ServerFQDN, $SiteCode, [switch]$ReadOnly)
+        $script:ClientPkiChecks += [pscustomobject]@{ Fqdn = $ServerFQDN; ReadOnly = [bool]$ReadOnly }
+        return -not $script:Faults.ClientPki
+    }
     function Get-CMManagementPoint { [CmdletBinding()]param($SiteSystemServerName, $SiteCode) Get-TestNativeRole MP $SiteSystemServerName $SiteCode }
     function Get-CMSoftwareUpdatePoint { [CmdletBinding()]param($SiteSystemServerName, $SiteCode) Get-TestNativeRole SUP $SiteSystemServerName $SiteCode }
     function Get-CMReportingServicePoint {
@@ -917,6 +931,41 @@ if ($Mode -in @('All', 'Handler')) {
     $adds = @($script:Mutations | Where-Object Command -eq 'Add-DP')
     Assert-RoleTest ($adds.Count -eq 2 -and $adds[0].Fqdn -eq 'Z-SOURCE.lab.test') 'New pull-DP source was not installed before its dependent.'
     Assert-RoleTest ($adds[1].Arguments.SourceDistributionPoint -eq 'Z-SOURCE.lab.test' -and $adds[1].Arguments.EnablePullDP) 'Pull-DP source/intent was lost.'
+    $script:Cases++
+
+    foreach ($fault in @('none', 'SourceHttps', 'SourceHttpsRead', 'ClientPki')) {
+        $config = New-RoleTestConfig -Targets @((New-RoleTestVM -Properties @{
+                    installDP = $true; enablePullDP = $true; pullDPSourceDP = 'SOURCE'; ExistingVM = $true
+                }))
+        $config.virtualMachines[0] | Add-Member NoteProperty cmOptions ([pscustomobject]@{ UsePKI = $true })
+        $action = @(Get-MemLabsExistingRoleActions $config)[0]
+        $faults = @{}
+        if ($fault -ne 'none') { $faults[$fault] = $true }
+        Reset-RoleTestState $config $action $faults
+        $script:NativeRoles.DP[(Get-TestKey PRI 'NEW-ROLE.lab.test')] = [pscustomobject]@{ SiteCode = 'PRI'; NetworkOSPath = '\\NEW-ROLE.lab.test' }
+        $script:NativeRoles.DP[(Get-TestKey PRI 'SOURCE.lab.test')] = [pscustomobject]@{ SiteCode = 'PRI'; NetworkOSPath = '\\SOURCE.lab.test' }
+        if ($fault -eq 'none') {
+            $result = Invoke-RoleTestHandler $config $action
+            Assert-RoleTest ($result.Status -eq 'Completed' -and $script:ClientPkiChecks.Count -eq 1 -and $script:ClientPkiChecks[0].ReadOnly) 'Existing PKI Pull DP was not verified read-only.'
+        }
+        else {
+            $pattern = if ($fault -eq 'ClientPki') { '*client*PKI*' } else { '*HTTPS*' }
+            Assert-RoleThrows { Invoke-RoleTestHandler $config $action } $pattern
+        }
+        Assert-RoleTest ($script:HttpsSourceChecks -eq 1 -and $script:Mutations.Count -eq 0) 'Existing Pull DP skipped source HTTPS or mutated a retained role.'
+        $script:Cases++
+    }
+
+    $config = New-RoleTestConfig -Targets @((New-RoleTestVM -Properties @{
+                installDP = $true; enablePullDP = $true; pullDPSourceDP = 'SOURCE'
+            }))
+    $config.virtualMachines[0] | Add-Member NoteProperty cmOptions ([pscustomobject]@{ UsePKI = $true })
+    $action = @(Get-MemLabsExistingRoleActions $config)[0]
+    Reset-RoleTestState $config $action
+    $script:NativeRoles.DP[(Get-TestKey PRI 'SOURCE.lab.test')] = [pscustomobject]@{ SiteCode = 'PRI'; NetworkOSPath = '\\SOURCE.lab.test' }
+    $result = Invoke-RoleTestHandler $config $action
+    Assert-RoleTest ($result.Status -eq 'Completed' -and $script:HttpsSourceChecks -eq 1 -and
+        $script:ClientPkiChecks.Count -eq 1 -and -not $script:ClientPkiChecks[0].ReadOnly) 'New PKI Pull DP did not bootstrap its client before role creation.'
     $script:Cases++
 
     $config = New-RoleTestConfig -Targets @((New-RoleTestVM -Properties @{ installDP = $true; installMP = $true; installSUP = $true }))

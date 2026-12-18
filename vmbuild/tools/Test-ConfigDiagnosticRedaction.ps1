@@ -129,6 +129,14 @@ try {
     Assert-True ($safe.URLS.VCredist -eq $config.URLS.VCredist) 'VCredist is not mistaken for a credential field'
     Assert-True ($safe.URLS.signed -eq 'https://example.test/installer.exe?sig=[REDACTED]&version=1') 'signed URL credentials are redacted'
     Assert-True ($safe.URLS.userInfo -eq 'https://[REDACTED]@example.test/installer.exe') 'URL user info is redacted'
+    foreach ($key in @('sig', 'signature', 'token', 'password', 'passwd', 'secret', 'access_token', 'client_secret')) {
+        foreach ($query in @("${key}=$secretMarker", "${key}=$secretMarker&sp=r", "sp=r&${key}=$secretMarker")) {
+            foreach ($value in @("2026-12-18 03:08:00 /content $query 200", $query, "https://example.test/content?$query")) {
+                $protected = ConvertTo-ConfigDiagnosticJson -Config @{ Content = $value }
+                Assert-True (-not $protected.Contains($secretMarker) -and $protected.Contains('[REDACTED]')) "Bare/IIS/URL $key query credentials are redacted regardless of position"
+            }
+        }
+    }
     Assert-True ($safe.longText.Length -eq 3000) 'ordinary strings are not truncated'
     Assert-True ($safe.nested.PSObject.Properties.Name -contains 'nullValue' -and $null -eq $safe.nested.nullValue) 'null properties are preserved'
     Assert-True ($safe.nested.enabled -eq $false -and $safe.nested.count -eq 0) 'false and zero values are preserved'

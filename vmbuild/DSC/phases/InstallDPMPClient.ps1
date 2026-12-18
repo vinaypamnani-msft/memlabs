@@ -643,6 +643,11 @@ foreach ($DP in $DPs) {
     }
 }
 $dpInstallFailed = $false
+if ($usePKI -and @($PullDPs).Count -gt 0) {
+    # Physical role readiness does not establish a full client's outbound PKI state.
+    $allInstalled = $false
+}
+
 if ($allInstalled) {
     foreach ($PDP in $PullDPs) {
         if ([string]::IsNullOrWhiteSpace($PDP.ServerName)) { continue }

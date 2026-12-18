@@ -4907,13 +4907,169 @@ function Install-DP {
         }
     }
 
-    if ($dpinstalled -and $usePKI) {        
-        Invoke-Command -ComputerName $DPFQDN -ScriptBlock {
-            Set-ItemProperty -Path "HKLM:\Software\Microsoft\SMS\DP" -Name "SSLState" -Value 63 -Force
-        }    
+    if ($dpinstalled -and $usePKI) {
+        $dpinstalled = Confirm-CMDistributionPointHttps -ServerFQDN $DPFQDN -SiteCode $ServerSiteCode
     }
 
     return [bool]$dpinstalled
+}
+
+function Get-MemLabsPullDpClientState {
+    param([Parameter(Mandatory)][string]$ServerFQDN, [Parameter(Mandatory)][string]$SiteCode)
+
+    $states = @(Invoke-Command -ComputerName $ServerFQDN -ArgumentList $SiteCode -ErrorAction Stop -ScriptBlock {
+        param($ExpectedSite)
+
+        $installer = New-Object -ComObject WindowsInstaller.Installer -ErrorAction Stop
+        try {
+            $products = @($installer.RelatedProducts('{252DA259-82CA-4177-B8D0-49C78937BA3E}'))
+            $installed = $products.Count -gt 0
+        }
+        finally {
+            if ([Runtime.InteropServices.Marshal]::IsComObject($installer)) {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+            }
+        }
+        $assignedSite = ''
+        $httpsState = [long]0
+        $pkiReady = $false
+        if ($installed) {
+            $assignment = Invoke-CimMethod -Namespace root\ccm -ClassName SMS_Client -MethodName GetAssignedSite -ErrorAction Stop
+            if ($assignment.ReturnValue -ne 0) { throw "GetAssignedSite failed: $($assignment.ReturnValue)." }
+            $assignedSite = "$($assignment.sSiteCode)"
+            $properties = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\CCM' -ErrorAction Stop
+            if ($null -ne $properties.HttpsState) { $httpsState = [long]$properties.HttpsState }
+            $pkiReady = $null -ne $properties.PKICertReady -and
+                [long]$properties.PKICertReady -notin @(0, -1, [long][uint32]::MaxValue)
+        }
+        $sslReady = ($httpsState -band 0xC0000000L) -eq 0 -and
+            (($httpsState -band 1) -ne 0 -or ($httpsState -band 0x180) -eq 0x180)
+        $setupRunning = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='ccmsetup.exe'" -ErrorAction Stop).Count -gt 0
+        [pscustomobject]@{
+            Installed = $installed
+            Ready = $installed -and $assignedSite -ieq $ExpectedSite -and $sslReady -and $pkiReady -and -not $setupRunning
+            Detail = "fullClientMsi=$installed assignedSite='$assignedSite' expectedSite='$ExpectedSite' clientHttpsState=$httpsState PKICertReady=$pkiReady ccmsetupRunning=$setupRunning"
+        }
+    })
+    if ($states.Count -ne 1) { throw "Expected one client state from '$ServerFQDN', received $($states.Count)." }
+    return $states[0]
+}
+
+function Confirm-CMDistributionPointHttps {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'Consumes the existing provisioned PFX password input without logging it.')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ServerFQDN,
+        [Parameter(Mandatory)][string]$SiteCode,
+        [switch]$ReadOnly
+    )
+
+    try {
+        $providerCode = (Get-Location).Drive.Name
+        $state = Get-MemLabsConfigMgrRoleHttpsState -ServerFQDN $ServerFQDN -SiteCode $SiteCode -Role DP -ProviderSiteCode $providerCode
+        if ($state.Ready) { return $true }
+        if ($ReadOnly) { throw "Retained source must already advertise HTTPS; no source repair was attempted. $($state.Detail)" }
+        $certificate = 'C:\temp\ConfigMgrClientDistributionPointCertificate.pfx'
+        $passwordFile = "$env:windir\temp\ProvisionScript\certauth.txt"
+        if (-not (Test-Path -LiteralPath $certificate -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $passwordFile -PathType Leaf)) {
+            throw 'The existing DP PKI certificate/password input is missing.'
+        }
+        $password = Get-Content -LiteralPath $passwordFile -ErrorAction Stop |
+            ConvertTo-SecureString -AsPlainText -Force
+        $arguments = @{
+            SiteSystemServerName = $ServerFQDN; SiteCode = $SiteCode; ClientCommunicationType = 'Https'
+            CertificatePath = $certificate; CertificatePassword = $password; Force = $true; ErrorAction = 'Stop'
+        }
+        $null = Set-CMDistributionPoint @arguments
+        $ready = Wait-CMRoleRegistered -RoleName 'DP provider HTTPS configuration' -ServerFQDN $ServerFQDN -TimeoutSeconds 180 -PollSeconds 5 -Probe {
+            $observed = Get-MemLabsConfigMgrRoleHttpsState -ServerFQDN $ServerFQDN -SiteCode $SiteCode -Role DP -ProviderSiteCode $providerCode
+            if ($observed.Ready) { return $observed }
+        }
+        if (-not $ready) { throw 'Provider-managed DP HTTPS configuration did not converge.' }
+        return $true
+    }
+    catch {
+        Write-DscStatus "DP HTTPS configuration failed for '$ServerFQDN': $($_.Exception.Message)" -Failure
+        return $false
+    }
+}
+
+function Confirm-MemLabsPullDpHttpsClient {
+    param(
+        [Parameter(Mandatory)][string]$ServerFQDN,
+        [Parameter(Mandatory)][string]$SiteCode,
+        [switch]$ReadOnly
+    )
+
+    $stagingShare = $null
+    $completed = $false
+    try {
+        $sites = @(Get-CMSite -SiteCode $SiteCode -ErrorAction Stop)
+        if ($sites.Count -ne 1) { throw "Cannot resolve one client-assignment site for '$SiteCode'." }
+        if ($sites[0].Type -eq 1) {
+            $SiteCode = "$($sites[0].ReportingSiteCode)"
+            $sites = @(Get-CMSite -SiteCode $SiteCode -ErrorAction Stop)
+        }
+        if ($sites.Count -ne 1 -or $sites[0].Type -ne 2) { throw 'An HTTPS Pull DP requires an owning Primary for client assignment.' }
+        $state = Get-MemLabsPullDpClientState -ServerFQDN $ServerFQDN -SiteCode $SiteCode
+        if ($state.Ready) { return $true }
+        if ($ReadOnly) { throw "Existing target client prerequisite is not ready; no client repair was attempted. $($state.Detail)" }
+        $siteServer = "$($sites[0].ServerName)".TrimStart('\')
+        $managementPoints = @(Get-CMManagementPoint -SiteCode $SiteCode -ErrorAction Stop |
+            Where-Object { $_.NetworkOSPath } | Where-Object {
+                (Get-MemLabsConfigMgrRoleHttpsState -ServerFQDN ("$($_.NetworkOSPath)".TrimStart('\')) -SiteCode $SiteCode -Role MP -ProviderSiteCode (Get-Location).Drive.Name).Ready
+            })
+        if (-not $managementPoints.Count) { throw "No management point is available for client assignment to '$SiteCode'." }
+        $managementPoint = "$($managementPoints[0].NetworkOSPath)".TrimStart('\')
+        $source = "Microsoft.PowerShell.Core\FileSystem::\\$siteServer\SMS_$SiteCode\Client"
+        if (-not (Test-Path -LiteralPath "$source\ccmsetup.exe" -PathType Leaf)) { throw "Client installation source is missing: '$source'." }
+        $stageName = "MemLabs-PullDpClient-$([guid]::NewGuid().ToString('N'))"
+        $stagingShare = "Microsoft.PowerShell.Core\FileSystem::\\$ServerFQDN\admin`$\Temp\$stageName"
+        $null = New-Item -Path $stagingShare -ItemType Directory -ErrorAction Stop
+        Copy-Item -Path "$source\*" -Destination $stagingShare -Recurse -Force -ErrorAction Stop
+        Write-DscStatus "Installing the full PKI ConfigMgr client on '$ServerFQDN' before HTTPS content pulling ($($state.Detail))."
+        $submission = @(Invoke-Command -ComputerName $ServerFQDN -ArgumentList $stageName, $SiteCode, $managementPoint -ErrorAction Stop -ScriptBlock {
+            param($StageName, $Code, $ManagementPoint)
+            if (@(Get-CimInstance -ClassName Win32_Process -Filter "Name='ccmsetup.exe'" -ErrorAction Stop).Count) {
+                throw 'ccmsetup is already running; retry after it finishes.'
+            }
+            $sourcePath = Join-Path $env:windir "Temp\$StageName"
+            $arguments = @('/UsePKICert', "/source:`"$sourcePath`"", "/mp:https://$ManagementPoint",
+                "SMSSITECODE=$Code", "SMSMP=https://$ManagementPoint")
+            $process = Start-Process -FilePath "$sourcePath\ccmsetup.exe" -ArgumentList $arguments -PassThru -ErrorAction Stop
+            if (-not $process.WaitForExit(600000)) {
+                throw "ccmsetup launcher exceeded 600 seconds (PID $($process.Id)); it was not terminated."
+            }
+            [pscustomobject]@{ ExitCode = $process.ExitCode }
+        })
+        if ($submission.Count -ne 1 -or $submission[0].ExitCode -notin @(0, 7)) {
+            throw "ccmsetup submission failed (exit codes: $($submission.ExitCode -join ','))."
+        }
+        $ready = Wait-CMRoleRegistered -RoleName 'Pull DP full-client PKI preflight' -ServerFQDN $ServerFQDN -TimeoutSeconds 900 -PollSeconds 15 -Probe {
+            $observed = Get-MemLabsPullDpClientState -ServerFQDN $ServerFQDN -SiteCode $SiteCode
+            if ($observed.Ready) { return $observed }
+        }
+        if (-not $ready) {
+            $state = Get-MemLabsPullDpClientState -ServerFQDN $ServerFQDN -SiteCode $SiteCode
+            throw "Full-client PKI preflight did not converge. $($state.Detail) Inspect ccmsetup.log and ClientIDManagerStartup.log on '$ServerFQDN'."
+        }
+        $completed = $true
+        return $true
+    }
+    catch {
+        Write-DscStatus "Pull DP HTTPS client prerequisite failed for '$ServerFQDN': $($_.Exception.Message)" -Failure
+        return $false
+    }
+    finally {
+        if ($stagingShare -and $completed) {
+            try { Remove-Item -LiteralPath $stagingShare -Recurse -Force -ErrorAction Stop }
+            catch { Write-DscStatus "Client prerequisite succeeded, but setup source cleanup failed at '$stagingShare': $($_.Exception.Message)" -Warning }
+        }
+        elseif ($stagingShare) {
+            Write-DscStatus "Client setup source retained at '$stagingShare'; remove it after ccmsetup has completed."
+        }
+    }
 }
 
 function Install-PullDP {
@@ -4948,6 +5104,11 @@ function Install-PullDP {
     if (-not (Confirm-DpInstallationAdminAccess -ServerFQDN $DPFQDN -ServerSiteCode $ServerSiteCode -DeployConfig $DeployConfig)) {
         Write-ClientDpProvisioningDiagnostics -ServerFQDN $DPFQDN
         return $false
+    }
+
+    if ($usePKI) {
+        if (-not (Confirm-CMDistributionPointHttps -ServerFQDN $SourceDPFQDN -SiteCode $ServerSiteCode -ReadOnly:$ReadOnlySource)) { return $false }
+        if (-not (Confirm-MemLabsPullDpHttpsClient -ServerFQDN $DPFQDN -SiteCode $ServerSiteCode)) { return $false }
     }
 
     do {

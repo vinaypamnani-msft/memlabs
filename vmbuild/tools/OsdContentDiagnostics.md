@@ -1,5 +1,104 @@
 # OSD content and PXE failure diagnostics
 
+## HTTPS-source Pull DP prerequisite and repair
+
+A Pull DP needs the **full ConfigMgr client** before pulling from an HTTPS
+source. The partial client installed by `pulldp.msi` also has `CcmExec.exe`;
+that binary or a running service does not establish this prerequisite. DTS
+can downgrade an HTTPS source URL to HTTP when the client SSL state is not
+initialized, producing IIS 403.4 against an SSL-required source.
+
+PKI provisioning now checks full-client MSI registration, expected Primary
+assignment, initialized client HTTPS/PKI flags, `PKICertReady`, and completion
+of `ccmsetup` before adding/using a Pull DP. It stages the owning Primary's
+client source locally on the target and invokes `ccmsetup /UsePKICert` against
+an HTTPS MP. Failure blocks content prestaging instead of accepting physical
+DP readiness as proof of outbound TLS readiness. Existing-correct clients are
+not reinstalled. These are preflight checks, not proof that BITS attached a
+particular certificate or that content transferred successfully.
+
+Standard DP HTTPS repair uses `Set-CMDistributionPoint -ClientCommunicationType
+Https` plus provider readback, not a guest-only DP registry override. Retained
+sources and existing-role expansion prerequisites remain read-only; a mismatch
+is reported instead of silently repaired. New requested expansion Pull DPs can
+bootstrap their client before role creation.
+
+For an existing failed lab, run the exact-target repair from an administrative
+labhost PowerShell session after updating these scripts (or use the supplied
+standalone copy):
+
+```powershell
+$credential = Get-Credential
+.\vmbuild\tools\Repair-PullDpHttps.ps1 -SiteServerVmName ZZ-GYRO -SiteCode NOM -PullDpFqdn ZZ-CREPE.wacky.sandwich.lab -SourceDpFqdn ZZ-WAFFLE.wacky.sandwich.lab -Credential $credential
+```
+
+This is a **Mutate** operation against WAFFLE's source-DP HTTPS configuration
+and CREPE's client. Use an account that administers these guests. The script
+validates the owning Primary, both exact roles, and the existing single-source
+relationship before mutation; confirmation is required (`-WhatIf` is supported).
+It does not weaken SSL, edit client transport registry values, change source
+lists, recreate images/VMs, or redistribute packages. Setup waits are bounded.
+The existing host-wide Live Ops coordinator holds the mutation lease through
+repair, a separate read-only postcondition, and cleanup. A missing coordinator
+requires updating the labhost checkout; the script never bypasses it.
+Successful setup staging is removed; on failure its exact path is reported and
+retained for an active setup or investigation. Resume the failed deployment and
+verify that the client package and OS images actually finish distributing.
+
+## Phase 8 Pull DP capture and labhost collection
+
+Phase 8 failure capture also saves `DPDiagnostics.json` for configured DPs in
+the failing site's scope and explicitly configured Pull DP sources. Phase 7
+does not probe DP roles before provisioning. Targets remain in the deployment
+domain. A source that cannot be resolved is recorded as incomplete evidence.
+
+The capture includes registry-discovered client logs (`PullDP`,
+`DataTransferService`, `ContentTransferManager`, `CAS`, `LocationServices`,
+`CcmMessaging`), share-discovered DP logs (`smsdpprov`, `SMSDPMon`,
+`PrestageContent`), active/rolled copies, service states, free disk space, and
+current all-user BITS job states/errors/remote URLs. Source IIS bindings and
+content-directory mappings are selected without exporting IIS credentials.
+The four newest IIS access logs per site are found through the configured
+per-site or inherited logging directory.
+
+Logs up to 8 MiB are retained in full; larger files retain 12,000 lines capped
+at 4 Mi characters. File paths, original sizes, modification times, truncation,
+discovery errors and unreadable/missing logs remain explicit. An unreachable
+probe is not evidence that content never arrived. BITS is a current snapshot;
+completed historical jobs may no longer be present. IIS logging must already
+be enabled; the collector does not enable it or recreate overwritten logs.
+Saved host DP and owning-site documents use the existing diagnostic credential/URL redactor.
+Their raw transfer staging is kept outside the shareable directory and removed
+after processing; only validated, successfully redacted documents are
+published. ZIP creation includes only the manifest and completed target files,
+not every file found in the capture directory.
+
+For an already-failed run, use PowerShell 7 on the labhost with its normal
+MemLabs Hyper-V access:
+
+```powershell
+.\vmbuild\tools\Export-PullDpDiagnostics.ps1 -SiteServerVmName ZZ-GYRO -PullDpVmName ZZ-CREPE -SourceDpVmName ZZ-WAFFLE
+```
+
+The script uses the labhost's existing MemLabs inventory and credentials.
+Fresh-session initialization explicitly disables storage downloads, host
+preparation, maintenance, environment detection and background VM refresh.
+The existing cached guest credential must be available; the collector does
+not download credentials or initialize the labhost for deployment.
+Download retry/resume/give-up messages also omit URL query strings and fragments
+and redact URL user information. The actual download still receives the
+unchanged URL. This prevents new SAS leaks; it does not sanitize old archives
+or invalidate previously logged signatures.
+All three exact VM names must resolve uniquely in the same domain.
+It collects the owning site's existing logs and both DPs' evidence into a
+timestamped directory under `%TEMP%\MemLabs-PullDpDiagnostics`, then prints
+the ZIP path to share. `-OutputDirectory` selects another parent directory.
+The manifest distinguishes completed, partial, failed and cleanup-error cases;
+share a partial archive too. Only diagnostic staging files are created/removed
+in guests. No redistribution, service restart or configuration repair occurs.
+
+## Phase 11 capture
+
 Phase 11 automatically captures both sides of an OSD content failure beside the
 VMBuild log. This includes a boot image that remains pending or `InstallRetrying`
 after its convergence wait, not just terminal distribution failures. A failed
