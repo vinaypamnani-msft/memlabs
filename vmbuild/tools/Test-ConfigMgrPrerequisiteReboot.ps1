@@ -100,31 +100,54 @@ function Invoke-La57Fixture {
             Timeout = $Scenario -eq 'NativeTimeout'
         }
         if ($Scenario -eq 'Complete') { $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1) }
+        if ($Scenario -eq 'UInt32TaskZero') {
+            $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1)
+            $fixtureState.LastResult = [uint32]0
+        }
         if ($Scenario -eq 'Disabled') { $fixtureState.State = 'Disabled' }
-        if ($Scenario -like 'Queued*' -or $Scenario -in @('StaleReceipt', 'BadHashReceipt', 'CorruptReceipt')) {
+        if ($Scenario -like 'Queued*' -or $Scenario -in @('UnsupportedReceipt', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt', 'CoerciveUnsupportedReceipt', 'LegacySuccessReceipt')) {
             $fixtureState.State = 'Queued'
         }
         if ($Scenario -eq 'QueuedCurrentZero') { $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1) }
+        if ($Scenario -eq 'CoerciveTaskResult') { $fixtureState.LastResult = '0' }
         if ($Scenario -in @('Running', 'RunningTimeout')) {
             $fixtureState.State = 'Running'
             $fixtureState.LastRun = $fixtureState.Boot.AddMinutes(1)
             $fixtureState.LastResult = 267009
         }
         $caseReceiptPath = Join-Path $caseRoot 'MemLabs\La57StartupCleanup.json'
-        if ($Scenario -in @('QueuedReceipt', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt')) {
+        if ($Scenario -in @('QueuedReceipt', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt', 'UnsupportedReceipt', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt', 'CoerciveUnsupportedReceipt', 'LegacySuccessReceipt')) {
             $null = New-Item -ItemType Directory -Path (Split-Path $caseReceiptPath -Parent) -Force
             $fixtureReceipt = @{
                 SchemaVersion = 1; ExitCode = 0
+                UnsupportedPlatform = $false
                 BootTimeUtc = $fixtureState.Boot.ToUniversalTime().ToString('o')
                 BootTimeUtcTicks = $fixtureState.Boot.ToUniversalTime().Ticks
                 ExecutablePath = Join-Path $env:windir 'System32\la57setup.exe'
                 ExecutableSha256 = 'FIXTURE-HASH'
             }
+            if ($Scenario -in @('UnsupportedReceipt', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt')) {
+                $fixtureReceipt.ExitCode = 1
+                $fixtureReceipt.UnsupportedPlatform = $true
+            }
+            if ($Scenario -eq 'CoerciveUnsupportedReceipt') {
+                $fixtureReceipt.SchemaVersion = '1'
+                $fixtureReceipt.ExitCode = '1'
+                $fixtureReceipt.UnsupportedPlatform = 'true'
+            }
+            if ($Scenario -eq 'LegacySuccessReceipt') {
+                $fixtureReceipt.Remove('UnsupportedPlatform')
+            }
             if ($Scenario -eq 'StaleReceipt') {
                 $fixtureReceipt.BootTimeUtc = $fixtureState.Boot.AddDays(-1).ToUniversalTime().ToString('o')
                 $fixtureReceipt.BootTimeUtcTicks = $fixtureState.Boot.AddDays(-1).ToUniversalTime().Ticks
             }
+            if ($Scenario -eq 'StaleUnsupportedReceipt') {
+                $fixtureReceipt.BootTimeUtc = $fixtureState.Boot.AddDays(-1).ToUniversalTime().ToString('o')
+                $fixtureReceipt.BootTimeUtcTicks = $fixtureState.Boot.AddDays(-1).ToUniversalTime().Ticks
+            }
             if ($Scenario -eq 'BadHashReceipt') { $fixtureReceipt.ExecutableSha256 = 'OLD-BINARY' }
+            if ($Scenario -eq 'BadHashUnsupportedReceipt') { $fixtureReceipt.ExecutableSha256 = 'OLD-BINARY' }
             $fixtureReceipt | ConvertTo-Json | Set-Content -LiteralPath $caseReceiptPath -Encoding UTF8
             if ($Scenario -eq 'CorruptReceipt') { '{invalid' | Set-Content -LiteralPath $caseReceiptPath }
         }
@@ -187,10 +210,22 @@ function Invoke-La57Fixture {
                 $PassThru -and $NoNewWindow) 'Cleanup launched an unexpected process or delegated completion.'
             $fixtureState.Starts++
             'native fixture stdout' | Set-Content -LiteralPath $RedirectStandardOutput
-            'native fixture stderr' | Set-Content -LiteralPath $RedirectStandardError
+            if ($Scenario -eq 'UnsupportedPlatform' -or $Scenario -like '*UnsupportedReceipt') {
+                '5-level paging is not supported on this platform. The check for the Windows feature package for 5-level paging has failed.' |
+                    Set-Content -LiteralPath $RedirectStandardError
+            }
+            elseif ($Scenario -eq 'NativeExitOneUnrelated') {
+                'native fixture exit 1 without the unsupported-platform diagnostic' |
+                    Set-Content -LiteralPath $RedirectStandardError
+            }
+            else {
+                'native fixture stderr' | Set-Content -LiteralPath $RedirectStandardError
+            }
             $process = [pscustomobject]@{
                 Id = 12345; Handle = [IntPtr]1
-                ExitCode = if ($Scenario -eq 'NativeFailed') { 5 } else { 0 }
+                ExitCode = if ($Scenario -eq 'NativeFailed') { 5 }
+                    elseif ($Scenario -eq 'UnsupportedPlatform' -or $Scenario -like '*UnsupportedReceipt') { 1 }
+                    elseif ($Scenario -eq 'NativeExitOneUnrelated') { 1 } else { 0 }
                 State = $fixtureState
             }
             $process | Add-Member ScriptMethod WaitForExit {
@@ -247,27 +282,39 @@ function Invoke-La57Fixture {
     }
 }
 
-foreach ($scenario in @('Complete', 'Missing', 'Disabled', 'QueuedReceipt')) {
+foreach ($scenario in @('Complete', 'Missing', 'Disabled', 'QueuedReceipt', 'UnsupportedReceipt', 'UInt32TaskZero', 'LegacySuccessReceipt')) {
     $case = Invoke-La57Fixture -Scenario $scenario -Mode Test
     Assert-True ($case.Output -eq $true -and -not $case.Error -and $case.State.Starts -eq 0) `
         "$scenario did not preserve an already-ready, absent, or disabled Windows task."
 }
-foreach ($scenario in @('OldSuccess', 'Queued', 'QueuedCurrentZero', 'StaleReceipt', 'BadHashReceipt')) {
+foreach ($scenario in @('OldSuccess', 'Queued', 'QueuedCurrentZero', 'StaleReceipt', 'BadHashReceipt', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt', 'CoerciveUnsupportedReceipt', 'CoerciveTaskResult')) {
     $case = Invoke-La57Fixture -Scenario $scenario -Mode Test
     Assert-True ($case.Output -eq $false -and $case.State.Starts -eq 0) `
         "$scenario accepted stale scheduler/receipt success or started work during Test."
 }
-foreach ($scenario in @('OldSuccess', 'Reboot', 'Running', 'Queued', 'QueuedCurrentZero', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt')) {
+foreach ($scenario in @('OldSuccess', 'Reboot', 'Running', 'Queued', 'QueuedCurrentZero', 'StaleReceipt', 'BadHashReceipt', 'CorruptReceipt', 'UnsupportedPlatform', 'UnsupportedReceipt', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt', 'CoerciveUnsupportedReceipt', 'CoerciveTaskResult', 'UInt32TaskZero', 'LegacySuccessReceipt')) {
     $case = Invoke-La57Fixture -Scenario $scenario
-    $expectedStarts = if ($scenario -eq 'Running') { 0 } else { 1 }
+    $expectedStarts = if ($scenario -in @('Running', 'UnsupportedReceipt', 'UInt32TaskZero', 'LegacySuccessReceipt')) { 0 } else { 1 }
     Assert-True (-not $case.Error -and $case.Output.Status -eq 'Completed' -and
         $case.State.Starts -eq $expectedStarts -and $case.State.TaskStarts -eq 0 -and
         $case.Output.RebootRequired -eq ($scenario -eq 'Reboot')) `
         "$scenario did not establish actual Windows completion independently of the maintenance queue."
     if ($expectedStarts -gt 0) {
-        Assert-True ($case.Output.CompletionMethod -eq 'Foreground' -and
-            $case.Output.ProcessExitCode -eq 0 -and $case.ReceiptExists -and $case.State.Disposals -eq 1) `
+        $expectedMethod = if ($scenario -in @('UnsupportedPlatform', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt', 'CoerciveUnsupportedReceipt')) { 'UnsupportedPlatform' } else { 'Foreground' }
+        $expectedExit = if ($scenario -in @('UnsupportedPlatform', 'StaleUnsupportedReceipt', 'BadHashUnsupportedReceipt', 'CoerciveUnsupportedReceipt')) { 1 } else { 0 }
+        Assert-True ($case.Output.CompletionMethod -eq $expectedMethod -and
+            $case.Output.ProcessExitCode -eq $expectedExit -and $case.ReceiptExists -and $case.State.Disposals -eq 1) `
             "$scenario did not retain an observed successful process outcome."
+    }
+    if ($scenario -eq 'UnsupportedReceipt') {
+        Assert-True ($case.Output.CompletionMethod -eq 'UnsupportedPlatform' -and
+            $case.Output.ProcessExitCode -eq $null -and $case.ReceiptExists -and $case.State.Disposals -eq 0) `
+            'A valid unsupported-platform receipt was not accepted for the matching boot and binary.'
+    }
+    if ($scenario -eq 'LegacySuccessReceipt') {
+        Assert-True ($case.Output.CompletionMethod -eq 'Foreground' -and
+            $case.Output.ProcessExitCode -eq $null -and $case.ReceiptExists -and $case.State.Disposals -eq 0) `
+            'A legacy exit-0 receipt without UnsupportedPlatform was not accepted for the matching boot and binary.'
     }
     if ($scenario -eq 'Queued') {
         Assert-True ($case.State.Retest -eq $true -and $case.State.State -eq 'Queued') `
@@ -277,7 +324,7 @@ foreach ($scenario in @('OldSuccess', 'Reboot', 'Running', 'Queued', 'QueuedCurr
         Assert-True ($case.Warnings.Count -gt 0) 'Invalid receipt recovery was silently hidden.'
     }
 }
-foreach ($scenario in @('Denied', 'Modified', 'NativeFailed', 'NativeTimeout', 'RunningTimeout')) {
+foreach ($scenario in @('Denied', 'Modified', 'NativeFailed', 'NativeExitOneUnrelated', 'NativeTimeout', 'RunningTimeout')) {
     $case = Invoke-La57Fixture -Scenario $scenario
     Assert-True ($case.Error -and $null -eq $case.Output) "$scenario was converted into successful Windows readiness."
     if ($scenario -eq 'RunningTimeout') {
@@ -285,12 +332,16 @@ foreach ($scenario in @('Denied', 'Modified', 'NativeFailed', 'NativeTimeout', '
             $case.State.Starts -eq 0 -and $case.State.Sleeps -eq 180) `
             'An actually running Windows instance was duplicated, stopped, or awaited without a bound.'
     }
-    if ($scenario -in @('NativeFailed', 'NativeTimeout')) {
+    if ($scenario -in @('NativeFailed', 'NativeExitOneUnrelated', 'NativeTimeout')) {
         Assert-True (-not $case.ReceiptExists -and $case.State.Disposals -eq 1) `
             "$scenario published successful completion or failed to release its process handle."
         if ($scenario -eq 'NativeFailed') {
             Assert-True ($case.Error -match 'exited with code 5' -and $case.Error -match 'native fixture stderr') `
                 'A real native failure lost its exit code or redirected diagnostic output.'
+        }
+        if ($scenario -eq 'NativeExitOneUnrelated') {
+            Assert-True ($case.Error -match 'exited with code 1' -and $case.Error -match 'native fixture exit 1') `
+                'An unrelated native exit 1 was accepted as the unsupported-platform result.'
         }
     }
 }

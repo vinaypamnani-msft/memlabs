@@ -1492,7 +1492,9 @@ work or successful completion. When cleanup has not completed, MemLabs runs the
 validated Microsoft `la57setup.exe` action directly and observes its actual exit
 instead of depending on maintenance scheduling. Windows retains the
 hardware-support decision; MemLabs does not force-remove LA57 or change the task
-definition. A proven CBS
+definition. If the native utility reports that 5-level paging is unsupported on
+the platform, MemLabs records that hardware-inapplicable result as complete
+without treating it as a servicing failure. A proven CBS
 servicing reboot is completed once and rechecked before preparation succeeds.
 Linux, PXE-only, migration, and AAD OOBE paths are not changed.
 
