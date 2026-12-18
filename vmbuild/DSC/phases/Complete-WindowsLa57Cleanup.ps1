@@ -34,9 +34,21 @@ function Invoke-La57CleanupProcess {
                 Get-Content -LiteralPath $stderrPath -Tail 10 -ErrorAction Stop
             ) -join ' '
             if ($tail.Length -gt 2048) { $tail = $tail.Substring(0, 2048) }
+            if ($process.ExitCode -eq 1 -and
+                $tail -match '(?i)5-level paging is not supported on this platform') {
+                return [pscustomobject]@{
+                    ExitCode = $process.ExitCode
+                    ProcessId = $process.Id
+                    UnsupportedPlatform = $true
+                }
+            }
             throw "Windows LA57 cleanup process $($process.Id) exited with code $($process.ExitCode): $tail. Output: $stdoutPath; $stderrPath"
         }
-        [pscustomobject]@{ ExitCode = $process.ExitCode; ProcessId = $process.Id }
+        [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            ProcessId = $process.Id
+            UnsupportedPlatform = $false
+        }
     }
     finally {
         # A servicing process must not be killed by the generic bounded-worker cleanup.
@@ -78,7 +90,9 @@ function Get-La57CleanupState {
     if ($info.LastRunTime -isnot [datetime] -or $null -eq $info.LastTaskResult) {
         throw 'Windows La57Cleanup returned incomplete run information.'
     }
-    $complete = "$($task.State)" -eq 'Ready' -and $info.LastTaskResult -eq 0 -and
+    $complete = "$($task.State)" -eq 'Ready' -and
+        ($info.LastTaskResult -is [int] -or $info.LastTaskResult -is [long] -or
+            $info.LastTaskResult -is [uint32] -or $info.LastTaskResult -is [uint64]) -and $info.LastTaskResult -eq 0 -and
         $info.LastRunTime.ToUniversalTime() -ge $BootTime.ToUniversalTime()
     $completionMethod = if ($complete) { 'ScheduledTask' } else { $null }
     if (-not $complete -and "$($task.State)" -ne 'Running' -and
@@ -89,11 +103,18 @@ function Get-La57CleanupState {
             }
             $receipt = Get-Content -LiteralPath $receiptPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             $binaryHash = (Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256 -ErrorAction Stop).Hash
-            if ($receipt.SchemaVersion -eq 1 -and ($receipt.ExitCode -is [int] -or $receipt.ExitCode -is [long]) -and $receipt.ExitCode -eq 0 -and
+            $unsupportedPlatformProperty = $receipt.PSObject.Properties['UnsupportedPlatform']
+            $unsupportedPlatformFieldValid = -not $unsupportedPlatformProperty -or $unsupportedPlatformProperty.Value -is [bool]
+            $unsupportedPlatform = $unsupportedPlatformProperty -and $unsupportedPlatformProperty.Value -is [bool] -and
+                $unsupportedPlatformProperty.Value -eq $true
+            if (($receipt.SchemaVersion -is [int] -or $receipt.SchemaVersion -is [long]) -and $receipt.SchemaVersion -eq 1 -and
+                $unsupportedPlatformFieldValid -and
+                ($receipt.ExitCode -is [int] -or $receipt.ExitCode -is [long]) -and
+                (($receipt.ExitCode -eq 0 -and -not $unsupportedPlatform) -or ($receipt.ExitCode -eq 1 -and $unsupportedPlatform)) -and
                 $receipt.BootTimeUtcTicks -is [long] -and $receipt.BootTimeUtcTicks -eq $BootTime.ToUniversalTime().Ticks -and
                 $receipt.ExecutablePath -ieq $expectedPath -and $receipt.ExecutableSha256 -eq $binaryHash) {
                 $complete = $true
-                $completionMethod = 'Foreground'
+                $completionMethod = if ($unsupportedPlatform) { 'UnsupportedPlatform' } else { 'Foreground' }
             }
             else { Write-Verbose 'Windows LA57 cleanup: previous receipt does not prove completion for this boot and binary.' }
         }
@@ -142,6 +163,7 @@ if (-not $state.Complete) {
             CapturedAtUtc = [datetime]::UtcNow.ToString('o')
             ExecutablePath = $state.ExecutablePath; ExecutableSha256 = $binaryHash
             ExitCode = $native.ExitCode; ProcessId = $native.ProcessId
+            UnsupportedPlatform = [bool]$native.UnsupportedPlatform
         }
         $temporaryPath = "$receiptPath.$([guid]::NewGuid().ToString('N')).tmp"
         try {
@@ -159,7 +181,7 @@ if (-not $state.Complete) {
         }
         $state.Complete = $true
         $state.Status = 'Completed'
-        $state.CompletionMethod = 'Foreground'
+        $state.CompletionMethod = if ($native.UnsupportedPlatform) { 'UnsupportedPlatform' } else { 'Foreground' }
     }
 }
 
